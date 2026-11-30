@@ -1,45 +1,12 @@
-// 项目属性条 —— 常驻横条：展示并编辑项目属性，支持外部存档文件双向同步。
-import { useEffect, useState, type ReactNode } from 'react'
-import {
-  App as AntdApp,
-  Button,
-  Card,
-  Form,
-  Input,
-  Modal,
-  Select,
-  Space,
-  Tag,
-  Typography
-} from 'antd'
-import {
-  EditOutlined,
-  FolderOpenOutlined,
-  PlusOutlined,
-  MinusCircleOutlined
-} from '@ant-design/icons'
+// 项目属性条 —— 常驻横条：总负责人 / 对接人 / 参与人员 直接在条上填写，
+// 失焦、回车或选择标签后自动保存（写盘到 .designfm/项目信息.txt，外部编辑会同步回来）。
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { App as AntdApp, Card, Input, Select, Space, Typography } from 'antd'
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
 import type { ProjectProperties } from '@shared/types'
 
 const { Text } = Typography
-
-/** 表单值结构：自定义字段以「键值对数组」形式编辑。 */
-interface CustomFieldItem {
-  key: string
-  value: string
-}
-
-interface PropsFormValues {
-  name: string
-  leader: string
-  contact: string
-  members: string[]
-  client?: string
-  deadline?: string
-  notes?: string
-  customFields: CustomFieldItem[]
-}
 
 /** 横条上的单个「标签 + 值」字段。 */
 function Field({ label, children }: { label: string; children: ReactNode }): JSX.Element {
@@ -51,32 +18,42 @@ function Field({ label, children }: { label: string; children: ReactNode }): JSX
   )
 }
 
-function missing(v: string | undefined): ReactNode {
-  return v && v.trim() ? <Text>{v}</Text> : <Text type="secondary">未填写</Text>
-}
-
 export default function PropertyBar(): JSX.Element | null {
   const projectId = useAppStore((s) => s.currentProjectId)
   const [props, setProps] = useState<ProjectProperties | null>(null)
-  const [editing, setEditing] = useState(false)
-  const [form] = Form.useForm<PropsFormValues>()
+  // 三个可编辑字段的本地草稿：输入时只改草稿，失焦 / 回车 / 选中后写盘
+  const [leader, setLeader] = useState('')
+  const [contact, setContact] = useState('')
+  const [members, setMembers] = useState<string[]>([])
   const { message } = AntdApp.useApp()
+  // 保存时以最新属性为基底，避免闭包拿到旧对象
+  const propsRef = useRef<ProjectProperties | null>(null)
+
+  // 统一入口：props 变化时同步本地草稿
+  const applyProps = (next: ProjectProperties): void => {
+    propsRef.current = next
+    setProps(next)
+    setLeader(next.leader ?? '')
+    setContact(next.contact ?? '')
+    setMembers(next.members ?? [])
+  }
 
   // 拉取属性 + 订阅外部编辑同步；切换项目或卸载时取消订阅。
   useEffect(() => {
     if (!projectId) {
+      propsRef.current = null
       setProps(null)
       return
     }
     let mounted = true
     api.properties.get(projectId).then((r) => {
       if (!mounted) return
-      if (r.ok && r.data) setProps(r.data)
-      else if (!r.ok) message.error(r.error ?? '加载属性失败')
+      if (r.ok && r.data) applyProps(r.data)
+      else if (!r.ok) message.error(r.error ?? '加载项目信息失败')
     })
     const off = window.api.on('properties:changed', (p) => {
       const next = p as ProjectProperties
-      if (next && next.projectId === projectId) setProps(next)
+      if (next && next.projectId === projectId) applyProps(next)
     })
     return () => {
       mounted = false
@@ -86,195 +63,107 @@ export default function PropertyBar(): JSX.Element | null {
 
   if (!projectId) return null
 
-  const openEdit = (): void => {
-    if (!props) return
-    form.setFieldsValue({
-      name: props.name,
-      leader: props.leader,
-      contact: props.contact,
-      members: props.members ?? [],
-      client: props.client,
-      deadline: props.deadline,
-      notes: props.notes,
-      customFields: Object.entries(props.custom ?? {}).map(([key, value]) => ({ key, value }))
-    })
-    setEditing(true)
-  }
-
-  const handleSave = async (values: PropsFormValues): Promise<void> => {
-    if (!projectId) return
-    const custom: Record<string, string> = {}
-    for (const item of values.customFields ?? []) {
-      const k = item.key?.trim()
-      if (k) custom[k] = item.value ?? ''
-    }
-    const next: ProjectProperties = {
-      projectId,
-      name: values.name,
-      leader: values.leader,
-      contact: values.contact,
-      members: values.members ?? [],
-      client: values.client?.trim() || undefined,
-      deadline: values.deadline?.trim() || undefined,
-      notes: values.notes?.trim() || undefined,
-      custom
-    }
+  /** 把某个字段的改动写回项目信息；失败提示但不回滚输入框内容。 */
+  const save = async (patch: Partial<ProjectProperties>): Promise<void> => {
+    const base = propsRef.current
+    if (!projectId || !base) return
+    const next: ProjectProperties = { ...base, ...patch, projectId }
     const r = await api.properties.save(projectId, next)
     if (r.ok && r.data) {
+      propsRef.current = r.data
       setProps(r.data)
-      message.success('属性已保存')
-      setEditing(false)
     } else {
-      message.error(r.error ?? '保存失败')
+      message.error(r.error ?? '保存项目信息失败')
     }
   }
 
-  const openFile = async (): Promise<void> => {
-    if (!projectId) return
-    const r = await api.properties.openFile(projectId)
-    if (r.ok) {
-      message.info('已打开存档文件，编辑保存后软件会自动同步')
-    } else {
-      message.error(r.error ?? '打开存档文件失败')
-    }
+  /** 文本字段失焦 / 回车：内容有变化才保存。 */
+  const commitText = (field: 'leader' | 'contact', value: string): void => {
+    const base = propsRef.current
+    if (!base) return
+    const current = (field === 'leader' ? base.leader : base.contact) ?? ''
+    if (value.trim() === current.trim()) return
+    void save(field === 'leader' ? { leader: value.trim() } : { contact: value.trim() })
   }
 
-  const members = props?.members ?? []
+  /** 参与人员（标签选择）变化后立即保存。 */
+  const commitMembers = (next: string[]): void => {
+    setMembers(next)
+    const current = propsRef.current?.members ?? []
+    if (next.join('\u0000') === current.join('\u0000')) return
+    void save({ members: next })
+  }
 
   return (
-    <>
-      <Card size="small" style={{ borderRadius: 8 }}>
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: 8
-          }}
-        >
-          {props ? (
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: '8px 24px'
-              }}
-            >
-              <Field label="项目名">
-                <Text strong>{props.name || '未填写'}</Text>
-              </Field>
-              <Field label="总负责人">{missing(props.leader)}</Field>
-              <Field label="对接人">{missing(props.contact)}</Field>
-              <Field label="参与人员">
-                {members.length > 0 ? (
-                  <Space size={4} wrap>
-                    {members.map((m, i) => (
-                      <Tag key={`${m}-${i}`}>{m}</Tag>
-                    ))}
-                  </Space>
-                ) : (
-                  <Text type="secondary">未填写</Text>
-                )}
-              </Field>
-            </div>
-          ) : (
-            <Text type="secondary">属性加载中…</Text>
-          )}
-
-          <Space>
-            <Button size="small" icon={<EditOutlined />} disabled={!props} onClick={openEdit}>
-              编辑属性
-            </Button>
-            <Button size="small" icon={<FolderOpenOutlined />} onClick={openFile}>
-              打开存档文件
-            </Button>
-          </Space>
-        </div>
-      </Card>
-
-      <Modal
-        title="编辑项目属性"
-        open={editing}
-        onOk={() => form.submit()}
-        onCancel={() => setEditing(false)}
-        okText="保存"
-        cancelText="取消"
-        width={640}
-        forceRender
+    <Card size="small" style={{ borderRadius: 8 }}>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 8
+        }}
       >
-        <Form<PropsFormValues> form={form} layout="vertical" onFinish={handleSave}>
-          <Form.Item
-            name="name"
-            label="项目名"
-            rules={[{ required: true, message: '请输入项目名' }]}
+        {props ? (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '8px 24px'
+            }}
           >
-            <Input placeholder="项目名称" />
-          </Form.Item>
-          <div style={{ display: 'flex', gap: 12 }}>
-            <Form.Item name="leader" label="总负责人" style={{ flex: 1 }}>
-              <Input placeholder="项目总负责人" />
-            </Form.Item>
-            <Form.Item name="contact" label="对接人" style={{ flex: 1 }}>
-              <Input placeholder="对接人" />
-            </Form.Item>
+            <Field label="项目名">
+              <Text strong>{props.name || '未填写'}</Text>
+            </Field>
+            <Field label="总负责人">
+              <Input
+                size="small"
+                style={{ width: 120 }}
+                placeholder="未填写"
+                value={leader}
+                onChange={(e) => setLeader(e.target.value)}
+                onBlur={() => commitText('leader', leader)}
+                onPressEnter={() => commitText('leader', leader)}
+                aria-label="总负责人"
+              />
+            </Field>
+            <Field label="对接人">
+              <Input
+                size="small"
+                style={{ width: 120 }}
+                placeholder="未填写"
+                value={contact}
+                onChange={(e) => setContact(e.target.value)}
+                onBlur={() => commitText('contact', contact)}
+                onPressEnter={() => commitText('contact', contact)}
+                aria-label="对接人"
+              />
+            </Field>
+            <Field label="参与人员">
+              <Select
+                mode="tags"
+                size="small"
+                style={{ width: 220 }}
+                placeholder="输入后回车添加"
+                value={members}
+                onChange={commitMembers}
+                tokenSeparators={[',', '，', '、']}
+                open={false}
+                suffixIcon={null}
+                aria-label="参与人员"
+              />
+            </Field>
           </div>
-          <Form.Item name="members" label="参与人员">
-            <Select
-              mode="tags"
-              placeholder="输入后回车添加参与人员"
-              tokenSeparators={[',', '，']}
-              open={false}
-            />
-          </Form.Item>
-          <div style={{ display: 'flex', gap: 12 }}>
-            <Form.Item name="client" label="客户 / 品牌" style={{ flex: 1 }}>
-              <Input placeholder="客户或品牌名称" />
-            </Form.Item>
-            <Form.Item name="deadline" label="交付时间" style={{ flex: 1 }}>
-              <Input placeholder="YYYY-MM-DD" />
-            </Form.Item>
-          </div>
-          <Form.Item name="notes" label="备注">
-            <Input.TextArea rows={2} placeholder="备注信息" />
-          </Form.Item>
+        ) : (
+          <Text type="secondary">项目信息加载中…</Text>
+        )}
 
-          <Form.List name="customFields">
-            {(fields, { add, remove }) => (
-              <div>
-                <Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
-                  自定义字段
-                </Text>
-                {fields.map(({ key, name }) => (
-                  <Space key={key} align="baseline" style={{ display: 'flex', marginBottom: 8 }}>
-                    <Form.Item name={[name, 'key']} style={{ marginBottom: 0 }}>
-                      <Input placeholder="字段名" style={{ width: 180 }} />
-                    </Form.Item>
-                    <Form.Item name={[name, 'value']} style={{ marginBottom: 0 }}>
-                      <Input placeholder="字段值" style={{ width: 260 }} />
-                    </Form.Item>
-                    <Button
-                      type="text"
-                      icon={<MinusCircleOutlined />}
-                      onClick={() => remove(name)}
-                      aria-label="删除该字段"
-                    />
-                  </Space>
-                ))}
-                <Button
-                  type="dashed"
-                  block
-                  icon={<PlusOutlined />}
-                  onClick={() => add({ key: '', value: '' })}
-                >
-                  添加自定义字段
-                </Button>
-              </div>
-            )}
-          </Form.List>
-        </Form>
-      </Modal>
-    </>
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          填写后自动保存
+        </Text>
+      </div>
+    </Card>
   )
 }

@@ -3,22 +3,32 @@
 // 由 lead 在模块完成后在此统一接线（见下方 import 与调用）。
 import { registerProjectsIpc } from './projects'
 import { registerLabelsIpc } from './labels'
+import { registerGroupsIpc } from './groups'
 import { registerFilesIpc } from './files'
+import { registerExternalImportIpc } from './files/externalImport'
 import { registerAiIpc } from './ai'
 import { registerExportIpc } from './export'
 import { registerPropertiesIpc } from './properties'
 import { registerGithubIpc } from './github'
 import { registerQuotationIpc } from './quotation'
 import { registerStorageIpc } from './storage'
+import { registerSettingsIpc } from './settings'
+import { registerCanvasIpc } from './canvas'
+import { registerBrandIpc } from './brand'
 
 export function registerAllFeatures(): void {
   registerProjectsIpc()
   registerLabelsIpc()
+  registerGroupsIpc()
   registerFilesIpc()
+  registerExternalImportIpc()
   registerAiIpc()
   registerExportIpc()
   registerPropertiesIpc()
   registerGithubIpc()
   registerQuotationIpc()
   registerStorageIpc()
+  registerSettingsIpc()
+  registerCanvasIpc()
+  registerBrandIpc()
 }

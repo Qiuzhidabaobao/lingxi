@@ -1,48 +1,70 @@
-import { useEffect, useRef, useState } from 'react'
-import { Button, Layout, Menu, Select, Empty } from 'antd'
-import { ArrowUpOutlined, ProjectOutlined, SettingOutlined } from '@ant-design/icons'
-import { api } from './api'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Button, Layout, Menu, Select, Empty, message } from 'antd'
+import {
+  ArrowUpOutlined,
+  DeploymentUnitOutlined,
+  ProjectOutlined,
+  SettingOutlined
+} from '@ant-design/icons'
 import { useAppStore } from './store/appStore'
 import { featureModules, appBars } from './features/registry'
 import AppearanceBackground from './appearance/AppearanceBackground'
 import SettingsDrawer from './features/settings/SettingsDrawer'
+import ExternalFileDrop from './features/files/ExternalFileDrop'
+import InfiniteCanvas from './features/canvas/InfiniteCanvas'
 import { contrastTextFor, useAppearanceStore } from './appearance/store'
-import type { Project } from '@shared/types'
 
 const { Sider, Content } = Layout
 
 /** 左侧菜单只展示功能页，项目管理由顶部栏按钮进入 */
 const menuModules = featureModules.filter((f) => f.key !== 'projects')
-
-/**
- * 把 #rrggbb 与白色按比例混合：whiteRatio 为白色占比（0~1）。
- * 用于由左侧栏主题色推导内容区的浅色调；解析失败时回退到中性浅灰。
- */
-function mixWithWhite(color: string, whiteRatio: number): string {
-  const match = /^#?([0-9a-fA-F]{6})$/.exec(color.trim())
-  if (!match) return '#f5f5f5'
-  const ratio = Math.min(1, Math.max(0, whiteRatio))
-  const mixChannel = (offset: number): string => {
-    const channel = parseInt(match[1].slice(offset, offset + 2), 16)
-    return Math.round(channel + (255 - channel) * ratio)
-      .toString(16)
-      .padStart(2, '0')
-  }
-  return `#${mixChannel(0)}${mixChannel(2)}${mixChannel(4)}`
-}
+/** 无限画布是沉浸式全屏页：单独放在菜单第一项，进入后隐藏顶栏 / 侧栏 / 属性条。 */
+const canvasMenuItem = { key: 'canvas', title: '无限画布', icon: DeploymentUnitOutlined }
 
 export default function App(): JSX.Element {
-  const { currentProjectId, activeFeature, setProject, setFeature } = useAppStore()
-  const { bgImage, sidebarColor, sidebarTextMode, sidebarTextColor, selectBorderColor } =
-    useAppearanceStore()
-  const [projects, setProjects] = useState<Project[]>([])
+  const { currentProjectId, currentProjectName, activeFeature, setProject, setFeature } =
+    useAppStore()
+  const projects = useAppStore((s) => s.projects)
+  const refreshProjects = useAppStore((s) => s.refreshProjects)
+  const {
+    bgImage,
+    sidebarColor,
+    sidebarTextMode,
+    sidebarTextColor,
+    selectBorderColor,
+    contentBgColor
+  } = useAppearanceStore()
   const [settingsOpen, setSettingsOpen] = useState(false)
 
+  // 项目列表存在全局 store 里：启动时拉一次，窗口重新获得焦点时再校准一次
+  // （新建 / 改名 / 删除项目后由项目管理页直接写入 store，顶部下拉即时同步）
   useEffect(() => {
-    api.projects.list().then((r) => {
-      if (r.ok && r.data) setProjects(r.data)
-    })
-  }, [])
+    void refreshProjects()
+  }, [refreshProjects])
+
+  useEffect(() => {
+    const onFocus = (): void => {
+      void refreshProjects()
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [refreshProjects])
+
+  /**
+   * 顶部下拉的选项：项目列表 + 兜底项。
+   * 兜底项用于「刚创建项目、列表还没同步到本组件」的极短窗口：用当前项目名占位，
+   * 避免 antd Select 在找不到对应 option 时直接把项目 id 当作文本显示（看起来像乱码）。
+   */
+  const projectOptions = useMemo(() => {
+    const options = projects.map((p) => ({ label: p.name, value: p.id }))
+    if (currentProjectId && !projects.some((p) => p.id === currentProjectId)) {
+      options.unshift({
+        label: currentProjectName || '当前项目',
+        value: currentProjectId
+      })
+    }
+    return options
+  }, [projects, currentProjectId, currentProjectName])
 
   // 回到顶部：滚动超过约一屏后出现，固定在右下角，不遮挡内容操作
   const contentRef = useRef<HTMLDivElement>(null)
@@ -65,11 +87,29 @@ export default function App(): JSX.Element {
 
   const ActiveFeature = featureModules.find((f) => f.key === activeFeature)
 
-  // 全局主题色 = 左侧栏颜色；顶部栏同色，内容区用其浅色调保证可读
+  // 无限画布：纯黑全屏，隐藏顶栏、侧栏、项目属性条和其他所有信息，
+  // 只保留画布自己的左侧图标操作栏（由 InfiniteCanvas 内部渲染）。
+  if (activeFeature === 'canvas') {
+    return (
+      <div style={{ height: '100vh', width: '100vw', background: '#000', overflow: 'hidden' }}>
+        <InfiniteCanvas
+          onExit={() => setFeature('files')}
+          projectId={currentProjectId}
+        />
+      </div>
+    )
+  }
+
+  // 全局主题色 = 左侧栏颜色；顶部栏同色，内容区背景色由外观设置决定（默认纯白）
   const theme = sidebarColor
   const topTextColor = contrastTextFor(theme)
-  const contentBackground = bgImage ? 'transparent' : mixWithWhite(theme, 0.92)
+  const contentBackground = bgImage ? 'transparent' : contentBgColor
   const textColor = sidebarTextMode === 'custom' ? sidebarTextColor : contrastTextFor(sidebarColor)
+  // 浅色左侧栏（默认纯白）时，菜单选中 / 悬停背景改用淡蓝色，避免白底上看不出选中状态
+  const darkSidebar = topTextColor === '#ffffff'
+  const menuSelectedBg = darkSidebar ? 'rgba(255, 255, 255, 0.18)' : 'rgba(22, 119, 255, 0.10)'
+  const menuHoverBg = darkSidebar ? 'rgba(255, 255, 255, 0.08)' : 'rgba(22, 119, 255, 0.06)'
+  const menuSelectedColor = darkSidebar ? textColor : '#1677ff'
 
   return (
     <div
@@ -87,7 +127,9 @@ export default function App(): JSX.Element {
         .dfm-menu.ant-menu { background: transparent !important; border: none !important; }
         .dfm-menu .ant-menu-item { color: ${textColor} !important; }
         .dfm-menu .ant-menu-item .anticon { color: ${textColor} !important; }
-        .dfm-menu .ant-menu-item-selected { background: rgba(255, 255, 255, 0.18) !important; }
+        .dfm-menu .ant-menu-item:hover { background: ${menuHoverBg} !important; }
+        .dfm-menu .ant-menu-item-selected { background: ${menuSelectedBg} !important; color: ${menuSelectedColor} !important; }
+        .dfm-menu .ant-menu-item-selected .anticon { color: ${menuSelectedColor} !important; }
         .dfm-select-wrap .ant-select-selector { background: #fff !important; border-color: ${selectBorderColor} !important; }
         .dfm-topbar .ant-btn { float: none !important; margin-top: 0 !important; margin-right: 0 !important; }
         .dfm-topbar .dfm-settings-btn.ant-btn:hover { background: rgba(128, 128, 128, 0.18) !important; color: ${topTextColor} !important; }
@@ -125,9 +167,11 @@ export default function App(): JSX.Element {
             value={currentProjectId ?? undefined}
             onChange={(v) => {
               const p = projects.find((x) => x.id === v)
-              setProject(v ?? null, p?.name)
+              setProject(v ?? null, p?.name ?? (v === currentProjectId ? currentProjectName : ''))
             }}
-            options={projects.map((p) => ({ label: p.name, value: p.id }))}
+            options={projectOptions}
+            showSearch
+            optionFilterProp="label"
           />
         </div>
         <Button
@@ -162,12 +206,19 @@ export default function App(): JSX.Element {
             mode="inline"
             selectedKeys={[activeFeature]}
             style={{ paddingTop: 8 }}
-            items={menuModules.map((f) => ({
+            items={[canvasMenuItem, ...menuModules].map((f) => ({
               key: f.key,
               label: f.title,
               icon: f.icon ? <f.icon /> : undefined
             }))}
-            onClick={(e) => setFeature(e.key)}
+            onClick={(e) => {
+              // 无限画布按项目隔离：没有选中项目时先让用户选择项目
+              if (e.key === 'canvas' && !currentProjectId) {
+                message.warning('请先在顶部选择项目，再进入无限画布')
+                return
+              }
+              setFeature(e.key)
+            }}
           />
         </Sider>
         <Layout
@@ -216,6 +267,8 @@ export default function App(): JSX.Element {
       )}
 
       <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+
+      <ExternalFileDrop projectId={currentProjectId} projectName={currentProjectName} />
     </div>
   )
 }

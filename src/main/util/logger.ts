@@ -1,5 +1,6 @@
 import { join } from 'path'
 import {
+  appendFile,
   appendFileSync,
   ensureDirSync,
   existsSync,
@@ -16,6 +17,11 @@ const MAX_LOG_FILES = 3
 
 /** 日志目录是否已确认创建成功；失败时下次写日志会重新尝试。 */
 let dirReady = false
+/** 当前 app.log 的缓存体积：避免每条日志都 statSync（高频率写入时非常伤磁盘）。 */
+let currentSize = -1
+/** 待写入的日志行；批量异步 append，避免每条日志同步阻塞主进程。 */
+let queue: string[] = []
+let flushing = false
 
 /** 日志目录：<数据目录>/logs（数据目录可由用户在设置中迁移）。 */
 export function getLogDir(): string {
@@ -25,8 +31,11 @@ export function getLogDir(): string {
 /** 确保日志目录存在。任何失败都被吞掉，绝不影响调用方。 */
 export function initLogger(): void {
   try {
+    // 切换数据目录前先把旧队列写掉，避免日志跑到新目录
+    flushLogQueueSync()
     ensureDirSync(getLogDir())
     dirReady = true
+    currentSize = -1
   } catch {
     dirReady = false
   }
@@ -41,17 +50,21 @@ function logFilePath(index: number): string {
 /**
  * 当前日志超过 3MB 时轮转：
  * app.1.log → app.2.log，app.log → app.1.log，旧的 app.2.log 丢弃。
+ * 体积用缓存值判断，只有真的需要轮转时才 statSync。
  */
 function rotateIfNeeded(): void {
   const current = logFilePath(0)
-  if (!existsSync(current)) return
-  if (statSync(current).size < MAX_LOG_SIZE) return
+  if (currentSize < 0) {
+    currentSize = existsSync(current) ? statSync(current).size : 0
+  }
+  if (currentSize < MAX_LOG_SIZE) return
   for (let i = MAX_LOG_FILES - 1; i >= 1; i--) {
     const dst = logFilePath(i)
     if (existsSync(dst)) removeSync(dst)
     const src = logFilePath(i - 1)
     if (existsSync(src)) renameSync(src, dst)
   }
+  currentSize = 0
 }
 
 /** 把 meta 序列化成单行 JSON；循环引用、Error 等都能安全输出。 */
@@ -68,26 +81,62 @@ function stringifyMeta(meta: unknown): string {
   }
 }
 
-/** 格式化并写入一行日志；任何写入/轮转/控制台错误都不向外抛出。 */
-function write(level: string, message: string, meta?: unknown): void {
+/** 异步批量写入队列；写失败时直接丢弃这批日志，绝不影响主流程。 */
+function flushLogQueue(): void {
+  if (flushing || queue.length === 0) return
+  flushing = true
+  const batch = queue.join('')
+  queue = []
+  const file = logFilePath(0)
   try {
-    if (!dirReady) initLogger()
-    const metaText = stringifyMeta(meta)
-    const line = `[${new Date().toISOString()}] [${level}] ${message}${
-      metaText ? ` ${metaText}` : ''
-    }`
+    if (!dirReady) {
+      ensureDirSync(getLogDir())
+      dirReady = true
+    }
     try {
       rotateIfNeeded()
     } catch {
       /* 轮转失败不影响本次写入 */
     }
-    try {
-      appendFileSync(logFilePath(0), `${line}\n`, 'utf8')
-    } catch {
-      /* 磁盘只读、目录被删等情况下静默忽略 */
+    appendFile(file, batch, 'utf8', (err) => {
+      if (!err) currentSize += Buffer.byteLength(batch)
+      flushing = false
+      if (queue.length > 0) setImmediate(flushLogQueue)
+    })
+  } catch {
+    flushing = false
+  }
+}
+
+/** 退出 / 切换日志目录时同步写完剩余队列。 */
+export function flushLogQueueSync(): void {
+  if (queue.length === 0) return
+  const batch = queue.join('')
+  queue = []
+  try {
+    if (!dirReady) {
+      ensureDirSync(getLogDir())
+      dirReady = true
     }
+    rotateIfNeeded()
+    appendFileSync(logFilePath(0), batch, 'utf8')
+    currentSize += Buffer.byteLength(batch)
+  } catch {
+    /* 日志绝不能影响主流程 */
+  }
+}
+
+/** 格式化并写入一行日志；任何写入/轮转/控制台错误都不向外抛出。 */
+function write(level: string, message: string, meta?: unknown): void {
+  try {
+    const metaText = stringifyMeta(meta)
+    const line = `[${new Date().toISOString()}] [${level}] ${message}${
+      metaText ? ` ${metaText}` : ''
+    }\n`
+    queue.push(line)
+    if (!flushing) setImmediate(flushLogQueue)
     try {
-      console.log(line)
+      console.log(line.trimEnd())
     } catch {
       /* 控制台不可用时忽略 */
     }

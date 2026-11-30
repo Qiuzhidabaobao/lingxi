@@ -23,6 +23,8 @@ export interface AppearanceState {
   sidebarTextColor: string
   /** 项目选择框边框颜色 */
   selectBorderColor: string
+  /** 主界面内容区背景色，默认纯白 */
+  contentBgColor: string
   setBgImage: (bgImage: string | null) => void
   setBgImageOpacity: (opacity: number) => void
   setOverlay: (overlay: OverlayMode) => void
@@ -31,6 +33,7 @@ export interface AppearanceState {
   setSidebarTextMode: (mode: SidebarTextMode) => void
   setSidebarTextColor: (color: string) => void
   setSelectBorderColor: (color: string) => void
+  setContentBgColor: (color: string) => void
   reset: () => void
 }
 
@@ -45,6 +48,7 @@ export type AppearanceSettings = Pick<
   | 'sidebarTextMode'
   | 'sidebarTextColor'
   | 'selectBorderColor'
+  | 'contentBgColor'
 >
 
 export const appearanceDefaults: AppearanceSettings = {
@@ -52,10 +56,12 @@ export const appearanceDefaults: AppearanceSettings = {
   bgImageOpacity: 1,
   overlay: 'none',
   overlayColor: '#ffffff',
-  sidebarColor: '#001529',
+  // 默认整页纯白：左侧栏、顶栏、内容区都是白色
+  sidebarColor: '#ffffff',
   sidebarTextMode: 'auto',
   sidebarTextColor: '#ffffff',
-  selectBorderColor: '#d9d9d9'
+  selectBorderColor: '#d9d9d9',
+  contentBgColor: '#ffffff'
 }
 
 interface Rgb {
@@ -102,12 +108,14 @@ export function darken(color: string, factor: number): string {
 /**
  * 根据背景色计算可读的文字颜色：
  * 解析 hex → 相对亮度（0.2126R + 0.7152G + 0.0722B，通道归一化到 0-255），
+ * 极浅（>200，例如纯白）用深色正文 #1f2329；
  * 偏亮（>140）时返回该颜色每通道 ×0.5 的「颜色 + 50% 黑」，否则返回白色。
  */
 export function contrastTextFor(bg: string): string {
   const rgb = parseHex(bg)
   if (!rgb) return '#ffffff'
   const luminance = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b
+  if (luminance > 200) return '#1f2329'
   return luminance > 140 ? darken(bg, 0.5) : '#ffffff'
 }
 
@@ -124,6 +132,7 @@ export const useAppearanceStore = create<AppearanceState>()(
       setSidebarTextMode: (sidebarTextMode) => set({ sidebarTextMode }),
       setSidebarTextColor: (sidebarTextColor) => set({ sidebarTextColor }),
       setSelectBorderColor: (selectBorderColor) => set({ selectBorderColor }),
+      setContentBgColor: (contentBgColor) => set({ contentBgColor }),
       reset: () => set({ ...appearanceDefaults })
     }),
     {

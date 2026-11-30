@@ -8,21 +8,27 @@
 //   3) 「重新扫描」时订阅 scan:progress，但**只**把 payload.scanned 写进一个数字状态（用于进度提示），
 //      绝不把 payload.files 合并进 files —— 对全量数组重建行 / 排序 / 分组并重渲染正是扫描卡死的根因。
 //      扫描期间列表沿用旧数据，最多每 SCAN_REFRESH_MS 静默拉一次列表，扫描结束再强制刷新校准。
+//   4) 「汇总文件夹」是只记录 fileId 的虚拟文件夹（不移动磁盘文件）：文件夹筛选在客户端按
+//      groups.fileIds 完成，切换文件夹不重新请求列表；批量选择状态单独存 Set<string>，不写进
+//      ProjectFile，行组件只多 selectable / selected / onToggleSelect 三个 props，memo 仍然有效。
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties, ComponentType, ReactNode } from 'react'
+import type { CSSProperties, ComponentType, MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import {
   Alert,
   Button,
   Card,
+  Checkbox,
   ColorPicker,
   Descriptions,
   Divider,
   Drawer,
+  Dropdown,
   Empty,
   Image,
   Input,
   List,
   Modal,
+  Popconfirm,
   Popover,
   Segmented,
   Select,
@@ -33,6 +39,7 @@ import {
   Typography,
   message
 } from 'antd'
+import type { MenuProps } from 'antd'
 import {
   AppstoreOutlined,
   BarsOutlined,
@@ -40,7 +47,9 @@ import {
   BranchesOutlined,
   CaretDownOutlined,
   CaretUpOutlined,
+  CheckSquareOutlined,
   CopyOutlined,
+  CustomerServiceOutlined,
   DeleteOutlined,
   DownOutlined,
   EditOutlined,
@@ -54,8 +63,11 @@ import {
   FileZipOutlined,
   FolderOpenOutlined,
   FolderOutlined,
+  FontSizeOutlined,
   HighlightOutlined,
+  MinusCircleOutlined,
   PlusOutlined,
+  PlayCircleOutlined,
   ReloadOutlined,
   RightOutlined,
   RollbackOutlined,
@@ -67,26 +79,39 @@ import {
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
 import { isDocx, isRasterPreviewable, renderDocxPreview } from '@/utils/preview'
+import { FILE_TYPE_GROUPS, fileTypeOf } from '@shared/fileTypes'
 import { EVT } from '@shared/types'
 import type {
   AiParseResult,
   Category,
+  ColorMode,
+  DetectedColor,
   FileCopyMode,
+  FileGroup,
   FileVersion,
   Label,
   LinkedAsset,
+  ProjectDirectory,
   ProjectFile,
   ScanProgress
 } from '@shared/types'
 import { useViewportThumbnails } from './useViewportThumbnails'
+import {
+  FileActionsDialogs,
+  FileActionsMenu,
+  type FileDialogAction,
+  type FileMenuAction
+} from './FileActions'
 
 const { Text } = Typography
 
 const ALL = '__all__'
+/** 「未汇总」筛选值：不属于任何汇总文件夹的文件。 */
+const UNGROUPED = '__ungrouped__'
 const ROOT_DIR_KEY = '__root__'
 const ROOT_DIR_LABEL = '根目录'
-// 只有 AI 系（PDF 兼容）文件才有链接资源 / 字体可解析，其它格式调用 parse 只会整文件读入内存。
-const PARSE_EXTS = new Set(['.ai', '.pdf', '.eps', '.ps'])
+// 只有 AI 系（PDF 兼容）/ PDF / PSD 才有链接资源 / 字体 / 色值可解析，其它格式调用 parse 只会整文件读入内存。
+const PARSE_EXTS = new Set(['.ai', '.pdf', '.eps', '.ps', '.psd'])
 
 /** 首屏渲染的行数。 */
 const INITIAL_VISIBLE = 40
@@ -101,7 +126,7 @@ const DETAIL_CLICK_DELAY_MS = 500
 /** 「管理标注」里新增 / 编辑标注时的默认颜色。 */
 const DEFAULT_LABEL_COLOR = '#1677ff'
 
-type ViewMode = 'grid' | 'list' | 'folder'
+type ViewMode = 'grid' | 'list' | 'folder' | 'type'
 type DocxState = 'idle' | 'loading' | 'ok' | 'error'
 type SortKey = 'name' | 'versionCount'
 type SortOrder = 'ascend' | 'descend'
@@ -160,6 +185,24 @@ function assetTypeLabel(type: LinkedAsset['type']): string {
   return '其它'
 }
 
+/** 色彩模式 → 中文文案；UNKNOWN / 未解析统一显示「未知」。 */
+function colorModeLabel(mode: ColorMode | undefined): string {
+  if (mode === 'CMYK') return 'CMYK'
+  if (mode === 'RGB') return 'RGB'
+  if (mode === 'GRAY') return '灰度'
+  if (mode === 'MIXED') return '混合'
+  return '未知'
+}
+
+/** CMYK 分量 → 「C0 M0 Y0 K100」文本（按 0~1 存储，同时兼容 0~100 的写法）。 */
+function cmykText(cmyk: [number, number, number, number]): string {
+  const pct = (v: number): number => {
+    if (!Number.isFinite(v)) return 0
+    return Math.round(v > 1 ? v : v * 100)
+  }
+  return `C${pct(cmyk[0])} M${pct(cmyk[1])} Y${pct(cmyk[2])} K${pct(cmyk[3])}`
+}
+
 /**
  * 找到离元素最近的滚动祖先的可见底边。
  * 哨兵自己算不准「是否还在可视区域」时用它做几何判断（应用的内容区是内部滚动容器）。
@@ -178,63 +221,41 @@ function scrollViewportBottom(el: HTMLElement | null): number {
 
 // =====================================================================
 // 文件类型 → 中文名 / 颜色 / 图标
+// 扩展名 → 类型分组统一由 @shared/fileTypes 提供（仅用于筛选 / 分组展示，不写项目分类），
+// 这里只维护「分组 key → 颜色 / 图标」的展示样式。
 // =====================================================================
 
-const IMAGE_EXTS = new Set([
-  '.png',
-  '.jpg',
-  '.jpeg',
-  '.gif',
-  '.webp',
-  '.bmp',
-  '.ico',
-  '.svg',
-  '.tif',
-  '.tiff',
-  '.heic',
-  '.avif'
-])
-const PSD_EXTS = new Set(['.psd', '.psb'])
-const AI_EXTS = new Set(['.ai', '.eps', '.ps'])
-const PDF_EXTS = new Set(['.pdf'])
-const WORD_EXTS = new Set(['.doc', '.docx', '.rtf'])
-const EXCEL_EXTS = new Set(['.xls', '.xlsx', '.csv'])
-const PPT_EXTS = new Set(['.ppt', '.pptx'])
-const ARCHIVE_EXTS = new Set(['.zip', '.rar', '.7z', '.tar', '.gz', '.tgz'])
-const TEXT_EXTS = new Set([
-  '.txt',
-  '.md',
-  '.json',
-  '.js',
-  '.ts',
-  '.tsx',
-  '.jsx',
-  '.html',
-  '.css',
-  '.xml',
-  '.log',
-  '.yml',
-  '.yaml'
-])
-
-interface FileTypeMeta {
-  label: string
+interface FileTypeStyle {
   color: string
   Icon: ComponentType<{ style?: CSSProperties; className?: string }>
 }
 
-function fileTypeMeta(extRaw: string): FileTypeMeta {
-  const ext = (extRaw || '').toLowerCase()
-  if (IMAGE_EXTS.has(ext)) return { label: '图片', color: 'cyan', Icon: FileImageOutlined }
-  if (PSD_EXTS.has(ext)) return { label: 'PSD', color: 'geekblue', Icon: BgColorsOutlined }
-  if (AI_EXTS.has(ext)) return { label: 'AI', color: 'volcano', Icon: HighlightOutlined }
-  if (PDF_EXTS.has(ext)) return { label: 'PDF', color: 'red', Icon: FilePdfOutlined }
-  if (WORD_EXTS.has(ext)) return { label: 'Word', color: 'blue', Icon: FileWordOutlined }
-  if (EXCEL_EXTS.has(ext)) return { label: 'Excel', color: 'green', Icon: FileExcelOutlined }
-  if (PPT_EXTS.has(ext)) return { label: 'PPT', color: 'orange', Icon: FilePptOutlined }
-  if (ARCHIVE_EXTS.has(ext)) return { label: '压缩包', color: 'gold', Icon: FileZipOutlined }
-  if (TEXT_EXTS.has(ext)) return { label: '文本', color: 'default', Icon: FileTextOutlined }
-  return { label: '其它', color: 'default', Icon: FileUnknownOutlined }
+const FILE_TYPE_STYLE: Record<string, FileTypeStyle> = {
+  ai: { color: 'volcano', Icon: HighlightOutlined },
+  psd: { color: 'geekblue', Icon: BgColorsOutlined },
+  image: { color: 'cyan', Icon: FileImageOutlined },
+  doc: { color: 'blue', Icon: FileWordOutlined },
+  pdf: { color: 'red', Icon: FilePdfOutlined },
+  ppt: { color: 'orange', Icon: FilePptOutlined },
+  excel: { color: 'green', Icon: FileExcelOutlined },
+  archive: { color: 'gold', Icon: FileZipOutlined },
+  design: { color: 'purple', Icon: HighlightOutlined },
+  font: { color: 'default', Icon: FontSizeOutlined },
+  audio: { color: 'default', Icon: CustomerServiceOutlined },
+  video: { color: 'default', Icon: PlayCircleOutlined },
+  text: { color: 'default', Icon: FileTextOutlined },
+  other: { color: 'default', Icon: FileUnknownOutlined }
+}
+
+interface FileTypeMeta extends FileTypeStyle {
+  key: string
+  label: string
+}
+
+function fileTypeMeta(ext: string): FileTypeMeta {
+  const group = fileTypeOf(ext)
+  const style = FILE_TYPE_STYLE[group.key] ?? FILE_TYPE_STYLE.other
+  return { key: group.key, label: group.label, color: style.color, Icon: style.Icon }
 }
 
 /** 把分类树拍平为下拉选项（按 order / 名称排序，用全角空格缩进表示层级）。 */
@@ -268,7 +289,7 @@ function flattenCategories(categories: Category[]): SelectOption[] {
 }
 
 // =====================================================================
-// 扁平行模型：网格 / 列表 = 每个文件一行；文件夹 = 文件夹标题行 + 文件行
+// 扁平行模型：网格 / 列表 = 每个文件一行；文件夹 / 类型 = 分组标题行 + 文件行
 // =====================================================================
 
 type Row =
@@ -280,6 +301,8 @@ type Row =
       label: string
       count: number
       collapsed: boolean
+      /** true 表示这是「文件类型」分组行（文件夹视图为 false / 缺省）。 */
+      isType?: boolean
     }
 
 // =====================================================================
@@ -346,6 +369,72 @@ function LabelTags({ ids, labelMap, max, emptyText }: LabelTagsProps): JSX.Eleme
   )
 }
 
+/** 已知色彩模式对应的标签文案 / 颜色（UNKNOWN 不在表里，因此不会占位）。 */
+const COLOR_MODE_TAGS: Record<string, { text: string; color?: string }> = {
+  CMYK: { text: 'CMYK', color: 'magenta' },
+  RGB: { text: 'RGB', color: 'blue' },
+  GRAY: { text: '灰度' },
+  MIXED: { text: '混合', color: 'purple' }
+}
+
+/** 文件卡片 / 行标签区的色彩模式小标签：未解析或 UNKNOWN 时不显示。 */
+function ColorModeTag({ mode }: { mode?: ColorMode }): JSX.Element | null {
+  const meta = mode ? COLOR_MODE_TAGS[mode] : undefined
+  if (!meta) return null
+  return (
+    <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+      {meta.text}
+    </Tag>
+  )
+}
+
+/**
+ * 色卡：按出现次数展示前 24 个色值（色块 + hex + CMYK），
+ * 点击任意色块把 hex 写进剪贴板并提示，失败只提示不抛错。
+ */
+function ColorSwatchGrid({ colors }: { colors: DetectedColor[] }): JSX.Element {
+  return (
+    <div
+      style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fill, minmax(104px, 1fr))',
+        gap: 8
+      }}
+    >
+      {colors.map((c) => (
+        <div
+          key={c.hex}
+          title={`${c.hex}（点击复制）`}
+          onClick={() => {
+            const clip = navigator.clipboard
+            if (!clip) {
+              message.error('当前环境不支持复制')
+              return
+            }
+            void clip.writeText(c.hex).then(
+              () => message.success('已复制 ' + c.hex),
+              () => message.error('复制失败')
+            )
+          }}
+          style={{
+            border: '1px solid #f0f0f0',
+            borderRadius: 6,
+            overflow: 'hidden',
+            cursor: 'pointer',
+            background: '#fff'
+          }}
+        >
+          <div style={{ height: 34, background: c.hex }} />
+          <div style={{ padding: '4px 6px', fontSize: 12, lineHeight: '18px' }}>
+            <div style={{ fontFamily: 'monospace' }}>{c.hex}</div>
+            {c.cmyk && <div style={{ color: '#8c8c8c' }}>{cmykText(c.cmyk)}</div>}
+          </div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 /** 标注颜色圆点（选择器 / 管理列表共用）。 */
 function labelDotStyle(color: string): CSSProperties {
   return {
@@ -358,13 +447,13 @@ function labelDotStyle(color: string): CSSProperties {
 }
 
 interface InlineCategorySelectProps {
-  value: string | null
+  value: string[]
   options: SelectOption[]
   loading?: boolean
-  onChange: (categoryId: string | null) => void
+  onChange: (categoryIds: string[]) => void
 }
 
-/** 行内分类下拉：直接改分类（调用 api.files.setCategory 由调用方负责）。 */
+/** 行内分类下拉（多选）：一个文件可属于多个分类，保存由调用方负责。 */
 function InlineCategorySelect({
   value,
   options,
@@ -373,16 +462,18 @@ function InlineCategorySelect({
 }: InlineCategorySelectProps): JSX.Element {
   return (
     <Select
+      mode="multiple"
       size="small"
       style={{ width: '100%', minWidth: 110 }}
-      value={value ?? undefined}
+      value={value}
       options={options}
       placeholder="未分类"
       allowClear
       showSearch
+      maxTagCount="responsive"
       optionFilterProp="label"
       loading={loading}
-      onChange={(v?: string) => onChange(v ?? null)}
+      onChange={(v?: string[]) => onChange(Array.isArray(v) ? v : [])}
     />
   )
 }
@@ -424,11 +515,32 @@ function ObservedRow({
 // 网格卡片
 // ---------------------------------------------------------------------
 
+/**
+ * 双击时判断落点是否在卡片 / 行「内部的交互控件」上。
+ * 注意：文件卡片和文件行外层都包了一层上下文菜单（.ant-dropdown-trigger），
+ * 它是卡片外层而不是内部控件；如果把它也算进去，整个卡片的双击都会被吞掉。
+ */
+function isInteractiveDoubleClick(e: ReactMouseEvent<HTMLElement>): boolean {
+  const target = e.target as HTMLElement
+  const hit = target.closest(
+    'button, a, .ant-select, .ant-btn, .ant-dropdown-trigger, .ant-checkbox-wrapper'
+  )
+  if (!hit) return false
+  // 只拦卡片 / 行内部的控件；外层上下文菜单包裹层放过
+  const current = e.currentTarget
+  if (current instanceof HTMLElement && !current.contains(hit)) return false
+  return !hit.matches('[data-file-name]')
+}
+
 interface FileCardProps {
   file: ProjectFile
   thumb?: string
   categoryName: string
   labelMap: Map<string, Label>
+  /** 批量选择：开启后卡片封面左上角显示 Checkbox。 */
+  selectable: boolean
+  selected: boolean
+  onToggleSelect: (fileId: string) => void
   onOpen: (file: ProjectFile) => void
   /** 双击：交给系统默认程序打开（单击仍走 onOpen 打开详情抽屉）。 */
   onOpenExternal: (file: ProjectFile) => void
@@ -439,6 +551,9 @@ const FileCard = memo(function FileCard({
   thumb,
   categoryName,
   labelMap,
+  selectable,
+  selected,
+  onToggleSelect,
   onOpen,
   onOpenExternal
 }: FileCardProps): JSX.Element {
@@ -450,17 +565,17 @@ const FileCard = memo(function FileCard({
       size="small"
       onClick={() => onOpen(file)}
       onDoubleClick={(e) => {
-        // 落点在交互控件上时不打开文件；双击会先触发一次 click（打开抽屉），这里只拦双击冒泡。
-        const el = e.target as HTMLElement
-        const hit = el.closest('button, a, .ant-select, .ant-btn, .ant-dropdown-trigger')
-        if (hit && !hit.matches('[data-file-name]')) return
+        // 落点在卡片内部的交互控件上时不打开文件；双击会先触发一次 click（打开抽屉），这里只拦双击冒泡。
+        if (isInteractiveDoubleClick(e)) return
         e.stopPropagation()
         onOpenExternal(file)
       }}
+      style={selected ? { borderColor: '#1677ff' } : undefined}
       styles={{ body: { padding: 10 } }}
       cover={
         <div
           style={{
+            position: 'relative',
             height: 150,
             background: '#fafafa',
             display: 'flex',
@@ -469,6 +584,27 @@ const FileCard = memo(function FileCard({
             overflow: 'hidden'
           }}
         >
+          {selectable && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              style={{
+                position: 'absolute',
+                top: 6,
+                left: 6,
+                zIndex: 2,
+                lineHeight: 0,
+                padding: '2px 4px',
+                borderRadius: 4,
+                background: 'rgba(255, 255, 255, 0.9)'
+              }}
+            >
+              <Checkbox
+                checked={selected}
+                onChange={() => onToggleSelect(file.id)}
+              />
+            </div>
+          )}
           {thumb ? (
             <img
               src={thumb}
@@ -488,7 +624,9 @@ const FileCard = memo(function FileCard({
         <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
           {extLabel(file.ext)}
         </Tag>
+        <ColorModeTag mode={file.colorMode} />
         {file.isFinal && <Tag color="success">定稿</Tag>}
+        {file.offline && <Tag color="error">离线</Tag>}
         <LabelTags ids={file.labelIds} labelMap={labelMap} max={2} emptyText={null} />
       </Space>
       <div style={{ color: '#8c8c8c', fontSize: 12 }}>
@@ -504,10 +642,10 @@ const FileCard = memo(function FileCard({
 
 const LIST_GRID: CSSProperties = {
   display: 'grid',
-  gridTemplateColumns: '56px minmax(200px, 1.4fr) 132px 156px 170px 180px 76px 76px 96px',
+  gridTemplateColumns: '76px minmax(200px, 1.4fr) 132px 156px 170px 180px 76px 76px 96px',
   alignItems: 'center',
   gap: 8,
-  minWidth: 1180
+  minWidth: 1200
 }
 
 interface FileListRowProps {
@@ -516,9 +654,13 @@ interface FileListRowProps {
   labelMap: Map<string, Label>
   categoryOptions: SelectOption[]
   categorySaving: boolean
+  /** 批量选择：行首缩略图左侧显示 Checkbox。 */
+  selectable: boolean
+  selected: boolean
+  onToggleSelect: (fileId: string) => void
   onOpen: (file: ProjectFile) => void
   onOpenExternal: (file: ProjectFile) => void
-  onCategoryChange: (file: ProjectFile, categoryId: string | null) => void
+  onCategoryChange: (file: ProjectFile, categoryIds: string[]) => void
   onReveal: (file: ProjectFile) => void
 }
 
@@ -528,6 +670,9 @@ const FileListRow = memo(function FileListRow({
   labelMap,
   categoryOptions,
   categorySaving,
+  selectable,
+  selected,
+  onToggleSelect,
   onOpen,
   onOpenExternal,
   onCategoryChange,
@@ -539,10 +684,8 @@ const FileListRow = memo(function FileListRow({
   return (
     <div
       onDoubleClick={(e) => {
-        // 落点在交互控件上时不打开文件。
-        const el = e.target as HTMLElement
-        const hit = el.closest('button, a, .ant-select, .ant-btn, .ant-dropdown-trigger')
-        if (hit && !hit.matches('[data-file-name]')) return
+        // 落点在行内部的交互控件上时不打开文件。
+        if (isInteractiveDoubleClick(e)) return
         e.stopPropagation()
         onOpenExternal(file)
       }}
@@ -550,10 +693,25 @@ const FileListRow = memo(function FileListRow({
         ...LIST_GRID,
         padding: '8px 4px',
         borderBottom: '1px solid #f5f5f5',
-        fontSize: 13
+        fontSize: 13,
+        background: selected ? '#e6f4ff' : undefined
       }}
     >
-      <FileThumb dataUrl={thumb} ext={file.ext} size={32} />
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+        {selectable && (
+          <span
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            style={{ lineHeight: 0, flex: '0 0 auto' }}
+          >
+            <Checkbox
+              checked={selected}
+              onChange={() => onToggleSelect(file.id)}
+            />
+          </span>
+        )}
+        <FileThumb dataUrl={thumb} ext={file.ext} size={32} />
+      </div>
       <Typography.Link
         data-file-name={file.name}
         ellipsis
@@ -573,13 +731,15 @@ const FileListRow = memo(function FileListRow({
         {dirLabel}
       </Text>
       <InlineCategorySelect
-        value={file.categoryId}
+        value={file.categoryIds ?? []}
         options={categoryOptions}
         loading={categorySaving}
-        onChange={(id) => onCategoryChange(file, id)}
+        onChange={(ids) => onCategoryChange(file, ids)}
       />
       <Space size={2} wrap>
+        <ColorModeTag mode={file.colorMode} />
         <LabelTags ids={file.labelIds} labelMap={labelMap} />
+        {file.offline && <Tag color="error">离线</Tag>}
       </Space>
       <Text type="secondary" style={{ fontSize: 12 }}>
         {file.versionCount ? `${file.versionCount} 版` : '—'}
@@ -645,7 +805,45 @@ const ListHeader = memo(function ListHeader({
 })
 
 // ---------------------------------------------------------------------
-// 文件夹视图：文件夹标题行 + 文件行（点击标题行折叠 / 展开）
+// 列表视图中的文件夹行：只展示（含空文件夹），不响应打开动作
+// ---------------------------------------------------------------------
+
+interface FolderListRowProps {
+  label: string
+  /** 该目录下直接包含的文件数。 */
+  count: number
+}
+
+/** 与文件行同样的内边距 / 底部分隔线；点击不做打开动作，避免影响原有文件行交互。 */
+const FolderListRow = memo(function FolderListRow({
+  label,
+  count
+}: FolderListRowProps): JSX.Element {
+  return (
+    <div
+      style={{
+        ...LIST_GRID,
+        padding: '8px 4px',
+        borderBottom: '1px solid #f5f5f5',
+        fontSize: 13
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', color: '#faad14' }}>
+        <FolderOutlined style={{ fontSize: 18 }} />
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+        <Text ellipsis={{ tooltip: label }} style={{ minWidth: 0 }}>
+          {label}
+        </Text>
+        <Tag style={{ marginInlineEnd: 0, flex: '0 0 auto' }}>{count} 个文件</Tag>
+      </div>
+    </div>
+  )
+})
+
+// ---------------------------------------------------------------------
+// 分组视图：分组标题行 + 文件行（点击标题行折叠 / 展开）
+// 文件夹视图按目录分组，类型视图按文件类型分组，两者复用同一套行组件。
 // ---------------------------------------------------------------------
 
 interface FolderGroupHeaderProps {
@@ -653,6 +851,8 @@ interface FolderGroupHeaderProps {
   label: string
   count: number
   collapsed: boolean
+  /** true 表示「文件类型」分组：图标 / 颜色与文件夹分组区分。 */
+  isType?: boolean
   onToggle: (dirKey: string) => void
 }
 
@@ -661,6 +861,7 @@ const FolderGroupHeader = memo(function FolderGroupHeader({
   label,
   count,
   collapsed,
+  isType,
   onToggle
 }: FolderGroupHeaderProps): JSX.Element {
   return (
@@ -690,7 +891,13 @@ const FolderGroupHeader = memo(function FolderGroupHeader({
       <span style={{ width: 14, color: '#8c8c8c' }}>
         {collapsed ? <RightOutlined /> : <DownOutlined />}
       </span>
-      {collapsed ? (
+      {isType ? (
+        collapsed ? (
+          <TagsOutlined style={{ color: '#1677ff' }} />
+        ) : (
+          <AppstoreOutlined style={{ color: '#1677ff' }} />
+        )
+      ) : collapsed ? (
         <FolderOutlined style={{ color: '#faad14' }} />
       ) : (
         <FolderOpenOutlined style={{ color: '#faad14' }} />
@@ -709,19 +916,26 @@ interface FolderFileRowProps {
   labelMap: Map<string, Label>
   categoryOptions: SelectOption[]
   categoryLoading?: boolean
+  /** 批量选择：行首缩略图左侧显示 Checkbox。 */
+  selectable: boolean
+  selected: boolean
+  onToggleSelect: (fileId: string) => void
   onOpen: (file: ProjectFile) => void
   onOpenExternal: (file: ProjectFile) => void
-  onCategoryChange: (file: ProjectFile, categoryId: string | null) => void
+  onCategoryChange: (file: ProjectFile, categoryIds: string[]) => void
   onReveal: (file: ProjectFile) => void
 }
 
-/** 文件夹视图中的一行：缩略图 / 名称 / 行内分类 / 标注 / 定稿 / 操作。 */
+/** 分组视图中的一行：缩略图 / 名称 / 行内分类 / 标注 / 定稿 / 操作。 */
 const FolderFileRow = memo(function FolderFileRow({
   file,
   thumb,
   labelMap,
   categoryOptions,
   categoryLoading,
+  selectable,
+  selected,
+  onToggleSelect,
   onOpen,
   onOpenExternal,
   onCategoryChange,
@@ -731,10 +945,8 @@ const FolderFileRow = memo(function FolderFileRow({
   return (
     <div
       onDoubleClick={(e) => {
-        // 落点在交互控件上时不打开文件。
-        const el = e.target as HTMLElement
-        const hit = el.closest('button, a, .ant-select, .ant-btn, .ant-dropdown-trigger')
-        if (hit && !hit.matches('[data-file-name]')) return
+        // 落点在行内部的交互控件上时不打开文件。
+        if (isInteractiveDoubleClick(e)) return
         e.stopPropagation()
         onOpenExternal(file)
       }}
@@ -743,9 +955,22 @@ const FolderFileRow = memo(function FolderFileRow({
         alignItems: 'center',
         gap: 12,
         padding: '8px 4px',
-        borderBottom: '1px solid #f5f5f5'
+        borderBottom: '1px solid #f5f5f5',
+        background: selected ? '#e6f4ff' : undefined
       }}
     >
+      {selectable && (
+        <span
+          onClick={(e) => e.stopPropagation()}
+          onDoubleClick={(e) => e.stopPropagation()}
+          style={{ lineHeight: 0, flex: '0 0 auto' }}
+        >
+          <Checkbox
+            checked={selected}
+            onChange={() => onToggleSelect(file.id)}
+          />
+        </span>
+      )}
       <FileThumb dataUrl={thumb} ext={file.ext} size={40} />
       <div style={{ flex: '1 1 200px', minWidth: 0 }}>
         <Typography.Link
@@ -763,16 +988,18 @@ const FolderFileRow = memo(function FolderFileRow({
       </div>
       <div style={{ flex: '0 0 150px' }}>
         <InlineCategorySelect
-          value={file.categoryId}
+          value={file.categoryIds ?? []}
           options={categoryOptions}
           loading={categoryLoading}
-          onChange={(id) => onCategoryChange(file, id)}
+          onChange={(ids) => onCategoryChange(file, ids)}
         />
       </div>
       <div style={{ flex: '1 1 150px', minWidth: 100 }}>
         <Space size={2} wrap>
+          <ColorModeTag mode={file.colorMode} />
           <LabelTags ids={file.labelIds} labelMap={labelMap} max={3} emptyText={null} />
           {file.isFinal && <Tag color="success">定稿</Tag>}
+          {file.offline && <Tag color="error">离线</Tag>}
         </Space>
       </div>
       <Text type="secondary" style={{ flex: '0 0 64px', fontSize: 12 }}>
@@ -908,13 +1135,20 @@ export default function FileLibrary(): JSX.Element {
   const [categories, setCategories] = useState<Category[]>([])
   const [labels, setLabels] = useState<Label[]>([])
   const [loading, setLoading] = useState(false)
+  // 已加载完成的项目 id：空项目自动切文件夹视图只在「首次加载完成后」判断一次
+  const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [scanning, setScanning] = useState(false)
   const [scanScanned, setScanScanned] = useState(0)
 
+  // 项目目录索引（含空文件夹）：文件夹视图 / 列表视图展示文件夹用
+  const [directories, setDirectories] = useState<ProjectDirectory[]>([])
+
   // 筛选
   const [categoryId, setCategoryId] = useState<string | undefined>(undefined)
   const [labelId, setLabelId] = useState<string | undefined>(undefined)
+  // 文件类型筛选（按扩展名分组，仅用于筛选 / 分组展示，不写项目分类）
+  const [fileTypeKey, setFileTypeKey] = useState<string>(ALL)
   const [searchInput, setSearchInput] = useState('')
   const [search, setSearch] = useState('')
   const [view, setView] = useState<ViewMode>('grid')
@@ -924,6 +1158,29 @@ export default function FileLibrary(): JSX.Element {
   const [sortOrder, setSortOrder] = useState<SortOrder>('ascend')
   // 当前筛选条件所属的项目：项目切换时在渲染期同步重置，避免带着旧筛选多发一次请求。
   const [filtersProjectId, setFiltersProjectId] = useState<string | null>(currentProjectId)
+
+  // 汇总文件夹（虚拟文件夹）：groups 只记录文件 id，不移动 / 不复制磁盘文件。
+  const [groups, setGroups] = useState<FileGroup[]>([])
+  // 汇总文件夹筛选：ALL = 全部文件，UNGROUPED = 未汇总，其余为文件夹 id。
+  const [groupFilter, setGroupFilter] = useState<string>(ALL)
+  // 批量选择：开启后卡片 / 行左侧显示 Checkbox；选择结果单独存 Set<string>，不写进 ProjectFile。
+  const [selectMode, setSelectMode] = useState(false)
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set<string>())
+  // 新建 / 重命名汇总文件夹弹窗
+  const [createGroupOpen, setCreateGroupOpen] = useState(false)
+  const [newGroupName, setNewGroupName] = useState('')
+  const [newGroupNote, setNewGroupNote] = useState('')
+  const [includeSelectedOnCreate, setIncludeSelectedOnCreate] = useState(true)
+  const [creatingGroup, setCreatingGroup] = useState(false)
+  const [renameGroupOpen, setRenameGroupOpen] = useState(false)
+  const [renameGroupName, setRenameGroupName] = useState('')
+  const [renamingGroup, setRenamingGroup] = useState(false)
+  // 汇总文件夹列表请求序号：切换项目时 +1，丢弃过期响应
+  const groupsReqRef = useRef(0)
+  // 目录索引请求序号：切换项目时 +1，丢弃过期响应
+  const dirsReqRef = useRef(0)
+  // 已为哪个项目自动切过「文件夹」视图：只自动切换一次，不覆盖用户之后手动切换的视图
+  const autoFolderViewRef = useRef<string | null>(null)
 
   // 增量渲染：当前视图只渲染前 visibleCount 行
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE)
@@ -961,6 +1218,12 @@ export default function FileLibrary(): JSX.Element {
   // 列表底部的哨兵元素（只在还有未渲染的行时存在）
   const [sentinelEl, setSentinelEl] = useState<HTMLDivElement | null>(null)
 
+  // 右键菜单触发的弹窗动作（同一时间只处理一个文件）
+  const [fileAction, setFileAction] = useState<{
+    file: ProjectFile
+    action: FileDialogAction
+  } | null>(null)
+
   // 单击详情延迟定时器（给双击判定留出时间窗口）
   const detailClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -995,6 +1258,7 @@ export default function FileLibrary(): JSX.Element {
     setFiltersProjectId(currentProjectId)
     setCategoryId(undefined)
     setLabelId(undefined)
+    setFileTypeKey(ALL)
     setSearchInput('')
     setSearch('')
     setCollapsedDirs([])
@@ -1003,12 +1267,25 @@ export default function FileLibrary(): JSX.Element {
     setLabelModalOpen(false)
     setOwnersModalOpen(false)
     setCopyingMode(null)
+    setFileAction(null)
     // 旧项目的文件不能继续显示（也不该继续占着缩略图缓存与观察器）
     setFiles([])
     setVisibleCount(INITIAL_VISIBLE)
+    // 目录索引属于旧项目，先清空；请求序号 +1 丢弃旧项目的迟到响应。
+    setDirectories([])
+    setLoadedProjectId(null)
+    dirsReqRef.current += 1
+    // 汇总文件夹与批量选择都属于旧项目，一并清空；请求序号 +1 丢弃旧项目的迟到响应。
+    setGroups([])
+    setGroupFilter(ALL)
+    setSelectMode(false)
+    setSelectedIds(new Set<string>())
+    setCreateGroupOpen(false)
+    setRenameGroupOpen(false)
+    groupsReqRef.current += 1
   }
 
-  // 视图 / 筛选 / 排序 / 折叠变化时**在渲染期**重置增量渲染进度：
+  // 视图 / 筛选 / 排序 / 折叠 / 汇总文件夹筛选变化时**在渲染期**重置增量渲染进度：
   // 若等到 effect 里重置，切换视图的那一帧会先把上个视图累积的行全部挂载一次（几百上千 DOM），
   // 正好抵消增量渲染的意义。
   const viewKey = JSON.stringify([
@@ -1018,7 +1295,9 @@ export default function FileLibrary(): JSX.Element {
     sortOrder,
     categoryId ?? null,
     labelId ?? null,
+    fileTypeKey,
     search,
+    groupFilter,
     collapsedDirs
   ])
   const [lastViewKey, setLastViewKey] = useState(viewKey)
@@ -1064,8 +1343,42 @@ export default function FileLibrary(): JSX.Element {
   // 派生数据（必须在 effect 之前：哨兵效果会读取行数）
   // -------------------------------------------------------------------
 
+  // 当前选中的汇总文件夹（groupFilter 可能是 ALL / UNGROUPED，此时为 null）。
+  const activeGroup = useMemo(
+    () => groups.find((g) => g.id === groupFilter) ?? null,
+    [groups, groupFilter]
+  )
+
+  // 汇总文件夹筛选在客户端完成：主进程 files:list 只负责分类 / 标注 / 搜索，
+  // 这样切换文件夹不需要重新请求列表，也不会因为多次 IPC 造成列表闪烁。
+  const groupFilteredFiles = useMemo(() => {
+    if (groupFilter === ALL) return files
+    if (groupFilter === UNGROUPED) {
+      const inAnyGroup = new Set<string>()
+      for (const g of groups) {
+        for (const id of g.fileIds) inAnyGroup.add(id)
+      }
+      return files.filter((f) => !inAnyGroup.has(f.id))
+    }
+    const group = groups.find((g) => g.id === groupFilter)
+    if (!group) return files
+    const inGroup = new Set(group.fileIds)
+    return files.filter((f) => inGroup.has(f.id))
+  }, [files, groups, groupFilter])
+
+  // 文件类型筛选在客户端完成（按扩展名分组，仅用于筛选 / 分组展示，不写项目分类）。
+  const typeFilteredFiles = useMemo(
+    () =>
+      fileTypeKey === ALL
+        ? groupFilteredFiles
+        : groupFilteredFiles.filter((f) => fileTypeOf(f.ext).key === fileTypeKey),
+    [groupFilteredFiles, fileTypeKey]
+  )
+
+  const filteredCount = typeFilteredFiles.length
+
   const sortedFiles = useMemo(() => {
-    const list = files.slice()
+    const list = typeFilteredFiles.slice()
     const key: SortKey = sortKey ?? 'name'
     const dir = sortOrder === 'descend' ? -1 : 1
     list.sort((a, b) => {
@@ -1074,37 +1387,73 @@ export default function FileLibrary(): JSX.Element {
       return cmp * dir
     })
     return list
-  }, [files, sortKey, sortOrder])
+  }, [typeFilteredFiles, sortKey, sortOrder])
 
+  // 文件夹视图分组：目录索引（含空文件夹）∪ 文件所在目录。
+  // 数据不一致（文件所在目录不在索引里）时仍要建组，保证任何文件都不会丢。
   const folderGroups = useMemo(() => {
     const map = new Map<string, ProjectFile[]>()
+    // 先按目录索引铺一遍分组，空文件夹也要显示（count 为 0）
+    for (const d of directories) {
+      const key = normalizePath(d.relativePath)
+      if (!key || map.has(key)) continue
+      map.set(key, [])
+    }
+    // 根目录不在目录索引里，文件直接位于项目根时单独收集，保证根目录分组排最后
+    const rootFiles: ProjectFile[] = []
     for (const f of sortedFiles) {
       const dir = dirOf(f.relativePath)
-      const key = dir || ROOT_DIR_KEY
+      if (!dir) {
+        rootFiles.push(f)
+        continue
+      }
+      const arr = map.get(dir)
+      if (arr) arr.push(f)
+      else map.set(dir, [f])
+    }
+    const groups = Array.from(map.entries()).map(([key, list]) => ({
+      key,
+      label: key,
+      files: list
+    }))
+    // 有搜索词时只保留有文件的目录（保持原有行为）；分类 / 标注筛选时仍然展示空文件夹分组。
+    const visible = search ? groups.filter((g) => g.files.length > 0) : groups
+    visible.sort((a, b) => a.key.localeCompare(b.key, 'zh-CN'))
+    if (rootFiles.length > 0) {
+      visible.push({ key: ROOT_DIR_KEY, label: ROOT_DIR_LABEL, files: rootFiles })
+    }
+    return visible
+  }, [directories, sortedFiles, search])
+
+  // 类型视图分组：按扩展名分组（顺序跟 FILE_TYPE_GROUPS 一致），仅用于分组展示。
+  const typeGroups = useMemo(() => {
+    const map = new Map<string, ProjectFile[]>()
+    for (const f of sortedFiles) {
+      const key = fileTypeOf(f.ext).key
       const arr = map.get(key)
       if (arr) arr.push(f)
       else map.set(key, [f])
     }
-    const groups = Array.from(map.entries()).map(([key, list]) => ({
-      key,
-      label: key === ROOT_DIR_KEY ? ROOT_DIR_LABEL : key,
-      files: list
+    return FILE_TYPE_GROUPS.filter((g) => map.has(g.key)).map((g) => ({
+      key: `type:${g.key}`,
+      label: g.label,
+      files: map.get(g.key) ?? []
     }))
-    groups.sort((a, b) => {
-      if (a.key === ROOT_DIR_KEY) return 1
-      if (b.key === ROOT_DIR_KEY) return -1
-      return a.key.localeCompare(b.key, 'zh-CN')
-    })
-    return groups
   }, [sortedFiles])
 
-  // 当前视图的扁平行列表：网格 / 列表 = 每个文件一行；文件夹 = 标题行 + 文件行
+  // 文件夹视图下即使 0 个文件，只要目录索引里有可展示的文件夹，就渲染文件夹分组（不被空态挡住）；
+  // 类型视图同理，有分组时就渲染分组标题行。
+  const showGroupedTree =
+    (view === 'folder' && folderGroups.length > 0) || (view === 'type' && typeGroups.length > 0)
+
+  // 当前视图的扁平行列表：网格 / 列表 = 每个文件一行；文件夹 / 类型 = 标题行 + 文件行
   const rows = useMemo<Row[]>(() => {
-    if (view !== 'folder') {
+    if (view === 'grid' || view === 'list') {
       return sortedFiles.map((f) => ({ kind: 'file', key: f.id, file: f }))
     }
+    const source = view === 'type' ? typeGroups : folderGroups
     const out: Row[] = []
-    for (const group of folderGroups) {
+    for (const group of source) {
       const collapsed = collapsedDirs.includes(group.key)
       out.push({
         kind: 'folder',
@@ -1112,13 +1461,14 @@ export default function FileLibrary(): JSX.Element {
         dirKey: group.key,
         label: group.label,
         count: group.files.length,
-        collapsed
+        collapsed,
+        isType: view === 'type'
       })
       if (collapsed) continue
       for (const f of group.files) out.push({ kind: 'file', key: f.id, file: f })
     }
     return out
-  }, [view, sortedFiles, folderGroups, collapsedDirs])
+  }, [view, sortedFiles, folderGroups, typeGroups, collapsedDirs])
 
   const rowsLength = rows.length
   const visibleRows = useMemo(() => rows.slice(0, visibleCount), [rows, visibleCount])
@@ -1129,10 +1479,13 @@ export default function FileLibrary(): JSX.Element {
     rowsLenRef.current = rowsLength
   }, [rowsLength])
 
-  const categoryNameOf = useCallback(
-    (file: ProjectFile): string => {
-      const c = file.categoryId ? categoryMap.get(file.categoryId) : undefined
-      return c ? c.name : '未分类'
+  /** 文件所属分类名称（一个文件可属于多个分类）：取名称、过滤空值、去重。 */
+  const categoryNamesOf = useCallback(
+    (file: ProjectFile): string[] => {
+      const names = (file.categoryIds ?? [])
+        .map((id) => categoryMap.get(id)?.name)
+        .filter((name): name is string => Boolean(name))
+      return Array.from(new Set(names))
     },
     [categoryMap]
   )
@@ -1142,12 +1495,31 @@ export default function FileLibrary(): JSX.Element {
     [categoryOptions]
   )
 
+  const typeFilterOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: ALL, label: '全部类型' },
+      ...FILE_TYPE_GROUPS.map((g) => ({ value: g.key, label: g.label }))
+    ],
+    []
+  )
+
   const labelFilterOptions = useMemo<SelectOption[]>(
     () => [{ value: ALL, label: '全部标注' }, ...labels.map((l) => ({ value: l.id, label: l.name }))],
     [labels]
   )
 
-  const hasFilter = Boolean(categoryId || labelId || search)
+  // 汇总文件夹筛选：全部文件 / 未汇总 / 每个文件夹（label 带文件数量）。
+  const groupFilterOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: ALL, label: '全部文件' },
+      { value: UNGROUPED, label: '未汇总' },
+      ...groups.map((g) => ({ value: g.id, label: `${g.name}(${g.fileIds.length})` }))
+    ],
+    [groups]
+  )
+
+  const hasFilter =
+    Boolean(categoryId || labelId || search) || groupFilter !== ALL || fileTypeKey !== ALL
 
   // -------------------------------------------------------------------
   // 数据加载
@@ -1173,6 +1545,42 @@ export default function FileLibrary(): JSX.Element {
     return null
   }, [])
 
+  /** 加载当前项目的汇总文件夹（只读列表；主进程会顺手清洗已删除文件的 id）。 */
+  const loadGroups = useCallback(async (): Promise<void> => {
+    if (!currentProjectId) {
+      setGroups([])
+      return
+    }
+    const reqId = groupsReqRef.current + 1
+    groupsReqRef.current = reqId
+    try {
+      const r = await api.groups.list(currentProjectId)
+      if (groupsReqRef.current !== reqId) return // 已切换项目 / 有更新的请求，丢弃本次结果
+      if (r.ok && Array.isArray(r.data)) setGroups(r.data)
+      else if (!r.ok) message.error(r.error || '加载汇总文件夹失败')
+    } catch {
+      if (groupsReqRef.current === reqId) message.error('加载汇总文件夹失败')
+    }
+  }, [currentProjectId])
+
+  /** 加载当前项目的目录索引（含空文件夹）：文件夹视图 / 列表视图靠它展示没有文件的目录。 */
+  const loadDirs = useCallback(async (): Promise<void> => {
+    if (!currentProjectId) {
+      setDirectories([])
+      return
+    }
+    const reqId = dirsReqRef.current + 1
+    dirsReqRef.current = reqId
+    try {
+      const r = await api.files.dirs(currentProjectId)
+      if (dirsReqRef.current !== reqId) return // 已切换项目 / 有更新的请求，丢弃本次结果
+      if (r.ok && Array.isArray(r.data)) setDirectories(r.data)
+      else if (!r.ok) message.error(r.error || '加载文件夹失败')
+    } catch {
+      if (dirsReqRef.current === reqId) message.error('加载文件夹失败')
+    }
+  }, [currentProjectId])
+
   /**
    * 拉取文件列表。
    * `silent` 用于扫描期间的节流刷新：只换数据，不切 loading（否则「刷新」按钮和空态大 Spin 会每 2s 闪一下）。
@@ -1186,7 +1594,11 @@ export default function FileLibrary(): JSX.Element {
     const silent = opts?.silent === true
     const reqId = filesReqRef.current + 1
     filesReqRef.current = reqId
-    if (!silent) setLoading(true)
+    if (!silent) {
+      setLoading(true)
+      // 新一轮（非静默）加载：先标记「未完成」，自动切换只在加载完成后判断
+      setLoadedProjectId(null)
+    }
     try {
       const r = await api.files.list({
         projectId: currentProjectId,
@@ -1213,7 +1625,11 @@ export default function FileLibrary(): JSX.Element {
       }
     } finally {
       // 本次仍是最新请求（无论是否 silent）就收掉 loading，避免 silent 请求把非 silent 的 loading 卡住。
-      if (filesReqRef.current === reqId) setLoading(false)
+      if (filesReqRef.current === reqId) {
+        setLoading(false)
+        // 记录「哪个项目的列表已经加载完成」，空项目自动切文件夹视图只认本项目的结果
+        setLoadedProjectId(currentProjectId)
+      }
     }
   }, [currentProjectId, categoryId, labelId, search])
 
@@ -1243,12 +1659,14 @@ export default function FileLibrary(): JSX.Element {
   // effects
   // -------------------------------------------------------------------
 
-  // 项目切换：清空缩略图缓存并重新加载分类 / 标注（筛选条件已在上面的渲染期重置）。
+  // 项目切换：清空缩略图缓存并重新加载分类 / 标注 / 汇总文件夹 / 目录索引（筛选条件已在上面的渲染期重置）。
   useEffect(() => {
     clear()
     void loadCategories()
     void loadLabels()
-  }, [currentProjectId, clear, loadCategories, loadLabels])
+    void loadGroups()
+    void loadDirs()
+  }, [currentProjectId, clear, loadCategories, loadLabels, loadGroups, loadDirs])
 
   // 搜索输入防抖。
   useEffect(() => {
@@ -1260,6 +1678,17 @@ export default function FileLibrary(): JSX.Element {
   useEffect(() => {
     void loadFiles()
   }, [loadFiles])
+
+  // 空项目（扫描为空 / 新建空项目）首次加载完成后自动切到「文件夹」视图，让用户看到已有的空文件夹。
+  // 只在首次加载完成时判断一次：用 ref 记录已自动切换过的项目，不覆盖用户之后手动切换的视图；
+  // 切换项目后 ref 记录的 id 与当前项目不同，自动切换重新允许。
+  useEffect(() => {
+    if (!currentProjectId || loading) return
+    if (loadedProjectId !== currentProjectId) return
+    if (autoFolderViewRef.current === currentProjectId) return
+    autoFolderViewRef.current = currentProjectId
+    if (files.length === 0) setView('folder')
+  }, [currentProjectId, loading, loadedProjectId, files.length])
 
   // 视图 / 筛选 / 排序 / 折叠变化后的增量渲染重置已在上面的渲染期完成（见 viewKey）。
 
@@ -1304,8 +1733,22 @@ export default function FileLibrary(): JSX.Element {
       void api.ai.parse(selectedId).then((r) => {
         if (cancelled) return
         setParseLoading(false)
-        if (r.ok && r.data) setParseResult(r.data)
-        else if (!r.ok) message.error(r.error || '解析链接资源失败')
+        if (r.ok && r.data) {
+          setParseResult(r.data)
+          // 主进程已把色彩模式写回文件索引，这里同步到本地列表：卡片 / 行上的标签立刻可见，
+          // 不用等下一次刷新列表。
+          const mode = r.data.colorMode
+          if (mode) {
+            setFiles((prev) =>
+              prev.map((f) =>
+                f.id === selectedId && f.colorMode !== mode ? { ...f, colorMode: mode } : f
+              )
+            )
+            setSelected((prev) =>
+              prev && prev.id === selectedId ? { ...prev, colorMode: mode } : prev
+            )
+          }
+        } else if (!r.ok) message.error(r.error || '解析链接资源失败')
       })
     }
     return () => {
@@ -1381,10 +1824,10 @@ export default function FileLibrary(): JSX.Element {
   // -------------------------------------------------------------------
 
   const handleSetCategory = useCallback(
-    async (file: ProjectFile, nextCategoryId: string | null): Promise<void> => {
+    async (file: ProjectFile, nextCategoryIds: string[]): Promise<void> => {
       setCategorySavingIds((prev) => (prev.includes(file.id) ? prev : [...prev, file.id]))
       try {
-        const r = await api.files.setCategory(file.id, nextCategoryId)
+        const r = await api.files.setCategories(file.id, nextCategoryIds)
         if (r.ok && r.data) {
           patchFile(r.data)
           message.success('已更新分类')
@@ -1576,6 +2019,13 @@ export default function FileLibrary(): JSX.Element {
     if (!r.ok) message.error(r.error || '定位文件失败')
   }, [])
 
+  /** 在资源管理器中打开当前项目根目录：成功不提示，失败才弹错。 */
+  const handleOpenProjectDir = useCallback(async (): Promise<void> => {
+    if (!currentProjectId) return
+    const r = await api.files.openProjectDir(currentProjectId)
+    if (!r.ok) message.error(r.error || '打开文件位置失败')
+  }, [currentProjectId])
+
   // 单击：延迟打开详情，为双击判定留出窗口；若期间触发双击会被取消
   const handleOpen = useCallback((file: ProjectFile): void => {
     if (detailClickTimerRef.current) clearTimeout(detailClickTimerRef.current)
@@ -1604,8 +2054,8 @@ export default function FileLibrary(): JSX.Element {
   )
 
   const handleCategoryChange = useCallback(
-    (file: ProjectFile, nextCategoryId: string | null): void => {
-      void handleSetCategory(file, nextCategoryId)
+    (file: ProjectFile, nextCategoryIds: string[]): void => {
+      void handleSetCategory(file, nextCategoryIds)
     },
     [handleSetCategory]
   )
@@ -1637,8 +2087,84 @@ export default function FileLibrary(): JSX.Element {
   const handleRefresh = useCallback(async (): Promise<void> => {
     clear()
     setVisibleCount(INITIAL_VISIBLE)
-    await Promise.all([loadFiles(), loadCategories(), loadLabels()])
-  }, [clear, loadFiles, loadCategories, loadLabels])
+    await Promise.all([loadFiles(), loadCategories(), loadLabels(), loadGroups(), loadDirs()])
+  }, [clear, loadFiles, loadCategories, loadLabels, loadGroups, loadDirs])
+
+  /** 右键操作（标签 / 分类 / 版本 / 重命名 / 移动 / 复制）成功后刷新列表与文件夹计数。 */
+  const refreshAfterFileAction = useCallback((): void => {
+    void loadFiles({ silent: true })
+    void loadGroups()
+    void loadDirs()
+  }, [loadFiles, loadGroups, loadDirs])
+
+  // 从软件外部拖入文件后：全局拖放组件已完成导入并重新扫描项目，这里只刷新列表 / 分类 /
+  // 汇总文件夹 / 目录索引让文件立即出现（不重复扫描）。detail.projectId 与当前项目不一致时忽略。
+  useEffect(() => {
+    const handler = (event: Event): void => {
+      if (!currentProjectId) return
+      const projectId = (event as CustomEvent<{ projectId?: string }>).detail?.projectId
+      if (projectId && projectId !== currentProjectId) return
+      void Promise.all([
+        loadFiles({ silent: true }),
+        loadCategories(),
+        loadGroups(),
+        loadDirs()
+      ]).catch(() => {
+        // 各加载函数内部已有错误提示，这里只兜底，避免刷新失败冒泡成未捕获异常
+      })
+    }
+    window.addEventListener('dfm:files-imported', handler)
+    return () => window.removeEventListener('dfm:files-imported', handler)
+  }, [currentProjectId, loadFiles, loadCategories, loadGroups, loadDirs])
+
+  /**
+   * 右键菜单分发：复制 / 移动直接执行（移动会弹系统目录选择），
+   * 其余动作交给 FileActionsDialogs 里的弹窗处理。
+   */
+  const handleFileAction = useCallback(
+    (file: ProjectFile, action: FileMenuAction): void => {
+      if (action === 'copy-version' || action === 'copy-branch') {
+        const mode: FileCopyMode = action === 'copy-branch' ? 'branch' : 'version'
+        void (async () => {
+          const r = await api.files.copy(file.id, mode)
+          if (!r.ok) {
+            message.error(r.error || '复制文件失败')
+            return
+          }
+          message.success(mode === 'branch' ? '已复制并增加分支' : '已复制并增加版本号')
+          refreshAfterFileAction()
+        })()
+        return
+      }
+      if (action === 'move') {
+        void (async () => {
+          const r = await api.files.move(file.id)
+          if (!r.ok) {
+            message.error(r.error || '移动文件失败')
+            return
+          }
+          if (!r.data) return // 用户取消了目录选择
+          message.success(`已移动到「${dirLabelOf(r.data.relativePath)}」`)
+          refreshAfterFileAction()
+        })()
+        return
+      }
+      setFileAction({ file, action })
+    },
+    [refreshAfterFileAction]
+  )
+
+  /** 删除成功后把文件从列表移除并清掉详情抽屉。 */
+  const handleFileRemoved = useCallback(
+    (fileId: string): void => {
+      setFiles((prev) => prev.filter((f) => f.id !== fileId))
+      setSelected((prev) => (prev && prev.id === fileId ? null : prev))
+      setFileAction(null)
+      void loadGroups()
+      void loadDirs()
+    },
+    [loadGroups, loadDirs]
+  )
 
   // 重新扫描：进度事件只更新计数（O(1)），列表沿用旧数据并节流刷新，结束再强制校准一次。
   const handleScan = useCallback(async (): Promise<void> => {
@@ -1691,14 +2217,14 @@ export default function FileLibrary(): JSX.Element {
     } finally {
       off()
       if (scanOffRef.current === off) scanOffRef.current = null
-      // 进度条立刻消失（成功 / 失败都一样），再强制刷新一次列表与分类，保证与服务端状态一致。
+      // 进度条立刻消失（成功 / 失败都一样），再强制刷新一次列表 / 分类 / 汇总文件夹，保证与服务端状态一致。
       setScanning(false)
       setScanScanned(0)
       if (projectRef.current === projectId) {
-        await Promise.all([loadFilesRef.current(), loadCategories()])
+        await Promise.all([loadFilesRef.current(), loadCategories(), loadGroups(), loadDirs()])
       }
     }
-  }, [currentProjectId, clear, loadCategories])
+  }, [currentProjectId, clear, loadCategories, loadGroups, loadDirs])
 
   const handleCreateVersion = useCallback(async (): Promise<void> => {
     if (!selected) return
@@ -1755,6 +2281,189 @@ export default function FileLibrary(): JSX.Element {
   }, [])
 
   // -------------------------------------------------------------------
+  // 汇总文件夹 + 批量选择
+  // -------------------------------------------------------------------
+
+  const toggleSelect = useCallback((fileId: string): void => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(fileId)) next.delete(fileId)
+      else next.add(fileId)
+      return next
+    })
+  }, [])
+
+  const clearSelection = useCallback((): void => {
+    setSelectedIds(new Set<string>())
+  }, [])
+
+  // 批量选择开关：打开 / 关闭都清空选择，避免隐藏的选择被误汇总。
+  const handleToggleSelectMode = useCallback((): void => {
+    setSelectMode((prev) => !prev)
+    setSelectedIds(new Set<string>())
+  }, [])
+
+  // 全选当前筛选后的列表（包括尚未渲染的增量行，不只是可见行）。
+  const handleSelectAll = useCallback((): void => {
+    setSelectedIds(new Set(sortedFiles.map((f) => f.id)))
+  }, [sortedFiles])
+
+  const openCreateGroup = useCallback((): void => {
+    setNewGroupName('')
+    setNewGroupNote('')
+    // 当前有勾选文件时默认把它们一起加入
+    setIncludeSelectedOnCreate(selectedIds.size > 0)
+    setCreateGroupOpen(true)
+  }, [selectedIds.size])
+
+  const handleCreateGroup = useCallback(async (): Promise<void> => {
+    if (!currentProjectId) return
+    const name = newGroupName.trim()
+    if (!name) {
+      message.warning('请输入文件夹名称')
+      return
+    }
+    if (name.length > 60) {
+      message.warning('文件夹名称不能超过 60 字')
+      return
+    }
+    const fileIds = includeSelectedOnCreate ? Array.from(selectedIds) : []
+    setCreatingGroup(true)
+    try {
+      const r = await api.groups.create({
+        projectId: currentProjectId,
+        name,
+        note: newGroupNote.trim() || undefined,
+        fileIds
+      })
+      if (r.ok && r.data) {
+        const created = r.data
+        message.success(`已创建文件夹「${created.name}」`)
+        setCreateGroupOpen(false)
+        setNewGroupName('')
+        setNewGroupNote('')
+        setSelectedIds(new Set<string>())
+        await loadGroups()
+        // 创建成功后直接把筛选切到新文件夹
+        setGroupFilter(created.id)
+      } else {
+        message.error(r.error || '创建文件夹失败')
+      }
+    } finally {
+      setCreatingGroup(false)
+    }
+  }, [
+    currentProjectId,
+    newGroupName,
+    newGroupNote,
+    includeSelectedOnCreate,
+    selectedIds,
+    loadGroups
+  ])
+
+  const openRenameGroup = useCallback((): void => {
+    if (!activeGroup) return
+    setRenameGroupName(activeGroup.name)
+    setRenameGroupOpen(true)
+  }, [activeGroup])
+
+  const handleRenameGroup = useCallback(async (): Promise<void> => {
+    if (!activeGroup) return
+    const name = renameGroupName.trim()
+    if (!name) {
+      message.warning('请输入文件夹名称')
+      return
+    }
+    if (name.length > 60) {
+      message.warning('文件夹名称不能超过 60 字')
+      return
+    }
+    setRenamingGroup(true)
+    try {
+      const r = await api.groups.update(activeGroup.id, { name })
+      if (r.ok && r.data) {
+        message.success('已重命名文件夹')
+        setRenameGroupOpen(false)
+        await loadGroups()
+      } else {
+        message.error(r.error || '重命名文件夹失败')
+      }
+    } finally {
+      setRenamingGroup(false)
+    }
+  }, [activeGroup, renameGroupName, loadGroups])
+
+  // 删除只删文件夹本身，不动文件记录与磁盘文件。
+  const handleDeleteGroup = useCallback(async (): Promise<void> => {
+    if (!activeGroup) return
+    const target = activeGroup
+    const r = await api.groups.remove(target.id)
+    if (r.ok) {
+      message.success(`已删除文件夹「${target.name}」`)
+      setGroupFilter(ALL)
+      setSelectedIds(new Set<string>())
+      await loadGroups()
+    } else {
+      message.error(r.error || '删除文件夹失败')
+    }
+  }, [activeGroup, loadGroups])
+
+  // 把已勾选文件汇总到目标文件夹（append，不动文件夹里原有文件）。
+  const handleAddSelectedToGroup = useCallback(
+    async (group: FileGroup): Promise<void> => {
+      const ids = Array.from(selectedIds)
+      if (ids.length === 0) {
+        message.warning('请先勾选要汇总的文件')
+        return
+      }
+      const r = await api.groups.addFiles(group.id, ids)
+      if (r.ok) {
+        message.success(`已汇总 ${ids.length} 个文件到「${group.name}」`)
+        setSelectedIds(new Set<string>())
+        await loadGroups()
+        // 当前筛选是「未汇总」时这些文件已被归类，重新拉一次列表校准显示。
+        if (groupFilter === UNGROUPED) await loadFiles()
+      } else {
+        message.error(r.error || '汇总文件失败')
+      }
+    },
+    [selectedIds, loadGroups, groupFilter, loadFiles]
+  )
+
+  // 把已勾选文件从当前文件夹移出（只改 group.fileIds，不动磁盘文件）。
+  const handleRemoveSelectedFromGroup = useCallback(async (): Promise<void> => {
+    if (!activeGroup) return
+    const inGroup = new Set(activeGroup.fileIds)
+    const ids = Array.from(selectedIds).filter((id) => inGroup.has(id))
+    if (ids.length === 0) {
+      message.warning('请先勾选该文件夹内的文件')
+      return
+    }
+    const rest = activeGroup.fileIds.filter((id) => !selectedIds.has(id))
+    const r = await api.groups.setFiles(activeGroup.id, rest)
+    if (r.ok) {
+      message.success(`已从「${activeGroup.name}」移出 ${ids.length} 个文件`)
+      setSelectedIds(new Set<string>())
+      await loadGroups()
+    } else {
+      message.error(r.error || '移出文件失败')
+    }
+  }, [activeGroup, selectedIds, loadGroups])
+
+  // 「汇总到文件夹」下拉菜单：已有文件夹 + 新建文件夹并汇总。
+  const mergeMenuItems = useMemo<NonNullable<MenuProps['items']>>(
+    () => [
+      ...groups.map((g) => ({
+        key: `g:${g.id}`,
+        label: `${g.name}(${g.fileIds.length})`
+      })),
+      ...(groups.length > 0 ? [{ type: 'divider' as const }] : []),
+      { key: 'new', label: '新建文件夹并汇总', icon: <PlusOutlined /> }
+    ],
+    [groups]
+  )
+
+  // -------------------------------------------------------------------
   // 渲染
   // -------------------------------------------------------------------
 
@@ -1782,20 +2491,25 @@ export default function FileLibrary(): JSX.Element {
             unobserve={unobserveRow}
             style={{ minWidth: 0 }}
           >
-            <FileHoverPopover
-              file={row.file}
-              thumb={thumbProps(row.file)}
-              ensureThumb={ensureThumb}
-            >
-              <FileCard
+            <FileActionsMenu file={row.file} onAction={handleFileAction}>
+              <FileHoverPopover
                 file={row.file}
                 thumb={thumbProps(row.file)}
-                categoryName={categoryNameOf(row.file)}
-                labelMap={labelMap}
-                onOpen={handleOpen}
-                onOpenExternal={handleOpenExternalFile}
-              />
-            </FileHoverPopover>
+                ensureThumb={ensureThumb}
+              >
+                <FileCard
+                  file={row.file}
+                  thumb={thumbProps(row.file)}
+                  categoryName={categoryNamesOf(row.file).join('、') || '未分类'}
+                  labelMap={labelMap}
+                  selectable={selectMode}
+                  selected={selectedIds.has(row.file.id)}
+                  onToggleSelect={toggleSelect}
+                  onOpen={handleOpen}
+                  onOpenExternal={handleOpenExternalFile}
+                />
+              </FileHoverPopover>
+            </FileActionsMenu>
           </ObservedRow>
         ) : null
       )}
@@ -1805,6 +2519,10 @@ export default function FileLibrary(): JSX.Element {
   const renderList = (): JSX.Element => (
     <div style={{ overflowX: 'auto' }}>
       <ListHeader sortKey={sortKey} sortOrder={sortOrder} onToggleSort={handleToggleSort} />
+      {/* 文件夹行：表头之后、文件行之前；目录索引里的空文件夹也会显示（点击不做打开动作） */}
+      {folderGroups.map((group) => (
+        <FolderListRow key={`dir:${group.key}`} label={group.label} count={group.files.length} />
+      ))}
       {visibleRows.map((row) =>
         row.kind === 'file' ? (
           <ObservedRow
@@ -1813,23 +2531,28 @@ export default function FileLibrary(): JSX.Element {
             observe={observeRow}
             unobserve={unobserveRow}
           >
-            <FileHoverPopover
-              file={row.file}
-              thumb={thumbProps(row.file)}
-              ensureThumb={ensureThumb}
-            >
-              <FileListRow
+            <FileActionsMenu file={row.file} onAction={handleFileAction}>
+              <FileHoverPopover
                 file={row.file}
                 thumb={thumbProps(row.file)}
-                labelMap={labelMap}
-                categoryOptions={categoryOptions}
-                categorySaving={categorySavingIds.includes(row.file.id)}
-                onOpen={handleOpen}
-                onOpenExternal={handleOpenExternalFile}
-                onCategoryChange={handleCategoryChange}
-                onReveal={handleRevealFile}
-              />
-            </FileHoverPopover>
+                ensureThumb={ensureThumb}
+              >
+                <FileListRow
+                  file={row.file}
+                  thumb={thumbProps(row.file)}
+                  labelMap={labelMap}
+                  categoryOptions={categoryOptions}
+                  categorySaving={categorySavingIds.includes(row.file.id)}
+                  selectable={selectMode}
+                  selected={selectedIds.has(row.file.id)}
+                  onToggleSelect={toggleSelect}
+                  onOpen={handleOpen}
+                  onOpenExternal={handleOpenExternalFile}
+                  onCategoryChange={handleCategoryChange}
+                  onReveal={handleRevealFile}
+                />
+              </FileHoverPopover>
+            </FileActionsMenu>
           </ObservedRow>
         ) : null
       )}
@@ -1846,6 +2569,7 @@ export default function FileLibrary(): JSX.Element {
             label={row.label}
             count={row.count}
             collapsed={row.collapsed}
+            isType={row.isType}
             onToggle={handleToggleDir}
           />
         ) : (
@@ -1855,23 +2579,28 @@ export default function FileLibrary(): JSX.Element {
             observe={observeRow}
             unobserve={unobserveRow}
           >
-            <FileHoverPopover
-              file={row.file}
-              thumb={thumbProps(row.file)}
-              ensureThumb={ensureThumb}
-            >
-              <FolderFileRow
+            <FileActionsMenu file={row.file} onAction={handleFileAction}>
+              <FileHoverPopover
                 file={row.file}
                 thumb={thumbProps(row.file)}
-                labelMap={labelMap}
-                categoryOptions={categoryOptions}
-                categoryLoading={categorySavingIds.includes(row.file.id)}
-                onOpen={handleOpen}
-                onOpenExternal={handleOpenExternalFile}
-                onCategoryChange={handleCategoryChange}
-                onReveal={handleRevealFile}
-              />
-            </FileHoverPopover>
+                ensureThumb={ensureThumb}
+              >
+                <FolderFileRow
+                  file={row.file}
+                  thumb={thumbProps(row.file)}
+                  labelMap={labelMap}
+                  categoryOptions={categoryOptions}
+                  categoryLoading={categorySavingIds.includes(row.file.id)}
+                  selectable={selectMode}
+                  selected={selectedIds.has(row.file.id)}
+                  onToggleSelect={toggleSelect}
+                  onOpen={handleOpen}
+                  onOpenExternal={handleOpenExternalFile}
+                  onCategoryChange={handleCategoryChange}
+                  onReveal={handleRevealFile}
+                />
+              </FileHoverPopover>
+            </FileActionsMenu>
           </ObservedRow>
         )
       )}
@@ -1963,10 +2692,22 @@ export default function FileLibrary(): JSX.Element {
           onChange={(v: string) => setCategoryId(v === ALL ? undefined : v)}
         />
         <Select
+          style={{ width: 150 }}
+          value={fileTypeKey}
+          options={typeFilterOptions}
+          onChange={(v: string) => setFileTypeKey(v)}
+        />
+        <Select
           style={{ width: 160 }}
           value={labelId ?? ALL}
           options={labelFilterOptions}
           onChange={(v: string) => setLabelId(v === ALL ? undefined : v)}
+        />
+        <Select
+          style={{ width: 190 }}
+          value={groupFilter}
+          options={groupFilterOptions}
+          onChange={(v: string) => setGroupFilter(v)}
         />
         <Input.Search
           allowClear
@@ -1982,16 +2723,35 @@ export default function FileLibrary(): JSX.Element {
           options={[
             { value: 'grid', label: '网格', icon: <AppstoreOutlined /> },
             { value: 'list', label: '列表', icon: <BarsOutlined /> },
-            { value: 'folder', label: '文件夹', icon: <FolderOutlined /> }
+            { value: 'folder', label: '文件夹', icon: <FolderOutlined /> },
+            { value: 'type', label: '类型', icon: <TagsOutlined /> }
           ]}
         />
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void handleRefresh()}>
           刷新
         </Button>
-        <Button icon={<SyncOutlined />} loading={scanning} onClick={() => void handleScan()}>
+        <Button
+          icon={<SyncOutlined />}
+          loading={scanning}
+          title="重新扫描项目文件；也可从资源管理器拖入文件导入"
+          onClick={() => void handleScan()}
+        >
           重新扫描
         </Button>
-        <Text type="secondary">共 {files.length} 个文件</Text>
+        <Button icon={<FolderOpenOutlined />} onClick={() => void handleOpenProjectDir()}>
+          打开文件位置
+        </Button>
+        <Button icon={<PlusOutlined />} onClick={openCreateGroup}>
+          新建文件夹
+        </Button>
+        <Button
+          type={selectMode ? 'primary' : 'default'}
+          icon={<CheckSquareOutlined />}
+          onClick={handleToggleSelectMode}
+        >
+          批量选择
+        </Button>
+        <Text type="secondary">共 {filteredCount} 个文件</Text>
         {scanning && (
           <Text type="secondary">
             <Spin size="small" style={{ marginInlineEnd: 6 }} />
@@ -1999,6 +2759,100 @@ export default function FileLibrary(): JSX.Element {
           </Text>
         )}
       </Space>
+
+      {/* 当前汇总文件夹：显示名称 / 备注，并提供重命名、移出所选、删除 */}
+      {activeGroup && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            flexWrap: 'wrap',
+            marginBottom: 12,
+            padding: '8px 12px',
+            background: '#fffbe6',
+            border: '1px solid #ffe58f',
+            borderRadius: 8
+          }}
+        >
+          <FolderOpenOutlined style={{ color: '#faad14' }} />
+          <Text strong>{activeGroup.name}</Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            {activeGroup.fileIds.length} 个文件
+            {activeGroup.note ? ` · ${activeGroup.note}` : ''}
+          </Text>
+          <div style={{ flex: 1 }} />
+          <Button size="small" icon={<EditOutlined />} onClick={openRenameGroup}>
+            重命名
+          </Button>
+          <Button
+            size="small"
+            icon={<MinusCircleOutlined />}
+            disabled={selectedIds.size === 0}
+            onClick={() => void handleRemoveSelectedFromGroup()}
+          >
+            移出所选
+          </Button>
+          <Popconfirm
+            title="删除文件夹"
+            description="只删除文件夹，不会删除磁盘上的文件。"
+            okText="删除"
+            cancelText="取消"
+            okButtonProps={{ danger: true }}
+            onConfirm={() => void handleDeleteGroup()}
+          >
+            <Button size="small" danger icon={<DeleteOutlined />}>
+              删除文件夹
+            </Button>
+          </Popconfirm>
+        </div>
+      )}
+
+      {selectMode && (
+        <Space
+          wrap
+          style={{
+            marginBottom: 12,
+            padding: '8px 12px',
+            background: '#f6ffed',
+            border: '1px solid #b7eb8f',
+            borderRadius: 8
+          }}
+        >
+          <Text strong>已选 {selectedIds.size} 个</Text>
+          <Button size="small" icon={<CheckSquareOutlined />} onClick={handleSelectAll}>
+            全选当前列表
+          </Button>
+          <Button size="small" disabled={selectedIds.size === 0} onClick={clearSelection}>
+            清空选择
+          </Button>
+          <Dropdown
+            trigger={['click']}
+            disabled={selectedIds.size === 0}
+            menu={{
+              items: mergeMenuItems,
+              onClick: ({ key }) => {
+                if (key === 'new') {
+                  openCreateGroup()
+                  return
+                }
+                if (!key.startsWith('g:')) return
+                const group = groups.find((g) => g.id === key.slice(2))
+                if (group) void handleAddSelectedToGroup(group)
+              }
+            }}
+          >
+            <Button
+              size="small"
+              type="primary"
+              icon={<FolderOutlined />}
+              disabled={selectedIds.size === 0}
+            >
+              汇总到文件夹 <DownOutlined />
+            </Button>
+          </Dropdown>
+        </Space>
+      )}
 
       {loadError && files.length === 0 ? (
         <Alert
@@ -2015,9 +2869,15 @@ export default function FileLibrary(): JSX.Element {
         <div style={{ textAlign: 'center', padding: 48 }}>
           <Spin />
         </div>
-      ) : files.length === 0 ? (
+      ) : typeFilteredFiles.length === 0 && !showGroupedTree ? (
         <Empty
-          description={hasFilter ? '没有匹配的文件' : '暂无文件，点击「重新扫描」导入项目文件'}
+          description={
+            activeGroup && !categoryId && !labelId && !search
+              ? '该文件夹还没有文件：勾选文件后点「汇总到文件夹」'
+              : hasFilter
+                ? '没有匹配的文件'
+                : '暂无文件，点击「重新扫描」导入项目文件，或从资源管理器拖入文件'
+          }
         />
       ) : (
         <>
@@ -2032,7 +2892,7 @@ export default function FileLibrary(): JSX.Element {
             </div>
           ) : (
             <div style={{ textAlign: 'center', padding: '16px 0', color: '#bfbfbf', fontSize: 12 }}>
-              已加载全部 {files.length} 个文件
+              已加载全部 {filteredCount} 个文件
             </div>
           )}
         </>
@@ -2073,6 +2933,9 @@ export default function FileLibrary(): JSX.Element {
                 <Descriptions.Item label="类型">
                   {fileTypeMeta(selected.ext).label}（{extLabel(selected.ext)}）
                 </Descriptions.Item>
+                <Descriptions.Item label="色彩模式">
+                  {parseResult ? colorModeLabel(parseResult.colorMode) : '—'}
+                </Descriptions.Item>
                 <Descriptions.Item label="大小">{formatSize(selected.size)}</Descriptions.Item>
                 <Descriptions.Item label="修改时间">{formatTime(selected.mtime)}</Descriptions.Item>
                 <Descriptions.Item label="所在文件夹">
@@ -2088,16 +2951,23 @@ export default function FileLibrary(): JSX.Element {
               <Divider orientation="left" style={{ margin: '16px 0 12px' }}>
                 分类
               </Divider>
+              <div style={{ color: '#8c8c8c', fontSize: 12, marginTop: 8 }}>
+                当前分类：{categoryNamesOf(selected).join('、') || '未分类'}
+              </div>
               <Select
+                mode="multiple"
                 allowClear
-                style={{ width: '100%' }}
-                placeholder="选择分类（可清除）"
-                value={selected.categoryId ?? undefined}
+                style={{ width: '100%', marginTop: 8 }}
+                placeholder="选择分类（可多选，可清除）"
+                value={selected.categoryIds ?? []}
                 options={categoryOptions}
                 showSearch
+                maxTagCount="responsive"
                 optionFilterProp="label"
                 loading={categorySavingIds.includes(selected.id)}
-                onChange={(v?: string) => void handleSetCategory(selected, v ?? null)}
+                onChange={(v?: string[]) =>
+                  void handleSetCategory(selected, Array.isArray(v) ? v : [])
+                }
               />
 
               <Divider orientation="left" style={{ margin: '16px 0 12px' }}>
@@ -2167,6 +3037,22 @@ export default function FileLibrary(): JSX.Element {
 
               {parseable && (
                 <>
+                  {/* 色卡：解析完成且有色值时展示，点击色块复制 hex */}
+                  {!parseLoading && parseResult && (
+                    <>
+                      <Divider orientation="left" style={{ margin: '16px 0 12px' }}>
+                        色卡
+                        {parseResult.colors && parseResult.colors.length > 0
+                          ? `（${parseResult.colors.length}）`
+                          : ''}
+                      </Divider>
+                      {parseResult.colors && parseResult.colors.length > 0 ? (
+                        <ColorSwatchGrid colors={parseResult.colors} />
+                      ) : (
+                        <Text type="secondary">未识别到色值</Text>
+                      )}
+                    </>
+                  )}
                   <Divider orientation="left" style={{ margin: '16px 0 12px' }}>
                     链接资源
                   </Divider>
@@ -2478,6 +3364,88 @@ export default function FileLibrary(): JSX.Element {
           tokenSeparators={[',', '，']}
         />
       </Modal>
+
+      {/* 汇总文件夹：新建（可选把当前勾选文件一起加入） */}
+      <Modal
+        title="新建汇总文件夹"
+        open={createGroupOpen}
+        onOk={() => void handleCreateGroup()}
+        onCancel={() => {
+          if (!creatingGroup) setCreateGroupOpen(false)
+        }}
+        okText="创建"
+        cancelText="取消"
+        confirmLoading={creatingGroup}
+        maskClosable={!creatingGroup}
+        destroyOnHidden
+      >
+        <div style={{ marginBottom: 12 }}>
+          <Text type="secondary">名称（必填，最多 60 字）</Text>
+          <Input
+            style={{ marginTop: 6 }}
+            maxLength={60}
+            showCount
+            placeholder="例如：画册定稿"
+            value={newGroupName}
+            onChange={(e) => setNewGroupName(e.target.value)}
+            onPressEnter={() => void handleCreateGroup()}
+          />
+        </div>
+        <div style={{ marginBottom: 12 }}>
+          <Text type="secondary">备注（可选）</Text>
+          <Input.TextArea
+            style={{ marginTop: 6 }}
+            rows={3}
+            maxLength={200}
+            showCount
+            placeholder="说明这个文件夹的用途"
+            value={newGroupNote}
+            onChange={(e) => setNewGroupNote(e.target.value)}
+          />
+        </div>
+        {selectedIds.size > 0 && (
+          <Checkbox
+            checked={includeSelectedOnCreate}
+            onChange={(e) => setIncludeSelectedOnCreate(e.target.checked)}
+          >
+            同时把已选的 {selectedIds.size} 个文件加入
+          </Checkbox>
+        )}
+      </Modal>
+
+      {/* 汇总文件夹：重命名 */}
+      <Modal
+        title="重命名汇总文件夹"
+        open={renameGroupOpen}
+        onOk={() => void handleRenameGroup()}
+        onCancel={() => {
+          if (!renamingGroup) setRenameGroupOpen(false)
+        }}
+        okText="保存"
+        cancelText="取消"
+        confirmLoading={renamingGroup}
+        maskClosable={!renamingGroup}
+        destroyOnHidden
+      >
+        <Input
+          maxLength={60}
+          showCount
+          placeholder="文件夹名称"
+          value={renameGroupName}
+          onChange={(e) => setRenameGroupName(e.target.value)}
+          onPressEnter={() => void handleRenameGroup()}
+        />
+      </Modal>
+
+      {/* 右键菜单的弹窗：设置标签 / 分类 / 增加节点（版本）/ 重命名 / 删除 */}
+      <FileActionsDialogs
+        request={fileAction}
+        labels={labels}
+        categoryOptions={categoryOptions}
+        onClose={() => setFileAction(null)}
+        onChanged={refreshAfterFileAction}
+        onRemoved={handleFileRemoved}
+      />
     </div>
   )
 }

@@ -1,6 +1,7 @@
 import { BrowserWindow, dialog, ipcMain } from 'electron'
 import { isAbsolute, join, relative, resolve } from 'path'
-import { copy, ensureDir, ensureDirSync, existsSync } from 'fs-extra'
+import { rmdirSync } from 'fs'
+import { copy, ensureDir, ensureDirSync, existsSync, remove } from 'fs-extra'
 import { CH } from '@shared/types'
 import type { IpcResult, StorageInfo } from '@shared/types'
 import {
@@ -10,10 +11,21 @@ import {
   setConfiguredDataDir
 } from '@/config'
 import { store } from '@/store'
-import { initLogger, logInfo } from '@/util/logger'
+import { initLogger, logInfo, logWarn } from '@/util/logger'
+import { isPathInside, validateOutputDir } from '@/util/security'
 
 /** 需要随数据目录一起迁移的条目（相对于数据目录的路径）。 */
-const MIGRATION_ENTRIES = ['db.json', 'thumbs', 'versions', 'logs'] as const
+const MIGRATION_ENTRIES = [
+  'db.json',
+  'thumbs',
+  'versions',
+  'logs',
+  'canvas',
+  'brand'
+] as const
+
+/** 最近一次由主进程目录对话框选中的存储位置；appSetStorage 只接受这个路径。 */
+let dialogPickedStorageDir: string | null = null
 
 const ok = <T>(data: T): IpcResult<T> => ({ ok: true, data })
 const fail = (error: string): IpcResult<never> => ({ ok: false, error })
@@ -68,6 +80,32 @@ async function migrateData(fromDir: string, toDir: string): Promise<void> {
   }
 }
 
+/**
+ * 迁移并成功切换后清理旧数据目录：删除已经复制到新目录的条目
+ * （db.json / thumbs / versions / logs），旧目录变空时一并删掉。
+ * 清理失败不影响切换结果（新目录数据完整），只写日志。
+ */
+async function cleanupOldData(fromDir: string): Promise<void> {
+  const removed: string[] = []
+  for (const name of MIGRATION_ENTRIES) {
+    const src = join(fromDir, name)
+    if (!existsSync(src)) continue
+    try {
+      await remove(src)
+      removed.push(name)
+    } catch (err) {
+      logWarn('清理旧数据失败', { path: src, error: errorMessage(err) })
+    }
+  }
+  try {
+    // 只删空目录：旧位置若还有用户自己放的文件则保留
+    rmdirSync(fromDir)
+  } catch {
+    /* 目录非空或不存在：忽略 */
+  }
+  logInfo('已清理旧数据目录', { dir: fromDir, removed })
+}
+
 /** 注册存储位置相关 IPC：查询 / 选择目录 / 迁移切换。 */
 export function registerStorageIpc(): void {
   ipcMain.handle(CH.appGetStorage, async (): Promise<IpcResult<StorageInfo>> => {
@@ -91,7 +129,10 @@ export function registerStorageIpc(): void {
         const r = win
           ? await dialog.showOpenDialog(win, options)
           : await dialog.showOpenDialog(options)
-        return ok(r.canceled ? null : (r.filePaths[0] ?? null))
+        const chosen = r.canceled ? null : (r.filePaths[0] ?? null)
+        // 只允许随后迁移到这次对话框选中的目录，渲染进程无法凭空指定任意路径
+        if (chosen) dialogPickedStorageDir = chosen
+        return ok(chosen)
       } catch (err) {
         return fail(`选择存储位置失败：${errorMessage(err)}`)
       }
@@ -108,12 +149,38 @@ export function registerStorageIpc(): void {
         const current = getConfiguredDataDir()
         // 目标就是当前目录：无需迁移，直接返回现状
         if (samePath(target, current)) return ok(currentStorageInfo())
+        // 迁移目标必须是目录对话框刚刚选中的路径，不能由渲染进程直接指定
+        if (!dialogPickedStorageDir || !samePath(target, dialogPickedStorageDir)) {
+          return fail('请先通过「选择新位置」按钮选择存储目录')
+        }
+        const dirError = validateOutputDir(target)
+        if (dirError) return fail(dirError)
+        // 目标目录已经有一份数据时不切换，避免覆盖 / 混合另一份 db.json
+        if (existsSync(join(target, 'db.json'))) {
+          return fail('目标目录已有数据（db.json），请选择空目录')
+        }
+        // 数据目录不能与任何项目目录互相包含，避免覆盖项目文件
+        for (const p of store.data.projects) {
+          const root = (p.rootPath ?? '').trim()
+          if (!root) continue
+          if (isPathInside(root, target) || isPathInside(target, root)) {
+            return fail('存储位置不能与项目目录重叠')
+          }
+        }
         if (isInside(current, target)) {
           return fail('不能选择当前数据目录的子目录')
+        }
+        // 当前目录位于目标内部时同样不允许，避免数据目录嵌套后复制 / 清理关系混乱
+        if (isInside(target, current)) {
+          return fail('不能选择当前数据目录的上级目录')
         }
 
         // 目标目录可能还不存在，先创建；创建失败不切换指针
         ensureDirSync(target)
+
+        // 迁移前先把旧目录内的绝对路径转成相对路径，并把防抖中的修改落盘
+        await store.relativizeStoredPaths()
+        await store.flush()
 
         // 先迁移数据，迁移全部成功后才切换指针
         try {
@@ -143,6 +210,8 @@ export function registerStorageIpc(): void {
         }
         initLogger()
         logInfo('存储位置已切换', { from: current, to: target })
+        // 切换成功后再清理旧位置：数据已完整复制到新目录，旧文件不再需要
+        await cleanupOldData(current)
         return ok(currentStorageInfo())
       } catch (err) {
         return fail(`切换存储位置失败：${errorMessage(err)}`)
