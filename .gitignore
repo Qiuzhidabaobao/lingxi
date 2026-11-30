@@ -10,3 +10,6 @@ release/
 .env
 .env.*
 design-fm-location.json
+__pycache__/
+*.pyc
+.gh-token
