@@ -26,6 +26,7 @@ import {
   DeleteOutlined,
   FileTextOutlined,
   FolderOpenOutlined,
+  InfoCircleOutlined,
   PictureOutlined,
   ReloadOutlined,
   ThunderboltOutlined
@@ -33,14 +34,22 @@ import {
 import { contrastTextFor, useAppearanceStore } from '@/appearance/store'
 import type { OverlayMode, SidebarTextMode } from '@/appearance/store'
 import { api } from '@/api'
-import type { AppSettings, CacheStats, StorageInfo } from '@shared/types'
+import {
+  APP_COPYRIGHT,
+  APP_LICENSE,
+  APP_NAME,
+  APP_RELEASE_NOTES,
+  APP_REPO_URL,
+  APP_USAGE_STEPS
+} from '@shared/about'
+import type { AppAboutInfo, AppSettings, CacheStats, StorageInfo } from '@shared/types'
 
 interface SettingsDrawerProps {
   open: boolean
   onClose: () => void
 }
 
-type SettingsTab = 'appearance' | 'storage' | 'logs'
+type SettingsTab = 'appearance' | 'storage' | 'logs' | 'about'
 
 /** 缩略图自动清理的默认天数（与主进程 DEFAULT_SETTINGS 保持一致）。 */
 const DEFAULT_AUTO_CLEAN_DAYS = 30
@@ -61,7 +70,21 @@ function formatSize(bytes: number): string {
   return `${value.toFixed(1)} ${units[index]}`
 }
 
-/** 右上角「设置」抽屉：外观 / 存储位置 / 日志 三个页签。 */
+/** 把 Node 的 process.platform 转成易读的平台名称。 */
+function formatPlatform(platform: string | undefined): string {
+  switch (platform) {
+    case 'win32':
+      return 'Windows'
+    case 'darwin':
+      return 'macOS'
+    case 'linux':
+      return 'Linux'
+    default:
+      return platform || '未知'
+  }
+}
+
+/** 右上角「设置」抽屉：外观 / 存储位置 / 日志 / 关于 四个页签。 */
 export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): JSX.Element {
   const {
     bgImage,
@@ -99,6 +122,10 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
   const [cleaningCache, setCleaningCache] = useState(false)
   const [savingAutoDays, setSavingAutoDays] = useState(false)
   const [autoCleaning, setAutoCleaning] = useState(false)
+  // 「关于」页运行时信息
+  const [about, setAbout] = useState<AppAboutInfo | null>(null)
+  const [aboutLoading, setAboutLoading] = useState(false)
+  const [aboutError, setAboutError] = useState<string | null>(null)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
   // 卸载标记：所有异步回调在 setState 前统一检查，避免组件卸载后更新状态
@@ -179,6 +206,32 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
   useEffect(() => {
     if (open && activeTab === 'storage') void loadStorage()
   }, [open, activeTab, loadStorage])
+
+  // 读取「关于」页运行时信息（版本号、Electron、运行平台等），只从主进程取，不展示本地路径
+  const loadAbout = useCallback(async (): Promise<void> => {
+    if (!aliveRef.current) return
+    setAboutLoading(true)
+    setAboutError(null)
+    try {
+      const res = await api.common.about()
+      if (!aliveRef.current) return
+      if (res.ok && res.data) {
+        setAbout(res.data)
+      } else {
+        setAboutError(res.error || '读取应用信息失败')
+      }
+    } catch (err) {
+      if (!aliveRef.current) return
+      setAboutError(err instanceof Error ? err.message : '读取应用信息失败')
+    } finally {
+      if (aliveRef.current) setAboutLoading(false)
+    }
+  }, [])
+
+  // 打开抽屉或切到「关于」页签时重新拉取，保证版本号与主进程一致
+  useEffect(() => {
+    if (open && activeTab === 'about') void loadAbout()
+  }, [open, activeTab, loadAbout])
 
   // 打开抽屉或切到「存储」页签时，重新加载缓存占用与自动清理设置
   useEffect(() => {
@@ -747,6 +800,147 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
     </Space>
   )
 
+  // 展示用的合并值：优先取主进程返回的信息，缺失时回退到共享常量
+  const aboutVersion = about?.version ?? ''
+  const aboutLicense = about?.license || APP_LICENSE
+  const aboutRepoUrl = about?.repoUrl || APP_REPO_URL
+  const aboutCopyright = about?.copyright || APP_COPYRIGHT
+  const aboutName = about?.name || APP_NAME
+
+  const aboutPane = (
+    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      {!about && !aboutError ? (
+        <div style={{ padding: '48px 0', textAlign: 'center' }}>
+          <Spin />
+        </div>
+      ) : (
+        <>
+          {/* 软件名与当前版本 */}
+          <div>
+            <Space align="center" wrap size={8}>
+              <Typography.Title level={4} style={{ margin: 0 }}>
+                {aboutName}
+              </Typography.Title>
+              <Tag color="blue">{aboutVersion ? `v${aboutVersion}` : '版本未知'}</Tag>
+            </Space>
+            <Typography.Paragraph type="secondary" style={{ margin: '4px 0 0' }}>
+              本地优先的设计 / 品牌团队文件管理工具
+            </Typography.Paragraph>
+          </div>
+
+          {aboutError ? (
+            <Alert
+              type="warning"
+              showIcon
+              message={aboutError}
+              action={
+                <Button size="small" loading={aboutLoading} onClick={() => void loadAbout()}>
+                  重试
+                </Button>
+              }
+            />
+          ) : null}
+
+          {/* 版本信息 */}
+          <Descriptions
+            bordered
+            column={1}
+            size="small"
+            items={[
+              {
+                key: 'version',
+                label: '软件版本',
+                children: aboutVersion ? `v${aboutVersion}` : '未知'
+              },
+              {
+                key: 'electron',
+                label: 'Electron',
+                children: about?.electron || '未知'
+              },
+              {
+                key: 'platform',
+                label: '运行平台',
+                children: formatPlatform(about?.platform)
+              },
+              {
+                key: 'license',
+                label: '开源协议',
+                children: <Tag color="blue">{aboutLicense}</Tag>
+              }
+            ]}
+          />
+
+          <Divider orientation="left" plain style={{ margin: 0 }}>
+            更新说明
+          </Divider>
+
+          {/* 更新说明：最新版本在前，当前运行版本打绿色标记 */}
+          {APP_RELEASE_NOTES.map((note) => {
+            const isCurrent = aboutVersion !== '' && note.version === aboutVersion
+            return (
+              <div key={note.version}>
+                <Space wrap size={8}>
+                  <Typography.Text strong>v{note.version}</Typography.Text>
+                  <Typography.Text type="secondary">{note.date}</Typography.Text>
+                  {isCurrent && <Tag color="green">当前版本</Tag>}
+                </Space>
+                <ul style={{ margin: '6px 0 0', paddingLeft: 20 }}>
+                  {note.items.map((item, index) => (
+                    <li key={`${note.version}-${index}`} style={{ marginBottom: 4 }}>
+                      <Typography.Text>{item}</Typography.Text>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )
+          })}
+
+          <Divider orientation="left" plain style={{ margin: 0 }}>
+            操作说明
+          </Divider>
+
+          <ol style={{ margin: 0, paddingLeft: 20 }}>
+            {APP_USAGE_STEPS.map((step, index) => (
+              <li key={`usage-${index}`} style={{ marginBottom: 6 }}>
+                <Typography.Text>{step}</Typography.Text>
+              </li>
+            ))}
+          </ol>
+
+          <Divider orientation="left" plain style={{ margin: 0 }}>
+            开源协议与版权
+          </Divider>
+
+          <div>
+            <Typography.Paragraph style={{ marginBottom: 8 }}>
+              代码采用 <Typography.Text strong>Apache License 2.0</Typography.Text> 许可。
+            </Typography.Paragraph>
+            <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
+              再分发或修改时需保留 <Typography.Text code>LICENSE</Typography.Text>、
+              <Typography.Text code>NOTICE</Typography.Text> 与版权声明；修改过的文件需注明改动与日期；
+              软件名称与 Logo 不随代码许可授权。
+            </Typography.Paragraph>
+            <Typography.Text type="secondary">版权归属：{aboutCopyright}</Typography.Text>
+          </div>
+
+          {/* 底部仓库地址：点击由主进程交给系统浏览器打开 */}
+          <div
+            style={{
+              textAlign: 'center',
+              marginTop: 24,
+              paddingTop: 16,
+              borderTop: '1px solid #f0f0f0'
+            }}
+          >
+            <Typography.Link href={aboutRepoUrl} target="_blank" rel="noreferrer">
+              {aboutRepoUrl}
+            </Typography.Link>
+          </div>
+        </>
+      )}
+    </Space>
+  )
+
   return (
     <Drawer title="设置" width={460} open={open} onClose={onClose}>
       <Tabs
@@ -755,7 +949,17 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
         items={[
           { key: 'appearance', label: '外观', children: appearancePane },
           { key: 'storage', label: '存储', children: storagePane },
-          { key: 'logs', label: '日志', children: logsPane }
+          { key: 'logs', label: '日志', children: logsPane },
+          {
+            key: 'about',
+            label: (
+              <span>
+                <InfoCircleOutlined style={{ marginRight: 4 }} />
+                关于
+              </span>
+            ),
+            children: aboutPane
+          }
         ]}
       />
     </Drawer>
