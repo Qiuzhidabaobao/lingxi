@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -34,16 +35,20 @@ def find_token() -> str:
         if tok:
             return tok
     here = os.path.dirname(os.path.abspath(__file__))
-    for candidate in (
-        os.path.join(os.path.dirname(here), ".gh-token"),
-        os.path.join(here, ".gh-token"),
-    ):
+    # 从脚本目录逐层向上找 .gh-token（脚本在 <仓库>/tools/，令牌放在仓库上一级也可）
+    current = here
+    for _ in range(4):
+        candidate = os.path.join(current, ".gh-token")
         if os.path.isfile(candidate):
             with open(candidate, "r", encoding="utf-8") as f:
                 tok = f.read().strip()
             if tok:
                 return tok
-    sys.exit("找不到令牌：请设置环境变量 GH_TOKEN，或把令牌写进工作区根目录的 .gh-token")
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    sys.exit("找不到令牌：请设置环境变量 GH_TOKEN，或把令牌写进仓库根目录/上一级目录的 .gh-token")
 
 
 def call(method: str, url: str, token: str, payload=None, body: bytes | None = None,
@@ -99,8 +104,27 @@ def remote_assets(repo: str, release_id: int, token: str) -> dict[str, dict]:
     return {a["name"]: a for a in data}
 
 
-def upload(repo: str, release_id: int, path: str, token: str, existing: dict[str, dict]) -> None:
-    name = os.path.basename(path)
+def asset_name_for(path: str, override: str | None = None) -> str:
+    """附件名。
+
+    GitHub 的上传接口会把 `name` 参数里的非 ASCII 字符静默丢掉
+    （实测「灵析管理-测试B.txt」存成「-.B.txt」），所以非 ASCII 文件名
+    统一转成 ASCII 名称，中文保留在 Release 标题与说明里。
+    """
+    if override:
+        return override
+    base = os.path.basename(path)
+    if base.isascii():
+        return base
+    stem, ext = os.path.splitext(base)
+    match = re.search(r"\d+\.\d+\.\d+", stem)
+    version = f"-{match.group(0)}" if match else ""
+    return f"Lingxi-Manager-Setup{version}{ext}"
+
+
+def upload(repo: str, release_id: int, path: str, token: str, existing: dict[str, dict],
+           name: str | None = None) -> None:
+    name = asset_name_for(path, name)
     size = os.path.getsize(path)
     if name in existing:
         if existing[name]["size"] == size:
@@ -130,7 +154,10 @@ def main() -> None:
     parser.add_argument("--notes", help="发布说明文件（Markdown），作为 Release 正文")
     parser.add_argument("--repo", default=DEFAULT_REPO, help=f"owner/repo，默认 {DEFAULT_REPO}")
     parser.add_argument("--tag", help="自定义标签，默认 v<version>")
+    parser.add_argument("--asset-name", help="单个附件时指定附件名（需为 ASCII）")
     args = parser.parse_args()
+    if args.asset_name and len(args.file) > 1:
+        sys.exit("--asset-name 只能配合单个 --file 使用")
 
     token = find_token()
     tag = args.tag or f"v{args.version}"
@@ -149,7 +176,7 @@ def main() -> None:
     release = ensure_release(args.repo, tag, f"灵析管理 {args.version}", notes, token)
     existing = remote_assets(args.repo, release["id"], token)
     for path in args.file:
-        upload(args.repo, release["id"], path, token, existing)
+        upload(args.repo, release["id"], path, token, existing, args.asset_name)
     print(f"全部完成：https://github.com/{args.repo}/releases/tag/{tag}")
 
 
