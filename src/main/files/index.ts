@@ -1,11 +1,14 @@
-import { ipcMain, nativeImage, shell } from 'electron'
-import { basename, dirname, extname, join, relative } from 'path'
+import { BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electron'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path'
 import { nanoid } from 'nanoid'
 import {
   copySync,
   ensureDirSync,
   existsSync,
   readFileSync,
+  readdirSync,
+  removeSync,
+  renameSync,
   statSync,
   writeFileSync
 } from 'fs-extra'
@@ -13,6 +16,14 @@ import { CH } from '@shared/types'
 import type { FileCopyMode, FileVersion, ProjectFile, ThumbResult } from '@shared/types'
 import { FINAL_LABEL_NAME, store } from '@/store'
 import { toPosix } from '@/util/paths'
+import {
+  hasReservedDeviceName,
+  isDangerousRealFile,
+  isPathInside,
+  isRealPathInside,
+  isValidFileId,
+  resolveProjectFile
+} from '@/util/security'
 
 /** 内置「分支稿」标注的名称：branch 模式复制时自动打上该标注。 */
 const BRANCH_LABEL_NAME = '分支稿'
@@ -43,12 +54,146 @@ function recomputeIsFinal(file: ProjectFile): void {
   )
 }
 
+/**
+ * 只保留真实存在的标注 id：渲染进程可以传任意字符串，写库前先与现有标注取交集，
+ * 避免不存在 / 已删除的 id 污染索引，也让「按标注导出」的范围始终有意义。
+ */
+function sanitizeLabelIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const valid = new Set(store.data.labels.map((l) => l.id))
+  const out: string[] = []
+  for (const id of value) {
+    if (typeof id !== 'string' || !valid.has(id) || out.includes(id)) continue
+    out.push(id)
+  }
+  return out
+}
+
+/**
+ * 校验并归一化分类 id 数组：只接受当前文件所属项目下真实存在的分类，逐个校验并去重。
+ * 任何一个分类不存在 / 不属于该项目时返回 null（调用方统一回「分类不存在」）。
+ */
+function sanitizeCategoryIds(projectId: string, value: string[]): string[] | null {
+  const out: string[] = []
+  for (const id of value) {
+    if (typeof id !== 'string') return null
+    const cat = store.data.categories.find((c) => c.id === id)
+    if (!cat || cat.projectId !== projectId) return null
+    if (!out.includes(id)) out.push(id)
+  }
+  return out
+}
+
 function fail(error: string): { ok: false; error: string } {
   return { ok: false, error }
 }
 
 function catchError(e: unknown, fallback: string): { ok: false; error: string } {
   return fail(e instanceof Error ? e.message : fallback)
+}
+
+// ---------------------------------------------------------------------
+// 文件重命名 / 移动 / 删除 用到的工具函数
+// ---------------------------------------------------------------------
+
+/** 文件名中不允许出现的字符（Windows 命名规则）。 */
+const ILLEGAL_NAME_PATTERN = /[<>:"/\\|?*\u0000-\u001f]/
+/** 文件名长度上限（含扩展名），避免超出文件系统限制。 */
+const MAX_FILE_NAME_LENGTH = 200
+
+/** 文件所属项目根目录；项目不存在时返回 null。 */
+function rootOf(file: ProjectFile): string | null {
+  return store.getProjectRoot(file.projectId)
+}
+
+/** 文件在磁盘上的绝对路径；越界（含相对路径带 .. / 链接跳出项目根）时直接抛错。 */
+function absOf(root: string, file: ProjectFile): string {
+  const abs = resolveProjectFile(root, file.relativePath)
+  if (!abs) throw new Error('文件路径不在项目目录内')
+  return abs
+}
+
+/** 两个路径是否指向同一个文件（Windows 下大小写不敏感）。 */
+function sameFile(a: string, b: string): boolean {
+  try {
+    const left = resolve(a)
+    const right = resolve(b)
+    return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right
+  } catch {
+    return a === b
+  }
+}
+
+/** 目标是否位于项目根目录内（含根目录自身）。 */
+function isInsideRoot(root: string, target: string): boolean {
+  try {
+    const rel = relative(resolve(root), resolve(target))
+    return !rel.startsWith('..') && !isAbsolute(rel)
+  } catch {
+    return false
+  }
+}
+
+/** 项目内是否已有其它文件占用同一 relativePath（改名 / 移动时的唯一性校验）。 */
+function hasPathConflict(projectId: string, relPath: string, excludeId: string): boolean {
+  const target = toPosix(relPath)
+  return store.data.files.some(
+    (f) => f.id !== excludeId && f.projectId === projectId && toPosix(f.relativePath) === target
+  )
+}
+
+/** 删除某文件的缩略图缓存（原图缩略图 + 各尺寸小图）。 */
+function removeThumbCache(fileId: string): void {
+  try {
+    const dir = store.getThumbsDir()
+    if (!existsSync(dir)) return
+    for (const name of readdirSync(dir)) {
+      if (name === `${fileId}.png` || name.startsWith(`${fileId}@`)) {
+        removeSync(join(dir, name))
+      }
+    }
+  } catch {
+    /* 缩略图只是缓存：删除失败忽略 */
+  }
+}
+
+/** 删除某文件的版本快照目录。 */
+function removeVersionSnapshots(fileId: string): void {
+  try {
+    removeSync(join(store.getVersionsDir(), fileId))
+  } catch {
+    /* 快照目录删除失败忽略 */
+  }
+}
+
+/**
+ * 把当前工作文件复制成一份版本快照（versions/<fileId>/v<n><ext>），并更新索引计数。
+ * snapshotPath 以「相对数据目录」的路径入库：迁移数据目录 / 重启后仍能按新目录解析。
+ */
+function createSnapshotVersion(file: ProjectFile, absPath: string, note?: string): FileVersion {
+  const versions = store.data.versions.filter((v) => v.fileId === file.id)
+  const versionNo = versions.reduce((m, v) => Math.max(m, v.versionNo), 0) + 1
+
+  const snapDir = join(store.getVersionsDir(), file.id)
+  ensureDirSync(snapDir)
+  const ext = file.ext || extname(file.relativePath)
+  const snapshotAbs = join(snapDir, `v${versionNo}${ext}`)
+  copySync(absPath, snapshotAbs)
+
+  const version: FileVersion = {
+    id: nanoid(),
+    fileId: file.id,
+    versionNo,
+    snapshotPath: store.toDataRelative(snapshotAbs),
+    labelIds: [...file.labelIds],
+    note,
+    size: statSync(absPath).size,
+    createdAt: Date.now()
+  }
+  store.data.versions.push(version)
+  file.versionCount = store.data.versions.filter((v) => v.fileId === file.id).length
+  file.currentVersionId = version.id
+  return version
 }
 
 export function registerFilesIpc(): void {
@@ -61,7 +206,7 @@ export function registerFilesIpc(): void {
       try {
         const { projectId, categoryId, labelId, search } = args
         let list = store.data.files.filter((f) => f.projectId === projectId)
-        if (categoryId) list = list.filter((f) => f.categoryId === categoryId)
+        if (categoryId) list = list.filter((f) => f.categoryIds.includes(categoryId))
         if (labelId) list = list.filter((f) => f.labelIds.includes(labelId))
         if (search) {
           const q = search.toLowerCase()
@@ -91,9 +236,28 @@ export function registerFilesIpc(): void {
       try {
         const file = store.data.files.find((f) => f.id === args.id)
         if (!file) return fail('文件不存在')
-        const { labelIds, categoryId, owners } = args.patch ?? {}
-        if (labelIds !== undefined) file.labelIds = labelIds
-        if (categoryId !== undefined) file.categoryId = categoryId
+        const { labelIds, categoryIds, categoryId, owners } = args.patch ?? {}
+        // 新字段 categoryIds 优先；旧字段 categoryId 兼容为单元素数组（null = 不分类）
+        let nextCategoryIds: string[] | undefined
+        if (categoryIds !== undefined) {
+          if (!Array.isArray(categoryIds)) return fail('分类参数无效')
+          const ids = sanitizeCategoryIds(file.projectId, categoryIds)
+          if (!ids) return fail('分类不存在')
+          nextCategoryIds = ids
+        } else if (categoryId !== undefined) {
+          const ids = sanitizeCategoryIds(
+            file.projectId,
+            categoryId === null ? [] : [categoryId]
+          )
+          if (!ids) return fail('分类不存在')
+          nextCategoryIds = ids
+        }
+        if (labelIds !== undefined) file.labelIds = sanitizeLabelIds(labelIds)
+        if (nextCategoryIds !== undefined) {
+          file.categoryIds = nextCategoryIds
+          // 手动设置分类（含主动清空）：重新扫描时不再自动补回
+          file.categoryManual = true
+        }
         if (Array.isArray(owners)) file.owners = owners
         recomputeIsFinal(file)
         store.save()
@@ -110,7 +274,7 @@ export function registerFilesIpc(): void {
       try {
         const file = store.data.files.find((f) => f.id === args.id)
         if (!file) return fail('文件不存在')
-        file.labelIds = Array.isArray(args.labelIds) ? args.labelIds : []
+        file.labelIds = sanitizeLabelIds(args.labelIds)
         recomputeIsFinal(file)
         store.save()
         return { ok: true, data: file }
@@ -120,13 +284,40 @@ export function registerFilesIpc(): void {
     }
   )
 
+  // 一次设置多个分类：空数组表示用户主动「不分类」，同样视为手动设置。
+  ipcMain.handle(
+    CH.fileSetCategories,
+    async (_e, args: { id: string; categoryIds: string[] }) => {
+      try {
+        const file = store.data.files.find((f) => f.id === args?.id)
+        if (!file) return fail('文件不存在')
+        if (!Array.isArray(args?.categoryIds)) return fail('分类参数无效')
+        const ids = sanitizeCategoryIds(file.projectId, args.categoryIds)
+        if (!ids) return fail('分类不存在')
+        file.categoryIds = ids
+        // 手动设置分类（含主动清空）：重新扫描时不再自动补回
+        file.categoryManual = true
+        store.save()
+        return { ok: true, data: file }
+      } catch (e) {
+        return catchError(e, '设置分类失败')
+      }
+    }
+  )
+
+  // 旧版单分类通道：保留兼容，内部按「单元素数组 / 空数组」走与多分类相同的校验与写入。
   ipcMain.handle(
     CH.fileSetCategory,
     async (_e, args: { id: string; categoryId: string | null }) => {
       try {
-        const file = store.data.files.find((f) => f.id === args.id)
+        const file = store.data.files.find((f) => f.id === args?.id)
         if (!file) return fail('文件不存在')
-        file.categoryId = args.categoryId
+        const categoryId = args?.categoryId ?? null
+        const ids = sanitizeCategoryIds(file.projectId, categoryId === null ? [] : [categoryId])
+        if (!ids) return fail('分类不存在')
+        file.categoryIds = ids
+        // 手动设置分类（含主动清空）：重新扫描时不再自动补回
+        file.categoryManual = true
         store.save()
         return { ok: true, data: file }
       } catch (e) {
@@ -143,31 +334,10 @@ export function registerFilesIpc(): void {
         if (!file) return fail('文件不存在')
         const root = store.getProjectRoot(file.projectId)
         if (!root) return fail('项目目录不存在')
-        const abs = join(root, file.relativePath)
+        const abs = absOf(root, file)
         if (!existsSync(abs)) return fail('源文件不存在')
 
-        const versions = store.data.versions.filter((v) => v.fileId === file.id)
-        const versionNo = versions.reduce((m, v) => Math.max(m, v.versionNo), 0) + 1
-
-        const snapDir = join(store.getVersionsDir(), file.id)
-        ensureDirSync(snapDir)
-        const ext = file.ext || extname(file.relativePath)
-        const snapshotPath = join(snapDir, `v${versionNo}${ext}`)
-        copySync(abs, snapshotPath)
-
-        const version: FileVersion = {
-          id: nanoid(),
-          fileId: file.id,
-          versionNo,
-          snapshotPath,
-          labelIds: [...file.labelIds],
-          note: args.note,
-          size: statSync(abs).size,
-          createdAt: Date.now()
-        }
-        store.data.versions.push(version)
-        file.versionCount = store.data.versions.filter((v) => v.fileId === file.id).length
-        file.currentVersionId = version.id
+        const version = createSnapshotVersion(file, abs, args.note)
         store.save()
         return { ok: true, data: version }
       } catch (e) {
@@ -199,11 +369,31 @@ export function registerFilesIpc(): void {
         if (!version) return fail('版本不存在')
         const root = store.getProjectRoot(file.projectId)
         if (!root) return fail('项目目录不存在')
-        const abs = join(root, file.relativePath)
-        copySync(version.snapshotPath, abs)
+        const abs = absOf(root, file)
+
+        // 快照路径存的是相对数据目录的路径：先解析成绝对路径，再校验确实落在 versions 目录内
+        const snapshotAbs = store.resolveDataPath(version.snapshotPath)
+        if (!isPathInside(store.getVersionsDir(), snapshotAbs)) {
+          return fail('版本快照路径不合法')
+        }
+        if (!existsSync(snapshotAbs)) return fail('版本快照文件不存在，可能已被清理')
+
+        // 覆盖工作文件前先留一份自动备份：还原后仍可再撤回这次操作
+        if (existsSync(abs)) {
+          try {
+            createSnapshotVersion(file, abs, '还原前自动备份')
+          } catch (e) {
+            return fail(
+              `还原前自动备份失败，已取消还原：${e instanceof Error ? e.message : String(e)}`
+            )
+          }
+        }
+
+        copySync(snapshotAbs, abs)
         const st = statSync(abs)
         file.mtime = st.mtimeMs
         file.size = st.size
+        file.currentVersionId = version.id
         store.save()
         return { ok: true, data: file }
       } catch (e) {
@@ -218,7 +408,7 @@ export function registerFilesIpc(): void {
       if (!file) return fail('文件不存在')
       const root = store.getProjectRoot(file.projectId)
       if (!root) return fail('项目目录不存在')
-      shell.showItemInFolder(join(root, file.relativePath))
+      shell.showItemInFolder(absOf(root, file))
       return { ok: true, data: null }
     } catch (e) {
       return catchError(e, '定位文件失败')
@@ -233,10 +423,15 @@ export function registerFilesIpc(): void {
       if (!file) return fail('文件不存在')
       const root = store.getProjectRoot(file.projectId)
       if (!root) return fail('项目目录不存在')
-      const absPath = join(root, file.relativePath)
+      const absPath = absOf(root, file)
       // 先自行判断磁盘上是否存在：shell.openPath 对缺失文件只回一个系统英文错误，
       // 这里直接给出可读的中文提示。
       if (!existsSync(absPath)) return fail('文件不存在')
+      // 项目目录里可能有客户发来的 .exe/.lnk/.bat，双击不应用系统程序执行；
+      // 同时检查 realpath，防止「.txt 符号链接 → .exe」绕过扩展名判断。
+      if (isDangerousRealFile(absPath)) {
+        return fail('该类型文件不能直接用系统程序打开，请使用「打开文件位置」')
+      }
       const err = await shell.openPath(absPath)
       if (err) return fail(err)
       return { ok: true, data: null }
@@ -256,7 +451,7 @@ export function registerFilesIpc(): void {
         if (!file) return fail('文件不存在')
         const root = store.getProjectRoot(file.projectId)
         if (!root) return fail('项目目录不存在')
-        const srcAbs = join(root, file.relativePath)
+        const srcAbs = absOf(root, file)
         if (!existsSync(srcAbs)) return fail('源文件不存在')
 
         const mode: FileCopyMode = args.mode === 'branch' ? 'branch' : 'version'
@@ -285,6 +480,8 @@ export function registerFilesIpc(): void {
           }
         }
         if (!settled) return fail('生成新文件名失败：同名文件过多')
+        // 目标路径同样要走安全解析：父子目录联接 / 畸形 relativePath 都不能跳出项目根
+        if (!resolveProjectFile(root, newRel)) return fail('新文件路径不在项目目录内')
 
         copySync(srcAbs, newAbs)
         const st = statSync(newAbs)
@@ -306,7 +503,10 @@ export function registerFilesIpc(): void {
           name: newName,
           relativePath: newRel,
           ext,
-          categoryId: file.categoryId,
+          // 一个文件可属于多个分类：复制体完整继承源文件的分类数组
+          categoryIds: [...file.categoryIds],
+          // 手动分类随复制体保留；自动分类的新副本仍可被扫描按规则重算
+          categoryManual: file.categoryManual === true ? true : undefined,
           labelIds,
           owners: file.owners ? [...file.owners] : undefined,
           versionCount: 0,
@@ -334,16 +534,177 @@ export function registerFilesIpc(): void {
     }
   )
 
+  // 重命名：只改文件名、留在原目录；新名称不带扩展名时自动沿用原扩展名。
+  // 项目内唯一性同时校验磁盘与 db，避免出现两条同 relativePath 的记录。
+  ipcMain.handle(CH.fileRename, async (_e, args: { id: string; name: string }) => {
+    try {
+      const file = store.data.files.find((f) => f.id === args?.id)
+      if (!file) return fail('文件不存在')
+      const root = rootOf(file)
+      if (!root) return fail('项目目录不存在')
+
+      const raw = typeof args?.name === 'string' ? args.name.trim() : ''
+      if (!raw) return fail('文件名不能为空')
+      if (ILLEGAL_NAME_PATTERN.test(raw)) return fail('文件名不能包含 \\ / : * ? " < > | 等字符')
+      if (hasReservedDeviceName(raw)) {
+        return fail('文件名不能使用 Windows 保留名称（CON / PRN / AUX / NUL / COM1-9 / LPT1-9）')
+      }
+      if (/[. ]$/.test(raw)) return fail('文件名不能以空格或点结尾')
+      if (raw.length > MAX_FILE_NAME_LENGTH) {
+        return fail(`文件名不能超过 ${MAX_FILE_NAME_LENGTH} 个字符`)
+      }
+
+      const oldAbs = absOf(root, file)
+      if (!existsSync(oldAbs)) return fail('源文件不存在，可能已在磁盘上被移动或删除')
+
+      const oldExt = file.ext || extname(file.relativePath)
+      const newName = extname(raw) ? raw : `${raw}${oldExt}`
+      const relDir = dirname(file.relativePath)
+      const targetAbs = join(root, relDir === '.' ? newName : join(relDir, newName))
+      const newRel = toPosix(relative(root, targetAbs))
+      if (!resolveProjectFile(root, newRel)) return fail('文件名不合法')
+
+      if (newRel === toPosix(file.relativePath)) return { ok: true, data: file }
+      if (hasPathConflict(file.projectId, newRel, file.id)) {
+        return fail('项目里已存在同路径的文件')
+      }
+      if (existsSync(targetAbs) && !sameFile(oldAbs, targetAbs)) {
+        return fail('该目录下已存在同名文件')
+      }
+
+      if (sameFile(oldAbs, targetAbs)) {
+        // 仅大小写不同：Windows 上直接 rename 会失败，先改成临时名再改成目标名
+        const tmp = `${oldAbs}.dfm-renaming-${Date.now()}`
+        renameSync(oldAbs, tmp)
+        renameSync(tmp, targetAbs)
+      } else {
+        renameSync(oldAbs, targetAbs)
+      }
+
+      file.name = newName
+      file.relativePath = newRel
+      file.ext = normalizeExt(extname(newName)) || file.ext
+      store.save()
+      return { ok: true, data: file }
+    } catch (e) {
+      return catchError(e, '重命名文件失败')
+    }
+  })
+
+  // 移动：把文件移动到项目目录内的另一个文件夹。
+  // targetDir 缺省时弹出目录选择；返回 null 表示用户取消。
+  ipcMain.handle(CH.fileMove, async (e, args: { id: string; targetDir?: string }) => {
+    try {
+      const file = store.data.files.find((f) => f.id === args?.id)
+      if (!file) return fail('文件不存在')
+      const root = rootOf(file)
+      if (!root) return fail('项目目录不存在')
+
+      const oldAbs = absOf(root, file)
+      if (!existsSync(oldAbs)) return fail('源文件不存在，可能已在磁盘上被移动或删除')
+
+      let targetDir = typeof args?.targetDir === 'string' ? args.targetDir.trim() : ''
+      if (!targetDir) {
+        const win = BrowserWindow.fromWebContents(e.sender)
+        const options: Electron.OpenDialogOptions = {
+          title: '移动文件到…',
+          defaultPath: dirname(oldAbs),
+          properties: ['openDirectory', 'createDirectory']
+        }
+        const r = win
+          ? await dialog.showOpenDialog(win, options)
+          : await dialog.showOpenDialog(options)
+        if (r.canceled || !r.filePaths[0]) return { ok: true, data: null }
+        targetDir = r.filePaths[0]
+      }
+
+      if (!isInsideRoot(root, targetDir)) return fail('只能移动到项目目录内')
+      let isDirectory = false
+      try {
+        isDirectory = statSync(targetDir).isDirectory()
+      } catch {
+        isDirectory = false
+      }
+      if (!isDirectory) return fail('目标文件夹不存在')
+      // 目标目录必须是项目根内的真实目录：项目里的目录联接（junction）会指向项目外
+      if (!isRealPathInside(root, targetDir)) return fail('目标文件夹不在项目目录内（不支持链接目录）')
+
+      const targetAbs = join(targetDir, file.name)
+      const newRel = toPosix(relative(root, targetAbs))
+      if (!resolveProjectFile(root, newRel)) return fail('移动目标路径不合法')
+      if (newRel === toPosix(file.relativePath)) return { ok: true, data: file }
+      if (hasPathConflict(file.projectId, newRel, file.id)) {
+        return fail('项目里已存在同路径的文件')
+      }
+      if (existsSync(targetAbs)) return fail('目标文件夹里已存在同名文件')
+
+      try {
+        renameSync(oldAbs, targetAbs)
+      } catch (err) {
+        // 跨盘 / 挂载点（EXDEV）：rename 不能跨卷，退化为复制 + 删除源文件；
+        // 其它错误（权限、目标被占用等）照常抛出，交给外层给出中文提示。
+        if ((err as NodeJS.ErrnoException)?.code === 'EXDEV') {
+          copySync(oldAbs, targetAbs)
+          removeSync(oldAbs)
+        } else {
+          throw err
+        }
+      }
+      file.relativePath = newRel
+      store.save()
+      return { ok: true, data: file }
+    } catch (e) {
+      return catchError(e, '移动文件失败')
+    }
+  })
+
+  // 删除：磁盘文件移入系统回收站（可从回收站还原），同时清理索引、版本快照、
+  // 缩略图缓存和汇总文件夹里的引用。
+  ipcMain.handle(CH.fileDelete, async (_e, args: { id: string }) => {
+    try {
+      const file = store.data.files.find((f) => f.id === args?.id)
+      if (!file) return fail('文件不存在')
+
+      const root = rootOf(file)
+      const abs = root ? absOf(root, file) : ''
+      if (abs && existsSync(abs)) {
+        try {
+          await shell.trashItem(abs)
+        } catch (e) {
+          return fail(`移入回收站失败：${e instanceof Error ? e.message : String(e)}`)
+        }
+      }
+
+      removeVersionSnapshots(file.id)
+      removeThumbCache(file.id)
+      store.data.files = store.data.files.filter((f) => f.id !== file.id)
+      store.data.versions = store.data.versions.filter((v) => v.fileId !== file.id)
+      store.data.groups = store.data.groups.map((g) =>
+        g.fileIds.includes(file.id)
+          ? { ...g, fileIds: g.fileIds.filter((id) => id !== file.id) }
+          : g
+      )
+      store.save()
+      return { ok: true, data: null }
+    } catch (e) {
+      return catchError(e, '删除文件失败')
+    }
+  })
+
   // 读取已落盘的缩略图：优先 file.thumbnailPath，其次约定命名 thumbs/<id>.png。
   // 两者都没有则返回空 dataUrl，让渲染端决定是否现渲染。
   ipcMain.handle(CH.fileThumbDataUrl, async (_e, args: { id: string }) => {
     try {
       const file = store.data.files.find((f) => f.id === args.id)
       if (!file) return fail('文件不存在')
+      const thumbsDir = store.getThumbsDir()
       const candidates: string[] = []
-      if (file.thumbnailPath) candidates.push(file.thumbnailPath)
-      candidates.push(join(store.getThumbsDir(), `${args.id}.png`))
+      // 索引里存的是相对数据目录的路径，读取前先解析；旧数据（绝对路径）也兼容
+      if (file.thumbnailPath) candidates.push(store.resolveDataPath(file.thumbnailPath))
+      candidates.push(join(thumbsDir, `${args.id}.png`))
       for (const p of candidates) {
+        // 只认 thumbs 目录内的文件：越界（被篡改 / 手工编辑过 db）直接跳过
+        if (!isPathInside(thumbsDir, p)) continue
         if (!existsSync(p)) continue
         const buf = readFileSync(p)
         return { ok: true, data: { dataUrl: `data:image/png;base64,${buf.toString('base64')}` } }
@@ -359,12 +720,15 @@ export function registerFilesIpc(): void {
   // 快速路径：缩略图已落盘时直接读 PNG，跳过原图解码 + 缩放。
   ipcMain.handle(CH.imageThumb, async (_e, args: { id: string }) => {
     try {
-      const file = store.data.files.find((f) => f.id === args.id)
+      const fileId = typeof args?.id === 'string' ? args.id : ''
+      // id 参与缓存文件名：先过白名单，避免 ../../x 之类的路径穿越
+      if (!isValidFileId(fileId)) return unsupported()
+      const file = store.data.files.find((f) => f.id === fileId)
       if (!file) return unsupported()
       const ext = normalizeExt(file.ext || extname(file.relativePath))
       if (!NATIVE_IMAGE_EXTENSIONS.has(ext)) return unsupported()
 
-      const cachedPath = join(store.getThumbsDir(), `${args.id}.png`)
+      const cachedPath = join(store.getThumbsDir(), `${fileId}.png`)
       if (existsSync(cachedPath)) {
         try {
           const buf = readFileSync(cachedPath)
@@ -378,7 +742,7 @@ export function registerFilesIpc(): void {
 
       const root = store.getProjectRoot(file.projectId)
       if (!root) return unsupported()
-      const absPath = join(root, file.relativePath)
+      const absPath = absOf(root, file)
       if (!existsSync(absPath)) return unsupported()
 
       const img = nativeImage.createFromPath(absPath)
@@ -395,8 +759,10 @@ export function registerFilesIpc(): void {
         const thumbsDir = store.getThumbsDir()
         ensureDirSync(thumbsDir)
         writeFileSync(cachedPath, png)
-        // 只在内存里记下路径，避免每个缩略图都全量写 db.json
-        file.thumbnailPath = cachedPath
+        // 索引里存相对数据目录的路径：重启 / 迁移数据目录后仍能命中缓存。
+        // save() 是防抖落盘，这里只是标记脏数据，不会让每张缩略图都同步写 db.json。
+        file.thumbnailPath = store.toDataRelative(cachedPath)
+        store.save()
       } catch {
         // 忽略缓存写入失败
       }
@@ -412,6 +778,137 @@ export function registerFilesIpc(): void {
     } catch {
       // 任何失败都回 unsupported，让渲染端回落到 readBytes + 栅格化
       return unsupported()
+    }
+  })
+
+  // 小尺寸缩略图：供报价单等「一屏几十张图」的密集列表使用。
+  // 直接把 PNG 缩到 120px 宽再传 dataUrl（通常只有几 KB），避免渲染端一次拉几十 MB 的 400px 图。
+  // 结果按尺寸落盘缓存（thumbs/<id>@<size>.png），同一文件重复打开时直接读盘。
+  // 契约：任何异常 / 文件不存在都返回空 dataUrl，绝不抛错。
+  ipcMain.handle(
+    CH.fileThumbSmall,
+    async (
+      _e,
+      args: { id: string; size?: number }
+    ): Promise<{ ok: true; data: { dataUrl: string } }> => {
+      try {
+        const fileId = typeof args?.id === 'string' ? args.id : ''
+        // id 直接参与缩略图缓存文件名：先过白名单并确认文件记录存在，否则一律空结果
+        if (!isValidFileId(fileId)) return { ok: true, data: { dataUrl: '' } }
+        const file = store.data.files.find((f) => f.id === fileId)
+        if (!file) return { ok: true, data: { dataUrl: '' } }
+
+        const requested = args?.size
+        const size =
+          typeof requested === 'number' && Number.isFinite(requested)
+            ? Math.min(400, Math.max(32, Math.round(requested)))
+            : 120
+        const thumbsDir = store.getThumbsDir()
+        const toDataUrl = (buf: Buffer): string =>
+          `data:image/png;base64,${buf.toString('base64')}`
+
+        // 小图路径必须位于 thumbs 目录内，越界直接当没有缓存
+        const smallPath = join(thumbsDir, `${fileId}@${size}.png`)
+        if (!isPathInside(thumbsDir, smallPath)) return { ok: true, data: { dataUrl: '' } }
+
+        // 1) 小图磁盘缓存：命中直接返回，跳过解码与缩放
+        if (existsSync(smallPath)) {
+          try {
+            const buf = readFileSync(smallPath)
+            if (buf.length > 0) return { ok: true, data: { dataUrl: toDataUrl(buf) } }
+          } catch {
+            // 小图缓存读失败：继续走下面的常规路径
+          }
+        }
+
+        // 2) 已有缓存 thumbs/<id>.png（通常是 400px 宽）：能直接用就直接用
+        let png: Buffer | null = null
+        const cachedPath = join(thumbsDir, `${fileId}.png`)
+        if (existsSync(cachedPath)) {
+          try {
+            const buf = readFileSync(cachedPath)
+            const img = buf.length > 0 ? nativeImage.createFromBuffer(buf) : null
+            if (img && !img.isEmpty()) {
+              const sizeInfo = img.getSize()
+              if (sizeInfo.width > 0 && sizeInfo.width <= size) {
+                // 原图已经足够小：不缩放、不落盘小图，直接把缓存 PNG 发回去
+                return { ok: true, data: { dataUrl: toDataUrl(buf) } }
+              }
+              const resized = img.resize({ width: size, quality: 'good' })
+              if (!resized.isEmpty()) png = resized.toPNG()
+            }
+          } catch {
+            // 缓存解码失败：回落到源文件
+          }
+        }
+
+        // 3) 没有可用缓存：图片类型从项目根目录读源图
+        if (!png) {
+          const ext = normalizeExt(file.ext || extname(file.relativePath))
+          if (!NATIVE_IMAGE_EXTENSIONS.has(ext)) return { ok: true, data: { dataUrl: '' } }
+          const root = store.getProjectRoot(file.projectId)
+          if (!root) return { ok: true, data: { dataUrl: '' } }
+          const absPath = absOf(root, file)
+          if (!existsSync(absPath)) return { ok: true, data: { dataUrl: '' } }
+
+          const img = nativeImage.createFromPath(absPath)
+          if (img.isEmpty()) return { ok: true, data: { dataUrl: '' } }
+          const sizeInfo = img.getSize()
+          if (sizeInfo.width <= 0 || sizeInfo.height <= 0) {
+            return { ok: true, data: { dataUrl: '' } }
+          }
+          if (sizeInfo.width <= size) {
+            // 源图本身不宽于目标尺寸：直接用原 PNG，不做缩放、不落盘小图
+            const sourcePng = img.toPNG()
+            if (sourcePng.length === 0) return { ok: true, data: { dataUrl: '' } }
+            return { ok: true, data: { dataUrl: toDataUrl(sourcePng) } }
+          }
+          const resized = img.resize({ width: size, quality: 'good' })
+          png = (resized.isEmpty() ? img : resized).toPNG()
+        }
+
+        if (!png || png.length === 0) return { ok: true, data: { dataUrl: '' } }
+
+        // 小图落盘缓存失败不影响本次返回（磁盘满 / 权限问题等）
+        try {
+          ensureDirSync(thumbsDir)
+          writeFileSync(smallPath, png)
+        } catch {
+          // 忽略缓存写入失败
+        }
+        return { ok: true, data: { dataUrl: toDataUrl(png) } }
+      } catch {
+        return { ok: true, data: { dataUrl: '' } }
+      }
+    }
+  )
+
+  // 读取项目的目录索引（扫描时记录了含空文件夹在内的全部子目录）。
+  ipcMain.handle(CH.fileDirs, async (_e, args: { projectId: string }) => {
+    try {
+      const projectId = args?.projectId
+      if (!store.data.projects.some((p) => p.id === projectId)) return fail('项目不存在')
+      const list = store.data.directories
+        .filter((d) => d.projectId === projectId)
+        .sort((a, b) => a.relativePath.localeCompare(b.relativePath, 'zh-CN'))
+      return { ok: true, data: list }
+    } catch (e) {
+      return catchError(e, '读取项目目录失败')
+    }
+  })
+
+  // 在系统资源管理器中打开项目根目录。
+  ipcMain.handle(CH.fileOpenProjectDir, async (_e, args: { projectId: string }) => {
+    try {
+      const projectId = args?.projectId
+      const p = store.data.projects.find((x) => x.id === projectId)
+      if (!p) return fail('项目不存在')
+      if (!existsSync(p.rootPath)) return fail('项目目录不存在')
+      const err = await shell.openPath(p.rootPath)
+      if (err) return fail(err)
+      return { ok: true, data: null }
+    } catch (e) {
+      return catchError(e, '打开项目目录失败')
     }
   })
 }

@@ -1,11 +1,90 @@
-import { app, shell, BrowserWindow } from 'electron'
-import { join } from 'path'
-import { initStore } from './store'
+import { app, shell, BrowserWindow, session, dialog, protocol } from 'electron'
+import { dirname, join } from 'path'
+import { fileURLToPath } from 'url'
+import { ensureDirSync, existsSync } from 'fs-extra'
+import { initStore, store } from './store'
 import { registerCommonIpc } from './common'
 import { registerAllFeatures } from './features'
-import { initLogger, logError, logInfo } from '@/util/logger'
+import { registerWindowIpc } from './window'
+import { migrateLegacyDataDir, migrateLegacyPointer } from './config'
+import { runAutoCleanIfDue } from './settings'
+import { closeAllPropertiesWatch } from './properties'
+import { handleCanvasProtocol } from './canvas'
+import { handleBrandProtocol } from './brand'
+import { CANVAS_PROTOCOL, BRAND_PROTOCOL } from '@shared/types'
+import { flushLogQueueSync, initLogger, logError, logInfo } from '@/util/logger'
+import { isSafeExternalUrl } from '@/util/security'
+
+// 自定义协议必须在 app ready 之前注册为特权协议，渲染进程才能用 <img>/<video> 加载本地素材。
+// 只放行标准 / 安全协议，不绕过 CSP；真正的文件路径校验在各自的 protocol handler 内完成。
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: CANVAS_PROTOCOL,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true }
+  },
+  {
+    scheme: BRAND_PROTOCOL,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true }
+  }
+])
 
 let mainWindow: BrowserWindow | null = null
+
+/**
+ * 解析便携版根目录（数据存放位置），非便携模式返回 null。
+ * 两种便携形态都支持：
+ * 1. electron-builder 的 portable 单文件版：启动器注入 PORTABLE_EXECUTABLE_DIR；
+ * 2. ZIP 免安装版：exe 同目录放一个 `portable.txt` 标记文件（内容随意），避免安装版误用。
+ */
+function resolvePortableDir(): string | null {
+  const fromEnv = process.env['PORTABLE_EXECUTABLE_DIR']
+  if (fromEnv) return fromEnv
+  try {
+    const exeDir = dirname(app.getPath('exe'))
+    if (existsSync(join(exeDir, 'portable.txt'))) return exeDir
+  } catch {
+    /* 取不到 exe 路径时按非便携处理 */
+  }
+  return null
+}
+
+/**
+ * 便携版 userData 重定向：把 Electron 的运行时数据（Cache / GPU 缓存等）指到
+ * exe 同目录的「灵析管理-data」。业务数据默认在「<userData>/数据」（见 config.ts），
+ * 这里只处理 Chromium 自己的缓存，避免写到目标机器的 %APPDATA%。
+ * 两种便携形态都支持：单文件便携版（PORTABLE_EXECUTABLE_DIR）与 ZIP 版（portable.txt 标记）。
+ */
+function applyPortableDataDir(): void {
+  const portableDir = resolvePortableDir()
+  if (!portableDir) return
+  try {
+    const dataDir = join(portableDir, '灵析管理-data')
+    ensureDirSync(dataDir)
+    app.setPath('userData', dataDir)
+  } catch (err) {
+    logError('便携版运行时目录设置失败，回退默认位置', err)
+  }
+}
+
+// 必须在 initLogger / initStore 之前执行：日志与 db.json 都依赖 userData
+applyPortableDataDir()
+
+/**
+ * 单实例锁：多开实例会同时读写同一个 db.json，放大数据覆盖 / 损坏风险。
+ * 第二个实例直接退出，并把已有窗口拉到前台。
+ * 必须在 userData 重定向之后申请，保证便携版锁文件跟数据在同一位置。
+ */
+const gotSingleInstanceLock = app.requestSingleInstanceLock()
+if (!gotSingleInstanceLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow) return
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  })
+}
 
 // 日志尽早初始化，保证启动阶段（含 app ready 之前）的异常也能落盘
 initLogger()
@@ -26,47 +105,138 @@ function createWindow(): void {
     minHeight: 660,
     show: false,
     autoHideMenuBar: true,
-    title: '设计文件管理系统',
+    title: '灵析管理',
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
+      // 渲染进程只通过 preload 的 IPC 桥访问主进程，开启沙箱不影响现有功能
+      sandbox: true,
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      webviewTag: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      experimentalFeatures: false
     }
   })
 
   mainWindow.on('ready-to-show', () => mainWindow?.show())
 
-  mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
+  const webContents = mainWindow.webContents
+
+  // 只允许 http/https/mailto 交给系统浏览器；其余 scheme 一律拒绝
+  webContents.setWindowOpenHandler((details) => {
+    if (isSafeExternalUrl(details.url)) {
+      void shell.openExternal(details.url)
+    }
     return { action: 'deny' }
   })
 
-  if (process.env['ELECTRON_RENDERER_URL']) {
-    mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
+  // 开发模式才允许 HMR 地址；打包后即使环境变量被设置，也绝不加载远程页面
+  const devUrl = !app.isPackaged ? process.env['ELECTRON_RENDERER_URL'] : undefined
+  const rendererEntry = join(__dirname, '../renderer/index.html')
+  const isAppUrl = (url: string): boolean => {
+    try {
+      const target = new URL(url)
+      if (devUrl && target.origin === new URL(devUrl).origin) return true
+      if (target.protocol !== 'file:') return false
+      const targetPath = fileURLToPath(target)
+      return process.platform === 'win32'
+        ? targetPath.toLowerCase() === rendererEntry.toLowerCase()
+        : targetPath === rendererEntry
+    } catch {
+      return false
+    }
+  }
+  // 阻止窗口被导航到外部页面（远程页面同样会拿到 preload 暴露的 IPC 能力）
+  webContents.on('will-navigate', (event, url) => {
+    if (!isAppUrl(url)) event.preventDefault()
+  })
+
+  if (devUrl) {
+    mainWindow.loadURL(devUrl)
   } else {
     mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
 }
 
-app.whenReady().then(() => {
-  logInfo('应用启动', {
-    version: app.getVersion(),
-    electron: process.versions.electron,
-    platform: process.platform,
-    arch: process.arch,
-    userData: app.getPath('userData')
-  })
-  initStore()
-  registerCommonIpc()
-  registerAllFeatures()
-  createWindow()
+/** 数据库损坏 / 从备份恢复时提示用户，避免静默把问题掩盖过去。 */
+function showStoreWarning(): void {
+  const warning = store.loadWarning
+  if (!warning || !mainWindow) return
+  setTimeout(() => {
+    if (!mainWindow) return
+    void dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      title: '数据文件异常',
+      message: '数据库加载时发现问题',
+      detail: warning,
+      buttons: ['知道了'],
+      noLink: true
+    })
+  }, 800)
+}
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
-  })
-})
+if (gotSingleInstanceLock) {
+  app.whenReady().then(() => {
+    logInfo('应用启动', {
+      version: app.getVersion(),
+      electron: process.versions.electron,
+      platform: process.platform,
+      arch: process.arch,
+      userData: app.getPath('userData')
+    })
+    // 软件改名后的兼容：先把旧 userData 里的「数据位置指针」搬过来，
+    // 再把旧默认数据目录搬到新的 <userData>/数据（仅在用户没自定义位置时）
+    migrateLegacyPointer()
+    migrateLegacyDataDir()
+    initStore()
+    // 默认拒绝所有网页权限请求（摄像头 / 麦克风 / 通知 / 定位等），只放行复制到剪贴板
+    const allowedPermissions = new Set(['clipboard-sanitized-write'])
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+      callback(allowedPermissions.has(permission))
+    })
+    session.defaultSession.setPermissionCheckHandler((_wc, permission) =>
+      allowedPermissions.has(permission)
+    )
+    // 画布 / 品牌资产的自定义协议：只允许读取当前数据目录内的素材
+    protocol.handle(CANVAS_PROTOCOL, handleCanvasProtocol)
+    protocol.handle(BRAND_PROTOCOL, handleBrandProtocol)
+    registerCommonIpc()
+    registerWindowIpc()
+    registerAllFeatures()
+    // 启动时按设置执行一次「长时间无操作项目的缩略图」自动清理（内部有 24h 节流）
+    runAutoCleanIfDue()
+    createWindow()
+    showStoreWarning()
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit()
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    })
+  })
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit()
+  })
+}
+
+/**
+ * 退出清理：关闭所有文件监听、把防抖队列里的数据库与日志同步落盘。
+ * 用 will-quit + preventDefault 等待异步写入，避免进程先退出导致最后一次修改丢失。
+ */
+let quitting = false
+app.on('will-quit', (event) => {
+  if (quitting) return
+  event.preventDefault()
+  quitting = true
+  closeAllPropertiesWatch()
+  void store
+    .flush()
+    .catch((err) => logError('退出前保存数据库失败', err))
+    .finally(() => {
+      store.flushSync()
+      flushLogQueueSync()
+      app.quit()
+    })
 })

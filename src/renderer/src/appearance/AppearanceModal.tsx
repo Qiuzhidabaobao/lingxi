@@ -31,6 +31,7 @@ export default function AppearanceModal({ open, onClose }: AppearanceModalProps)
     sidebarTextMode,
     sidebarTextColor,
     selectBorderColor,
+    contentBgColor,
     setBgImage,
     setBgImageOpacity,
     setOverlay,
@@ -39,6 +40,7 @@ export default function AppearanceModal({ open, onClose }: AppearanceModalProps)
     setSidebarTextMode,
     setSidebarTextColor,
     setSelectBorderColor,
+    setContentBgColor,
     reset
   } = useAppearanceStore()
 
@@ -175,6 +177,26 @@ export default function AppearanceModal({ open, onClose }: AppearanceModalProps)
               </Space>
             </div>
           )}
+        </div>
+
+        <Divider style={{ margin: '4px 0' }} />
+
+        {/* 主界面背景色 */}
+        <div>
+          <Typography.Text strong>主界面背景色</Typography.Text>
+          <div style={{ marginTop: 8 }}>
+            <Space wrap>
+              <ColorPicker
+                value={contentBgColor}
+                disabledAlpha
+                showText
+                onChange={(color) => setContentBgColor(color.toHexString())}
+              />
+              <Typography.Text type="secondary">
+                默认纯白色 #ffffff，仅在没有设置背景图时生效
+              </Typography.Text>
+            </Space>
+          </div>
         </div>
 
         <Divider style={{ margin: '4px 0' }} />

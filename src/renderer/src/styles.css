@@ -4,6 +4,8 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
+  /* 页面默认纯白：内容区、侧栏、顶栏都是白色时，整页保持统一白底 */
+  background: #ffffff;
 }
 
 body {

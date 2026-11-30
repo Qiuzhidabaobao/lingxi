@@ -1,28 +1,43 @@
 {
   "name": "design-file-manager",
-  "version": "0.9.0",
-  "description": "设计文件管理系统（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
+  "version": "0.27.0",
+  "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "design-fm",
   "license": "MIT",
   "build": {
     "appId": "com.designfm.app",
-    "productName": "设计文件管理系统",
+    "productName": "灵析管理",
     "directories": {
       "output": "release"
     },
     "electronDist": "node_modules/electron/dist",
     "files": [
       "out/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/**/*"
     ],
-    "compression": "normal",
+    "compression": "maximum",
     "asar": true,
+    "electronLanguages": ["zh-CN", "en-US"],
+    "extraResources": [
+      {
+        "from": "src/renderer/src/assets/fonts/misans/LICENSE.txt",
+        "to": "MiSans-LICENSE.txt"
+      }
+    ],
     "npmRebuild": false,
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         {
           "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
           "arch": [
             "x64"
           ]
@@ -30,13 +45,43 @@
       ],
       "artifactName": "${productName}-Setup-${version}.${ext}"
     },
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.icns",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "artifactName": "${productName}-${version}-mac-${arch}.${ext}"
+    },
     "nsis": {
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "设计文件管理系统"
+      "shortcutName": "灵析管理",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "include": "build/installer.nsh",
+      "artifactName": "${productName}-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-便携版.${ext}",
+      "requestExecutionLevel": "user",
+      "unpackDirName": false
     }
   },
   "scripts": {
@@ -45,7 +90,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
     "start": "electron-vite preview",
     "pack": "electron-vite build && electron-builder --dir",
-    "dist": "electron-vite build && electron-builder"
+    "dist": "electron-vite build && electron-builder",
+    "dist:mac": "electron-vite build && electron-builder --mac"
   },
   "dependencies": {
     "@ant-design/icons": "^5.5.1",
@@ -72,7 +118,7 @@
     "@types/react": "^18.3.5",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^4.3.1",
-    "electron": "^33.0.0",
+    "electron": "^45.5.0",
     "electron-builder": "^25.1.8",
     "electron-vite": "^2.3.0",
     "typescript": "^5.5.4",

@@ -11,6 +11,7 @@
 // =====================================================================
 import { ipcMain } from 'electron'
 import { join, resolve, dirname, isAbsolute, extname } from 'path'
+import { closeSync, mkdtempSync, openSync, readSync, statSync } from 'fs'
 import {
   readFileSync,
   writeFileSync,
@@ -21,15 +22,39 @@ import {
 } from 'fs-extra'
 import { execFile } from 'child_process'
 import { tmpdir } from 'os'
-import { PDFDocument } from 'pdf-lib'
+import {
+  PDFArray,
+  PDFDict,
+  PDFDocument,
+  PDFName,
+  PDFObject,
+  PDFRawStream,
+  PDFRef,
+  decodePDFRawStream
+} from 'pdf-lib'
 import { XMLParser } from 'fast-xml-parser'
 import { CH } from '@shared/types'
-import type { AiParseResult, LinkedAsset, LinkedAssetType, ProjectFile } from '@shared/types'
+import type {
+  AiParseResult,
+  ColorMode,
+  DetectedColor,
+  LinkedAsset,
+  LinkedAssetType,
+  ProjectFile
+} from '@shared/types'
 import { store } from '@/store'
+import { isValidFileId, resolveProjectFile } from '@/util/security'
 import { toPosix } from '@/util/paths'
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'tiff', 'tif', 'psd', 'svg', 'webp', 'bmp', 'pdf'])
 const FONT_EXTS = new Set(['ttf', 'otf', 'woff', 'woff2'])
+
+/** AI / PDF 元数据解析的读取上限：超过该大小不再整体读入内存（只按文件头判断兼容性）。 */
+const MAX_AI_PARSE_BYTES = 64 * 1024 * 1024
+/** 在线预览 / Ghostscript 渲染的读取上限：超过 128MB 的同步读入会长时间卡死主进程。 */
+const MAX_READ_BYTES = 128 * 1024 * 1024
+/** 渲染端回传缩略图 dataUrl 解码后的上限，防止一张超大图把主进程内存打满。 */
+const MAX_THUMB_BYTES = 20 * 1024 * 1024
 
 const META_KEYS = [
   'dc:title',
@@ -58,7 +83,14 @@ interface Collected {
 
 const xmlParser = new XMLParser({ ignoreAttributes: false })
 
-const emptyResult = (): AiParseResult => ({ linkedAssets: [], fonts: [], metadata: {} })
+/** 任何解析失败 / 无内容时的空结果：色彩模式与色值同样是「未知 / 空」。 */
+const emptyResult = (): AiParseResult => ({
+  linkedAssets: [],
+  fonts: [],
+  metadata: {},
+  colorMode: 'UNKNOWN',
+  colors: []
+})
 
 function str(v: unknown): string {
   return typeof v === 'string' ? v : ''
@@ -237,11 +269,570 @@ function inferProjectRoot(absolutePath: string): string | null {
 }
 
 // =====================================================================
+// 色彩模式 / 色值识别（字符串扫描 + pdf-lib 结构化扫描，best-effort）
+// ---------------------------------------------------------------------
+// 目的：让文件列表与详情抽屉直接显示「这份稿子是 CMYK 还是 RGB」以及用到的色卡：
+//   - PSD：只读 26 字节固定文件头里的 colorMode 字段（1=灰度 3=RGB 4=CMYK 9=Lab），绝不整文件读入；
+//   - PostScript（含非 PDF 兼容的 .ai / .eps / .ps）：setrgbcolor / setcmykcolor / setgray 算子，
+//     配合 /Device* 颜色空间与 DSC 的 %%DocumentProcessColors 声明判断模式；
+//   - PDF（含 PDF 兼容的 .ai）：先用字符串扫描 /Device* 声明与未压缩内容流，
+//     再用 pdf-lib 解析对象树、解压内容流，读到压缩流里的 rg / RG、k / K 算子。
+// 判定时优先看「实际使用的算子」，其次才看 /Device* 声明：默认资源里的 /DeviceRGB
+// 不代表稿子真用 RGB，否则 CMYK 稿会被误判成 MIXED / RGB。
+// 全部是只读检测，异常不影响原有元数据 / 字体 / 链接资源解析。
+// =====================================================================
+
+/** 色值扫描的原始字符串上限：超过 64MB 的部分不再扫描，避免正则扫超大文件拖死主进程。 */
+const MAX_COLOR_SCAN_CHARS = 64 * 1024 * 1024
+/** 色卡最多返回的色值数：按出现次数降序取前 24 个。 */
+const MAX_COLORS = 24
+/** 色值统计表的最大条目数：噪声色再多也不无限增长（只统计前 4096 个不同 hex）。 */
+const MAX_COLOR_ENTRIES = 4096
+/** PSD 文件标识：文件头固定 26 字节（signature..colorMode），只有这段值得读。 */
+const PSD_MAGIC = '8BPS'
+const PSD_HEADER_BYTES = 26
+
+type Rgb = [number, number, number]
+type Cmyk = [number, number, number, number]
+
+interface ColorStat {
+  rgb: Rgb
+  cmyk?: Cmyk
+  count: number
+}
+
+/**
+ * 颜色命中位。
+ * - cmyk / rgb / gray：资源字典里声明了对应颜色空间（/DeviceCMYK 等）；
+ * - cmykUsed / rgbUsed / grayUsed：内容流里真的出现了对应着色算子。
+ * 分开记录是必要的：很多 PDF 的默认资源同时声明 /DeviceRGB，但实际只用 k / K 出稿，
+ * 只按声明判定会把 CMYK 文件误判成 MIXED。
+ */
+interface ColorFlags {
+  cmyk: boolean
+  rgb: boolean
+  gray: boolean
+  cmykUsed: boolean
+  rgbUsed: boolean
+  grayUsed: boolean
+}
+
+/** 一次颜色扫描的结果：模式、色卡与命中位（命中位用于合并多次扫描）。 */
+interface ColorScanResult {
+  colorMode: ColorMode
+  colors: DetectedColor[]
+  flags: ColorFlags
+}
+
+function createColorFlags(): ColorFlags {
+  return { cmyk: false, rgb: false, gray: false, cmykUsed: false, rgbUsed: false, grayUsed: false }
+}
+
+/** 把 from 的命中位并入 into：声明与「实际使用」各自取或。 */
+function mergeFlags(into: ColorFlags, from: ColorFlags): void {
+  into.cmyk = into.cmyk || from.cmyk
+  into.rgb = into.rgb || from.rgb
+  into.gray = into.gray || from.gray
+  into.cmykUsed = into.cmykUsed || from.cmykUsed
+  into.rgbUsed = into.rgbUsed || from.rgbUsed
+  into.grayUsed = into.grayUsed || from.grayUsed
+}
+
+/** 把 0~1（PostScript / PDF 原生）或 0~100（部分导出器写法）的分量统一成 0~1。 */
+function unitOf(v: number): number {
+  if (!Number.isFinite(v)) return 0
+  const n = v > 1 ? v / 100 : v
+  if (n < 0) return 0
+  return n > 1 ? 1 : n
+}
+
+/** 0~1（或 0~100）单通道 → 0~255 整数。 */
+function byteOf(v: number): number {
+  return Math.round(unitOf(v) * 255)
+}
+
+/** RGB（0~255）→ #rrggbb（与界面里的颜色写法一致，小写）。 */
+function rgbToHex(rgb: Rgb): string {
+  let hex = '#'
+  for (const v of rgb) {
+    const n = Number.isFinite(v) ? Math.min(255, Math.max(0, Math.round(v))) : 0
+    hex += n.toString(16).padStart(2, '0')
+  }
+  return hex
+}
+
+/** CMYK（0~1 或 0~100 都兼容）→ RGB（0~255）。 */
+function cmykToRgb(cmyk: Cmyk): Rgb {
+  const c = unitOf(cmyk[0])
+  const m = unitOf(cmyk[1])
+  const y = unitOf(cmyk[2])
+  const k = unitOf(cmyk[3])
+  return [
+    Math.round(255 * (1 - c) * (1 - k)),
+    Math.round(255 * (1 - m) * (1 - k)),
+    Math.round(255 * (1 - y) * (1 - k))
+  ]
+}
+
+/** 原始 CMYK 分量 → 统一的 0~1 存储值（界面按 ×100 显示百分比，0~100 的输入同样兼容）。 */
+function normalizeCmyk(v: number[]): Cmyk {
+  return [unitOf(v[0] ?? 0), unitOf(v[1] ?? 0), unitOf(v[2] ?? 0), unitOf(v[3] ?? 0)]
+}
+
+/** 灰度（0~1 或 0~100）→ RGB 三通道同值。 */
+function grayRgb(v: number): Rgb {
+  const b = byteOf(v)
+  return [b, b, b]
+}
+
+/** 统计一个色值：同一 hex 只占一条记录（count 累加），CMYK 缺失时由后续出现补上。 */
+function addColor(map: Map<string, ColorStat>, rgb: Rgb, cmyk?: Cmyk): void {
+  const hex = rgbToHex(rgb)
+  const prev = map.get(hex)
+  if (prev) {
+    prev.count += 1
+    if (!prev.cmyk && cmyk) prev.cmyk = cmyk
+    return
+  }
+  if (map.size >= MAX_COLOR_ENTRIES) return
+  map.set(hex, { rgb, cmyk, count: 1 })
+}
+
+/** 统计表 → 色卡：按 count 降序取前 24 个（次数相同按 hex 排序，保证输出稳定）。 */
+function topColors(map: Map<string, ColorStat>): DetectedColor[] {
+  return Array.from(map.entries())
+    .sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]))
+    .slice(0, MAX_COLORS)
+    .map(([hex, stat]) => {
+      const color: DetectedColor = { hex, rgb: stat.rgb, count: stat.count }
+      if (stat.cmyk) color.cmyk = stat.cmyk
+      return color
+    })
+}
+
+/**
+ * 模式判定：优先看「实际使用」的着色算子，其次才看颜色空间声明。
+ * 灰度不参与 MIXED 判定：黑色文字 / 线条常与彩色混排，出现 g 不代表整份稿子是彩色的。
+ * 因此只要有 used 信息：只用 CMYK → CMYK（即使声明过 /DeviceRGB）；只用 RGB → RGB；
+ * CMYK 与 RGB 都用 → MIXED；只有灰度 → GRAY；完全没有 used 时才退回声明判定。
+ */
+function colorModeOf(flags: ColorFlags): ColorMode {
+  if (flags.cmykUsed && flags.rgbUsed) return 'MIXED'
+  if (flags.cmykUsed) return 'CMYK'
+  if (flags.rgbUsed) return 'RGB'
+  if (flags.grayUsed) return 'GRAY'
+  if (flags.cmyk && flags.rgb) return 'MIXED'
+  if (flags.cmyk) return 'CMYK'
+  if (flags.rgb) return 'RGB'
+  if (flags.gray) return 'GRAY'
+  return 'UNKNOWN'
+}
+
+/** 合并色卡：同一 hex 只留一份，出现次数取两条扫描路径里的较大值（避免重复计数虚高）。 */
+function mergeColors(a: DetectedColor[], b: DetectedColor[]): DetectedColor[] {
+  const map = new Map<string, ColorStat>()
+  for (const c of [...a, ...b]) {
+    const prev = map.get(c.hex)
+    if (!prev) {
+      map.set(c.hex, { rgb: c.rgb, cmyk: c.cmyk, count: c.count })
+      continue
+    }
+    prev.count = Math.max(prev.count, c.count)
+    if (!prev.cmyk && c.cmyk) prev.cmyk = c.cmyk
+  }
+  return topColors(map)
+}
+
+/** 合并两次扫描结果：命中位取或，色卡合并后重新排序。 */
+function mergeScan(a: ColorScanResult, b: ColorScanResult): ColorScanResult {
+  const flags: ColorFlags = { ...a.flags }
+  mergeFlags(flags, b.flags)
+  return { colorMode: colorModeOf(flags), colors: mergeColors(a.colors, b.colors), flags }
+}
+
+/** 超过 64MB 的 raw 只扫前面一段（防止正则扫超大字符串卡死主进程）。 */
+function limitRaw(raw: string): string {
+  return raw.length > MAX_COLOR_SCAN_CHARS ? raw.slice(0, MAX_COLOR_SCAN_CHARS) : raw
+}
+
+/** 遍历 re 的全部匹配（正则需带 /g；结束后 lastIndex 归零，便于全局正则复用）。 */
+function forEachMatch(text: string, re: RegExp, fn: (m: RegExpExecArray) => void): void {
+  re.lastIndex = 0
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) {
+    if (m[0].length === 0) re.lastIndex += 1 // 防御零宽匹配死循环
+    fn(m)
+  }
+  re.lastIndex = 0
+}
+
+/**
+ * 颜色算子里的单个数值：整数最多 3 位（兼容 0~1 / 0~100 / 0~255），小数最多 6 位，
+ * 同时允许 `.5` 这种省略整数位的写法。
+ * 用有界量词替代原来的 [\d.]+：后者在连续数字 / 点号串上会逐位回溯（O(n²)），
+ * 畸形或超大文件能把主进程长时间卡死；数值换算逻辑不变。
+ */
+const NUM_TOKEN = String.raw`(?:\d{1,3}(?:\.\d{1,6})?|\.\d{1,6})`
+
+/** PostScript 的 RGB 着色算子：r g b setrgbcolor */
+const PS_RGB_RE = new RegExp(
+  String.raw`(${NUM_TOKEN})\s+(${NUM_TOKEN})\s+(${NUM_TOKEN})\s+setrgbcolor`,
+  'g'
+)
+/** PostScript 的 CMYK 着色算子：c m y k setcmykcolor */
+const PS_CMYK_RE = new RegExp(
+  String.raw`(${NUM_TOKEN})\s+(${NUM_TOKEN})\s+(${NUM_TOKEN})\s+(${NUM_TOKEN})\s+setcmykcolor`,
+  'g'
+)
+/** PostScript 的灰度算子：g setgray */
+const PS_GRAY_RE = new RegExp(String.raw`(${NUM_TOKEN})\s+setgray`, 'g')
+/** PDF 内容流的 RGB 算子：r g b rg / RG */
+const PDF_RGB_RE = new RegExp(
+  String.raw`(${NUM_TOKEN})\s+(${NUM_TOKEN})\s+(${NUM_TOKEN})\s+(rg|RG)`,
+  'g'
+)
+/** PDF 内容流的 CMYK 算子：c m y k k / K */
+const PDF_CMYK_RE = new RegExp(
+  String.raw`(${NUM_TOKEN})\s+(${NUM_TOKEN})\s+(${NUM_TOKEN})\s+(${NUM_TOKEN})\s+(k|K)`,
+  'g'
+)
+/** PDF 内容流的灰度算子：g / G */
+const PDF_GRAY_RE = new RegExp(String.raw`(${NUM_TOKEN})\s+[gG]\b`, 'g')
+/** 只用来判断模式、不取具体色值的算子探测（不带 /g，可安全重复 test）。 */
+const CMYK_OPERATOR_HINT_RE = new RegExp(String.raw`(?:${NUM_TOKEN}\s+){3}${NUM_TOKEN}\s+[kK]\b`)
+const RGB_OPERATOR_HINT_RE = new RegExp(String.raw`(?:${NUM_TOKEN}\s+){2}${NUM_TOKEN}\s+(rg|RG)\b`)
+
+/**
+ * 扫描一段 PDF 内容流里的着色算子：命中即标记「实际使用」，并统计具体色值。
+ * includeGray=false 用于整文件原始字节扫描：图片 / 字体等二进制数据里很容易随机凑出
+ * 「0 g」这类字节序列，会把真实颜色模式带偏，所以灰度只在解压后的内容流里统计。
+ */
+function scanPdfOperators(
+  text: string,
+  flags: ColorFlags,
+  map: Map<string, ColorStat>,
+  includeGray = true
+): void {
+  forEachMatch(text, PDF_RGB_RE, (m) => {
+    flags.rgbUsed = true
+    addColor(map, [byteOf(Number(m[1])), byteOf(Number(m[2])), byteOf(Number(m[3]))])
+  })
+  forEachMatch(text, PDF_CMYK_RE, (m) => {
+    flags.cmykUsed = true
+    const cmyk = normalizeCmyk([Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])])
+    addColor(map, cmykToRgb(cmyk), cmyk)
+  })
+  if (!includeGray) return
+  forEachMatch(text, PDF_GRAY_RE, (m) => {
+    flags.grayUsed = true
+    addColor(map, grayRgb(Number(m[1])))
+  })
+}
+
+/** PostScript（含非 PDF 兼容的 .ai / .eps / .ps）的色彩模式与色值。 */
+function scanPostScriptColors(raw: string): ColorScanResult {
+  const text = limitRaw(raw)
+  const map = new Map<string, ColorStat>()
+  const flags = createColorFlags()
+
+  forEachMatch(text, PS_RGB_RE, (m) => {
+    flags.rgbUsed = true
+    addColor(map, [byteOf(Number(m[1])), byteOf(Number(m[2])), byteOf(Number(m[3]))])
+  })
+  forEachMatch(text, PS_CMYK_RE, (m) => {
+    flags.cmykUsed = true
+    const cmyk = normalizeCmyk([Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])])
+    addColor(map, cmykToRgb(cmyk), cmyk)
+  })
+  forEachMatch(text, PS_GRAY_RE, (m) => {
+    flags.grayUsed = true
+    addColor(map, grayRgb(Number(m[1])))
+  })
+
+  // 资源字典 / 颜色空间声明：即使没有着色算子，也能看出文件声明了哪种色彩模式
+  if (/\/DeviceCMYK\b/.test(text)) flags.cmyk = true
+  if (/\/DeviceRGB\b/.test(text)) flags.rgb = true
+  if (/\/DeviceGray\b/.test(text)) flags.gray = true
+  // DSC 声明四色分色（如 %%DocumentProcessColors: Cyan Magenta Yellow Black）
+  if (/%%DocumentProcessColors:[^\r\n]*(?:Cyan|Magenta|Yellow|Black)/i.test(text)) flags.cmyk = true
+
+  return { colorMode: colorModeOf(flags), colors: topColors(map), flags }
+}
+
+/**
+ * PDF（含 PDF 兼容的 .ai）的色彩模式与色值：整文件原始字节的字符串扫描。
+ * 只能读到未压缩内容流里的算子，压缩流 / 对象流里的颜色空间要靠 pdfColorInfo。
+ */
+function scanPdfColors(raw: string): ColorScanResult {
+  const text = limitRaw(raw)
+  const map = new Map<string, ColorStat>()
+  const flags = createColorFlags()
+
+  // 颜色空间声明：压缩内容流读不出算子时，靠它至少能判断 CMYK / RGB / 灰度
+  if (/\/DeviceCMYK\b/.test(text)) flags.cmyk = true
+  if (/\/DeviceRGB\b/.test(text)) flags.rgb = true
+  if (/\/DeviceGray\b/.test(text)) flags.gray = true
+
+  // 内容流未压缩时，rg / RG、k / K 就是实际使用的色值；整文件字节里不统计灰度
+  scanPdfOperators(text, flags, map, false)
+
+  return { colorMode: colorModeOf(flags), colors: topColors(map), flags }
+}
+
+/** 递归遍历 PDF 对象的最大深度：防止畸形 / 自引用结构把主进程拖死。 */
+const MAX_PDF_SCAN_DEPTH = 8
+/** 单文件最多遍历的 PDF 对象数：超过即停止，避免超大 PDF 的扫描时间失控。 */
+const MAX_PDF_SCAN_OBJECTS = 200_000
+/** 单个内容流最多扫描的字符数（解压后）。 */
+const MAX_STREAM_SCAN_CHARS = 1024 * 1024
+/** 单个流解压前的字节上限：超过就不解压（防压缩炸弹 / 超大图片流）。 */
+const MAX_STREAM_DECODE_BYTES = 8 * 1024 * 1024
+
+/** Uint8Array 前 maxChars 字节 → latin1 字符串（内容流里的算子都是 ASCII）。 */
+function bytesToLatin1(bytes: Uint8Array, maxChars: number): string {
+  const len = Math.min(bytes.length, maxChars)
+  if (len <= 0) return ''
+  return Buffer.from(bytes.buffer, bytes.byteOffset, len).toString('latin1')
+}
+
+/** 判断流是否值得扫算子：图片 / 字体 / 元数据 / 对象流里没有绘图算子，解压纯属浪费内存。 */
+function isContentLikeStream(stream: PDFRawStream): boolean {
+  try {
+    const dict = stream.dict
+    const subtype = dict.get(PDFName.of('Subtype'))
+    if (subtype instanceof PDFName && subtype.asString() === '/Image') return false
+    const type = dict.get(PDFName.of('Type'))
+    if (type instanceof PDFName) {
+      const t = type.asString()
+      if (t === '/ObjStm' || t === '/XRef' || t === '/Metadata' || t === '/EmbeddedFile') {
+        return false
+      }
+      if (t === '/Font' || t === '/FontDescriptor') return false
+    }
+    // Type1 字体程序（带 /Length1）是字形数据，不是页面内容流
+    if (dict.get(PDFName.of('Length1')) !== undefined) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 读流的原始内容（未压缩流直接就是内容流文本）；单流最多取 1MB。 */
+function rawStreamText(stream: PDFRawStream): string {
+  try {
+    // getContentsString() 会整段转字符串：超过 1MB 先按字节裁剪，避免无谓的大字符串
+    if (stream.getContentsSize() > MAX_STREAM_SCAN_CHARS) {
+      return bytesToLatin1(stream.getContents(), MAX_STREAM_SCAN_CHARS)
+    }
+    return stream.getContentsString()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 扫描一个 PDF 流的颜色算子。
+ * FlateDecode 等压缩流的原始字节是二进制，必须先解压才能读到 k / rg 算子；
+ * 解压失败（未知滤镜 / 坏数据）时退回原始内容，保证不因单个坏流中断。
+ */
+function scanPdfContentStream(
+  stream: PDFRawStream,
+  flags: ColorFlags,
+  map: Map<string, ColorStat>
+): void {
+  try {
+    if (!isContentLikeStream(stream)) return
+    const filtered = stream.dict.get(PDFName.of('Filter')) !== undefined
+    if (filtered && stream.getContentsSize() <= MAX_STREAM_DECODE_BYTES) {
+      try {
+        const decoded = decodePDFRawStream(stream).decode()
+        const text = bytesToLatin1(decoded, MAX_STREAM_SCAN_CHARS)
+        if (text) {
+          scanPdfOperators(text, flags, map)
+          return
+        }
+      } catch {
+        /* 未知滤镜 / 坏流：继续用原始内容兜底 */
+      }
+    }
+    scanPdfOperators(rawStreamText(stream), flags, map)
+  } catch {
+    /* 单个坏流不影响整体检测 */
+  }
+}
+
+/**
+ * 用 pdf-lib 已解析的对象树做结构化颜色检测：
+ * - 递归读取 PDFDict / PDFArray / PDFRawStream.dict，收集 /DeviceCMYK、/DeviceRGB、/DeviceGray 声明
+ *   （对象流里的资源字典同样能遍历到）；
+ * - 解压内容流后扫描 k / K、rg / RG、g / G 算子，得到「实际使用」的颜色模式。
+ * 这样即使内容流被 FlateDecode 压缩，也能识别出真实的 CMYK / RGB。
+ * 单个坏对象 / 坏流都会被跳过，不向外抛错。
+ */
+function pdfColorInfo(doc: PDFDocument): ColorScanResult {
+  const flags = createColorFlags()
+  const map = new Map<string, ColorStat>()
+  // 已访问对象：PDF 对象图允许通过 /Parent 等引用成环，必须去重
+  const seen = new Set<PDFObject>()
+  let visited = 0
+
+  const checkName = (name: PDFName): void => {
+    const value = name.asString()
+    if (value === '/DeviceCMYK') flags.cmyk = true
+    else if (value === '/DeviceRGB') flags.rgb = true
+    else if (value === '/DeviceGray') flags.gray = true
+  }
+
+  const visit = (obj: PDFObject, depth: number): void => {
+    if (depth > MAX_PDF_SCAN_DEPTH || visited >= MAX_PDF_SCAN_OBJECTS) return
+    if (seen.has(obj)) return
+    seen.add(obj)
+    visited += 1
+    try {
+      if (obj instanceof PDFName) {
+        checkName(obj)
+      } else if (obj instanceof PDFRef) {
+        const target = doc.context.lookup(obj)
+        if (target) visit(target, depth + 1)
+      } else if (obj instanceof PDFDict) {
+        for (const value of obj.values()) visit(value, depth + 1)
+      } else if (obj instanceof PDFArray) {
+        for (const value of obj.asArray()) visit(value, depth + 1)
+      } else if (obj instanceof PDFRawStream) {
+        visit(obj.dict, depth + 1)
+        scanPdfContentStream(obj, flags, map)
+      }
+    } catch {
+      /* 单个坏对象不影响整体检测 */
+    }
+  }
+
+  try {
+    for (const [, obj] of doc.context.enumerateIndirectObjects()) visit(obj, 0)
+  } catch {
+    /* 对象表读取失败：返回已收集到的结果 */
+  }
+
+  return { colorMode: colorModeOf(flags), colors: topColors(map), flags }
+}
+
+/** 扫描阶段只读文件头这么多字节，用于快速判断 CMYK（不读整文件）。 */
+const COLOR_MODE_SCAN_BYTES = 256 * 1024
+
+/** 头扫描：只根据 256KB 文件头里的颜色空间声明 / 着色算子填命中位。 */
+function headColorFlags(text: string): ColorFlags {
+  const flags = createColorFlags()
+  if (/\/DeviceCMYK\b/.test(text)) flags.cmyk = true
+  if (/setcmykcolor/.test(text) || CMYK_OPERATOR_HINT_RE.test(text)) flags.cmykUsed = true
+  if (/\/DeviceRGB\b/.test(text)) flags.rgb = true
+  if (/setrgbcolor/.test(text) || RGB_OPERATOR_HINT_RE.test(text)) flags.rgbUsed = true
+  if (/\/DeviceGray\b/.test(text)) flags.gray = true
+  if (/setgray/.test(text)) flags.grayUsed = true
+  if (/%%DocumentProcessColors:[^\r\n]*(?:Cyan|Magenta|Yellow|Black)/i.test(text)) flags.cmyk = true
+  return flags
+}
+
+/**
+ * 色彩模式探测：先读 256KB 文件头走快速路径，PDF 再整文件用 pdf-lib 做结构化检测。
+ * 头扫描读不到 FlateDecode 压缩内容流里的 k / rg 算子，所以只靠它会把 CMYK 判成 UNKNOWN / RGB；
+ * 结构化检测会解压内容流、遍历对象流，命中「实际使用」的颜色算子。
+ * 详情页仍用 parseAiFile 做完整解析（含具体色值）。
+ */
+export async function detectColorMode(absolutePath: string): Promise<ColorMode> {
+  try {
+    const size = statSync(absolutePath).size
+    if (size <= 0) return 'UNKNOWN'
+    const head = readHead(absolutePath, Math.min(size, COLOR_MODE_SCAN_BYTES))
+    if (head.subarray(0, 4).toString('latin1') === PSD_MAGIC) {
+      if (head.length < PSD_HEADER_BYTES) return 'UNKNOWN'
+      const mode = head.readUInt16BE(24)
+      if (mode === 1) return 'GRAY'
+      if (mode === 3) return 'RGB'
+      if (mode === 4) return 'CMYK'
+      return 'UNKNOWN'
+    }
+
+    const isPdf = head.subarray(0, 4).toString('latin1') === '%PDF'
+    const flags = headColorFlags(head.toString('latin1'))
+    // 快速路径：文件头里已经出现 CMYK 着色算子、且没有任何 RGB 线索，不必再整文件解析。
+    // 这里只认「算子」不认「声明」：/DeviceCMYK 声明常作为默认资源出现，正文里可能实际用 rg，
+    // 声明误判成 CMYK 会让印刷交付校验放过本该拦截的 RGB 稿。
+    if (flags.cmykUsed && !flags.rgb && !flags.rgbUsed) return 'CMYK'
+
+    // 超过 64MB 不整文件读入：只保留头扫描结果，避免主进程内存 / 时间失控
+    if (size > MAX_AI_PARSE_BYTES) return colorModeOf(flags)
+
+    let bytes: Buffer
+    try {
+      bytes = readFileSync(absolutePath)
+    } catch {
+      return colorModeOf(flags)
+    }
+
+    if (isPdf) {
+      // PDF / PDF 兼容 .ai：结构化解析对象与内容流（压缩流里的算子也能读到）
+      try {
+        const doc = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false })
+        mergeFlags(flags, pdfColorInfo(doc).flags)
+        return colorModeOf(flags)
+      } catch {
+        /* PDF 结构损坏 / 加密：退回整文件字符串扫描 */
+      }
+      mergeFlags(flags, scanPdfColors(bytes.toString('latin1')).flags)
+      return colorModeOf(flags)
+    }
+
+    // PostScript / EPS：着色算子通常在内嵌 PS 代码里，同样整文件扫描
+    mergeFlags(flags, scanPostScriptColors(bytes.toString('latin1')).flags)
+    return colorModeOf(flags)
+  } catch {
+    return 'UNKNOWN'
+  }
+}
+
+/**
+ * PSD 只读 26 字节固定文件头：offset 24 的 16 位大端是色彩模式
+ * （1=灰度 3=RGB 4=CMYK 9=Lab，Lab 等其它模式统一按未知处理）。
+ */
+function parsePsdHeader(head: Buffer): AiParseResult {
+  let colorMode: ColorMode = 'UNKNOWN'
+  try {
+    if (head.length >= PSD_HEADER_BYTES) {
+      const mode = head.readUInt16BE(24)
+      if (mode === 1) colorMode = 'GRAY'
+      else if (mode === 3) colorMode = 'RGB'
+      else if (mode === 4) colorMode = 'CMYK'
+    }
+  } catch {
+    /* 头部不完整按未知处理 */
+  }
+  return {
+    linkedAssets: [],
+    fonts: [],
+    metadata: { 格式: 'PSD' },
+    colorMode,
+    colors: []
+  }
+}
+
+// =====================================================================
 // PostScript 支持
 // =====================================================================
 
 function isPostScript(bytes: Buffer): boolean {
   return bytes.length >= 4 && bytes.subarray(0, 4).toString('latin1') === '%!PS'
+}
+
+/** 只读取文件头部 len 字节（用于判断 %PDF / %!PS），避免把整个大文件读入内存。 */
+function readHead(absPath: string, len: number): Buffer {
+  const fd = openSync(absPath, 'r')
+  try {
+    const buf = Buffer.alloc(len)
+    const read = readSync(fd, buf, 0, len, 0)
+    return buf.subarray(0, read)
+  } finally {
+    closeSync(fd)
+  }
 }
 
 function setMeta(meta: Record<string, string>, key: string, value: string): void {
@@ -340,7 +931,9 @@ function parsePostScriptResult(raw: string, absolutePath: string): AiParseResult
       return { path: p, type, exists, resolvedPath }
     })
   )
-  return { linkedAssets, fonts: dedupeStrings(fonts), metadata }
+  // 色彩模式 / 色值：与链接资源、字体一起返回，详情抽屉可直接渲染色卡
+  const { colorMode, colors } = scanPostScriptColors(raw)
+  return { linkedAssets, fonts: dedupeStrings(fonts), metadata, colorMode, colors }
 }
 
 // =====================================================================
@@ -799,11 +1392,15 @@ async function renderWithGhostscript(
 
   const head = bytes.subarray(0, Math.min(bytes.length, 256)).toString('latin1')
   const isEps = head.includes('EPSF')
-  const outFile = join(tmpdir(), `design-fm-ps-${Date.now()}-${Math.random().toString(36).slice(2)}.png`)
+  // 私有临时目录：避免可预测的临时文件名被同机进程预占 / 替换
+  const tempDir = mkdtempSync(join(tmpdir(), 'design-fm-ps-'))
+  const outFile = join(tempDir, 'preview.png')
 
   try {
     const args = [
-      '-dNOSAFER', // 允许读取 PS 内引用的链接资源（本地预览用户自己的文件）
+      // 绝不能用 -dNOSAFER：PostScript 是图灵完备语言，恶意 EPS/AI 可直接读写文件、执行命令。
+      // SAFER 只允许读取输入文件本身、写入 -sOutputFile 指定的输出文件。
+      '-dSAFER',
       '-dBATCH',
       '-dNOPAUSE',
       '-dNOPROMPT',
@@ -825,12 +1422,10 @@ async function renderWithGhostscript(
     const { width, height } = pngSize(png)
     return { dataUrl: 'data:image/png;base64,' + png.toString('base64'), width, height }
   } finally {
-    if (existsSync(outFile)) {
-      try {
-        removeSync(outFile)
-      } catch {
-        /* 忽略清理失败 */
-      }
+    try {
+      removeSync(tempDir)
+    } catch {
+      /* 忽略清理失败 */
     }
   }
 }
@@ -839,6 +1434,10 @@ async function renderWithGhostscript(
 export async function renderPsPreview(
   absolutePath: string
 ): Promise<{ dataUrl: string; width: number; height: number }> {
+  // 大文件同步读入会卡死主进程：先 stat 拦截，再读字节
+  if (statSync(absolutePath).size > MAX_READ_BYTES) {
+    throw new Error('文件超过 128MB，暂不支持预览，请使用「打开文件位置」')
+  }
   const bytes = readFileSync(absolutePath)
   if (!isPostScript(bytes)) {
     throw new Error('该文件不是 PostScript 格式')
@@ -884,29 +1483,50 @@ async function renderDosEpsPostScript(
 
 export async function parseAiFile(absolutePath: string): Promise<AiParseResult> {
   try {
+    // 先按文件头判断兼容性：只有 PDF 兼容内容（%PDF）或 PostScript（%!PS）才值得继续解析
+    const size = statSync(absolutePath).size
+    const head = readHead(absolutePath, 4).toString('latin1')
+
+    // PSD：只读 26 字节文件头取色彩模式，绝不整文件读入（大 PSD 动辄几百 MB）
+    if (head === PSD_MAGIC) {
+      return parsePsdHeader(readHead(absolutePath, PSD_HEADER_BYTES))
+    }
+
+    const isPdfCompatible = head === '%PDF'
+    const isPostScriptFile = head === '%!PS'
+    if (!isPdfCompatible && !isPostScriptFile) {
+      return { ...emptyResult(), metadata: { 兼容性: '该 .ai 未包含 PDF 兼容内容' } }
+    }
+
+    // 大文件绝不整体 readFileSync：直接给空结果，避免主进程卡死 / 内存爆掉
+    if (size > MAX_AI_PARSE_BYTES) {
+      return { ...emptyResult(), metadata: { 兼容性: '文件过大，已跳过解析' } }
+    }
+
     const bytes = readFileSync(absolutePath)
 
     // 1. 非 PDF 兼容内容（旧版 .ai 纯 PostScript / .ps / .eps）
-    if (!(bytes.length >= 4 && bytes.subarray(0, 4).toString('latin1') === '%PDF')) {
-      if (isPostScript(bytes)) {
-        return parsePostScriptResult(bytes.toString('latin1'), absolutePath)
-      }
-      return {
-        linkedAssets: [],
-        fonts: [],
-        metadata: { 兼容性: '该 .ai 未包含 PDF 兼容内容' }
-      }
+    if (!isPdfCompatible) {
+      return parsePostScriptResult(bytes.toString('latin1'), absolutePath)
     }
 
     const raw = bytes.toString('latin1')
 
-    // 2. pdf-lib 元数据（best-effort，失败不影响后续）
+    // 2. pdf-lib 元数据 + 结构化颜色检测（best-effort，失败不影响后续）
     let pdfProducer = ''
     let pdfCreator = ''
+    let pdfColors: ColorScanResult | null = null
     try {
-      const doc = await PDFDocument.load(bytes)
-      pdfProducer = doc.getProducer() ?? ''
-      pdfCreator = doc.getCreator() ?? ''
+      // updateMetadata: false —— 不让 pdf-lib 覆盖文件里真实的 Producer / ModDate
+      const doc = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false })
+      // 先取颜色：Info 字典损坏 / 加密不影响已经解析出来的对象树
+      pdfColors = pdfColorInfo(doc)
+      try {
+        pdfProducer = doc.getProducer() ?? ''
+        pdfCreator = doc.getCreator() ?? ''
+      } catch {
+        /* Info 字典不可读：元数据保持 XMP 结果 */
+      }
     } catch {
       /* 忽略，XMP 解析不依赖 pdf-lib */
     }
@@ -939,18 +1559,25 @@ export async function parseAiFile(absolutePath: string): Promise<AiParseResult> 
     if (pdfProducer && metadata['pdf:Producer'] === undefined) metadata['pdf:Producer'] = pdfProducer
     if (pdfCreator && metadata['xmp:CreatorTool'] === undefined) metadata['xmp:CreatorTool'] = pdfCreator
 
-    return { linkedAssets, fonts, metadata }
+    // 7. 色彩模式 / 色值：字符串扫描（未压缩内容流）+ pdf-lib 结构化扫描（压缩内容流 / 对象流）合并
+    const scanned = scanPdfColors(raw)
+    const merged = pdfColors ? mergeScan(scanned, pdfColors) : scanned
+
+    return { linkedAssets, fonts, metadata, colorMode: merged.colorMode, colors: merged.colors }
   } catch {
     return emptyResult()
   }
 }
 
+/** 按文件 id 找到项目根内的真实路径；路径越界时返回错误（不读取磁盘）。 */
 function findFile(id: string): { file: ProjectFile | null; absolutePath: string; error?: string } {
-  const file = store.data.files.find((f) => f.id === id)
+  const file = store.data.files.find((f) => f.id === id) ?? null
   if (!file) return { file: null, absolutePath: '', error: '未找到该文件' }
   const root = store.getProjectRoot(file.projectId)
   if (!root) return { file: null, absolutePath: '', error: '未找到所属项目' }
-  return { file, absolutePath: join(root, file.relativePath) }
+  const absolutePath = resolveProjectFile(root, file.relativePath)
+  if (!absolutePath) return { file: null, absolutePath: '', error: '文件路径不在项目目录内' }
+  return { file, absolutePath }
 }
 
 export function registerAiIpc(): void {
@@ -960,6 +1587,12 @@ export function registerAiIpc(): void {
       const r = findFile(args.id)
       if (!r.file) return { ok: false, error: r.error }
       const data = await parseAiFile(r.absolutePath)
+      // 解析成功后把色彩模式回写到文件记录：文件列表 / 卡片不用再解析一次就能显示 CMYK / RGB。
+      // store.save() 是防抖落盘，重复解析不会每次都全量写 db.json。
+      if (data.colorMode) {
+        r.file.colorMode = data.colorMode
+        store.save()
+      }
       return { ok: true, data }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
@@ -971,6 +1604,10 @@ export function registerAiIpc(): void {
     try {
       const r = findFile(args.id)
       if (!r.file) return { ok: false, error: r.error }
+      // 超过上限的文件同步读入会阻塞主进程：直接提示用「打开文件位置」
+      if (statSync(r.absolutePath).size > MAX_READ_BYTES) {
+        return { ok: false, error: '文件超过 128MB，暂不支持在线预览，请使用「打开文件位置」' }
+      }
       const buffer = readFileSync(r.absolutePath)
       return { ok: true, data: { bytes: new Uint8Array(buffer), ext: r.file.ext } }
     } catch (err) {
@@ -983,16 +1620,24 @@ export function registerAiIpc(): void {
     try {
       const r = findFile(args.id)
       if (!r.file) return { ok: false, error: r.error }
+      // 文件 id 直接参与缩略图文件名：先过白名单，避免 db 被篡改后写到数据目录外
+      if (!isValidFileId(r.file.id)) return { ok: false, error: '文件 id 不合法' }
       const m = /^data:[^;]*;base64,([\s\S]*)$/.exec(args.dataUrl)
       if (!m) return { ok: false, error: '缩略图数据格式不正确' }
       const buf = Buffer.from(m[1], 'base64')
+      // 解码后的体积同样要限制：超大 dataUrl 可能是坏数据 / 恶意输入
+      if (buf.length > MAX_THUMB_BYTES) {
+        return { ok: false, error: '缩略图数据超过 20MB，已拒绝保存' }
+      }
       const thumbsDir = store.getThumbsDir()
       ensureDirSync(thumbsDir)
-      const thumbnailPath = join(thumbsDir, r.file.id + '.png')
-      writeFileSync(thumbnailPath, buf)
-      // 只在内存里更新路径：缩略图落盘很频繁，这里不能每次都全量写 db.json（否则主进程卡顿）。
-      // 文件名是稳定约定（thumbs/<fileId>.png），下次启动/扫描时可据此命中磁盘缓存。
+      const thumbnailAbs = join(thumbsDir, r.file.id + '.png')
+      writeFileSync(thumbnailAbs, buf)
+      // 索引里存相对数据目录的路径：重启 / 迁移数据目录后仍能命中缩略图。
+      // save() 是防抖落盘，缩略图保存很频繁也不会每次都同步全量写 db.json。
+      const thumbnailPath = store.toDataRelative(thumbnailAbs)
       r.file.thumbnailPath = thumbnailPath
+      store.save()
       return { ok: true, data: { thumbnailPath } }
     } catch (err) {
       return { ok: false, error: '保存缩略图失败：' + (err instanceof Error ? err.message : String(err)) }
@@ -1009,6 +1654,10 @@ export function registerAiIpc(): void {
     try {
       const r = findFile(args.id)
       if (!r.file) return { ok: false, error: r.error }
+      // 大文件同步读入会卡死主进程：先 stat 拦截
+      if (statSync(r.absolutePath).size > MAX_READ_BYTES) {
+        return { ok: false, error: '文件超过 128MB，暂不支持预览，请使用「打开文件位置」' }
+      }
       const bytes = readFileSync(r.absolutePath)
       const dosEps = readDosEpsSections(bytes)
 

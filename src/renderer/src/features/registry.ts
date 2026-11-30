@@ -5,7 +5,8 @@ import {
   AppstoreOutlined,
   ExportOutlined,
   GithubOutlined,
-  AccountBookOutlined
+  AccountBookOutlined,
+  BgColorsOutlined
 } from '@ant-design/icons'
 import ProjectManager from '@/features/projects/ProjectManager'
 import FileLibrary from '@/features/files/FileLibrary'
@@ -14,6 +15,7 @@ import QuotationPanel from '@/features/quotation/QuotationPanel'
 import ExportPanel from '@/features/export/ExportPanel'
 import GitHubBrowser from '@/features/github/GitHubBrowser'
 import PropertyBar from '@/features/properties/PropertyBar'
+import BrandLibrary from '@/features/brand/BrandLibrary'
 
 /** 功能页模块：在左侧菜单中占一项，点击后渲染到内容区。 */
 export interface FeatureModule {
@@ -32,6 +34,7 @@ export interface AppBarModule {
 export const featureModules: FeatureModule[] = [
   { key: 'projects', title: '项目管理', icon: FolderOutlined, component: ProjectManager },
   { key: 'files', title: '文件库', icon: FileImageOutlined, component: FileLibrary },
+  { key: 'brand', title: '品牌资产', icon: BgColorsOutlined, component: BrandLibrary },
   { key: 'categories', title: '分类管理', icon: AppstoreOutlined, component: CategoryManager },
   { key: 'quotation', title: '报价单', icon: AccountBookOutlined, component: QuotationPanel },
   { key: 'export', title: '一键导出', icon: ExportOutlined, component: ExportPanel },

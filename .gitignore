@@ -6,3 +6,7 @@ release/
 .tmp/
 *.log
 .DS_Store
+数据/
+.env
+.env.*
+design-fm-location.json

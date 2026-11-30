@@ -200,6 +200,10 @@ async function renderPdfPreview(bytes: Uint8Array): Promise<RasterPreview | null
   return { dataUrl, width, height }
 }
 
+/** 预览输入上限：防止超大文件把渲染进程内存打满（不可信来源的项目文件）。 */
+const MAX_PREVIEW_BYTES = 200 * 1024 * 1024
+const MAX_DOCX_PREVIEW_BYTES = 80 * 1024 * 1024
+
 /** 该扩展名是否支持栅格化预览（图片 / PSD / PDF / AI / EPS）。 */
 export function isRasterPreviewable(ext: string): boolean {
   return RASTER_EXTENSIONS.has(normalizeExt(ext))
@@ -217,6 +221,7 @@ export async function renderRasterPreview(
 ): Promise<RasterPreview | null> {
   const normalized = normalizeExt(ext)
   if (!RASTER_EXTENSIONS.has(normalized)) return null
+  if (bytes.length > MAX_PREVIEW_BYTES) return null
   try {
     if (normalized === '.psd') return renderPsdPreview(bytes)
     if (PDF_EXTENSIONS.has(normalized)) return await renderPdfPreview(bytes)
@@ -228,14 +233,54 @@ export async function renderRasterPreview(
   }
 }
 
+/**
+ * docx 渲染结果的安全清洗：
+ * - 移除 script / iframe / object / embed（docx-preview 的 altChunk 会生成无 sandbox 的 iframe）；
+ * - 链接只保留 http/https，其余协议（javascript: / file: / ms-*）移除 href；
+ * - 兜底移除所有 on* 内联事件属性。
+ */
+function sanitizeDocxContainer(container: HTMLElement): void {
+  for (const el of Array.from(container.querySelectorAll('script, iframe, object, embed'))) {
+    el.remove()
+  }
+  for (const anchor of Array.from(container.querySelectorAll('a'))) {
+    const href = anchor.getAttribute('href') ?? ''
+    if (!href) continue
+    let allowed = false
+    try {
+      const url = new URL(href, 'https://placeholder.invalid/')
+      allowed = url.protocol === 'http:' || url.protocol === 'https:'
+    } catch {
+      allowed = false
+    }
+    if (allowed) {
+      anchor.setAttribute('target', '_blank')
+      anchor.setAttribute('rel', 'noopener noreferrer')
+    } else {
+      anchor.removeAttribute('href')
+    }
+  }
+  for (const el of Array.from(container.querySelectorAll('*'))) {
+    for (const attr of Array.from(el.attributes)) {
+      if (/^on/i.test(attr.name)) el.removeAttribute(attr.name)
+    }
+  }
+}
+
 /** 把 docx 渲染进容器；先清空，成功返回 true，失败返回 false。 */
 export async function renderDocxPreview(
   bytes: Uint8Array,
   container: HTMLElement
 ): Promise<boolean> {
+  if (bytes.length > MAX_DOCX_PREVIEW_BYTES) return false
   try {
     container.replaceChildren()
-    await renderAsync(bytesToBlob(bytes), container)
+    await renderAsync(bytesToBlob(bytes), container, undefined, {
+      // 不渲染文档里的 HTML 片段（altChunk），避免无 sandbox 的 iframe 执行脚本
+      renderAltChunks: false,
+      useBase64URL: true
+    })
+    sanitizeDocxContainer(container)
     return true
   } catch {
     return false

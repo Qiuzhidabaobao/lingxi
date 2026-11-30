@@ -1,0 +1,61 @@
+/* =====================================================================
+   外部文件拖放引导层（仅普通界面；无限画布有自己的拖放逻辑）
+   全部样式收敛在 .dfm-external-drop 命名空间，不修改全局 styles.css。
+   ===================================================================== */
+
+.dfm-external-drop {
+  position: fixed;
+  inset: 0;
+  /* 高于 antd Modal / message，避免引导过程中被弹层穿透点击 */
+  z-index: 2000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(1, 6, 16, 0.58);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  /* 拖动时避免点到下层；隐藏时组件直接不渲染，不用 display:none 叠层 */
+  pointer-events: auto;
+  font-family: inherit;
+}
+
+.dfm-external-drop-card {
+  min-width: 420px;
+  max-width: min(640px, calc(100vw - 48px));
+  padding: 28px 36px;
+  border: 2px dashed rgba(22, 119, 255, 0.75);
+  border-radius: 18px;
+  background: rgba(10, 18, 32, 0.86);
+  color: #fff;
+  text-align: center;
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+  font-family: inherit;
+  /* 引导态不抢鼠标事件：拖拽事件统一由 window 上的监听处理 */
+  pointer-events: none;
+}
+
+/* 加载态：边框变淡，并允许拦截交互，避免导入 / 扫描过程中点到下层 */
+.dfm-external-drop-card.is-loading {
+  border-color: rgba(22, 119, 255, 0.45);
+  pointer-events: auto;
+}
+
+.dfm-external-drop-title {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.dfm-external-drop-hint {
+  margin-top: 10px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.dfm-external-drop-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 14px;
+}

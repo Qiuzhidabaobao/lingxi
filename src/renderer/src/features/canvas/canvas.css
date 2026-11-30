@@ -1,0 +1,549 @@
+@import '../../assets/fonts/misans/misans.css';
+
+/* =====================================================================
+   无限画布
+   仅作用于 .lx-canvas 命名空间，不修改全局 styles.css。
+   ===================================================================== */
+
+.lx-canvas {
+  position: fixed;
+  inset: 0;
+  /* 低于 antd Tooltip（1070）的层级，保证纯黑画布上的 Tooltip 可见。 */
+  z-index: 900;
+  overflow: hidden;
+  background: #000;
+  color: #f2f2f2;
+  color-scheme: dark;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', sans-serif;
+  user-select: none;
+  overscroll-behavior: none;
+  cursor: grab;
+}
+
+/* 浅色网格点：1:1 跟随视口位移与缩放；用伪元素避免动画影响画布内容。 */
+.lx-canvas::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.55) 1px, transparent 1.2px);
+  background-size: var(--lx-grid-size, 24px) var(--lx-grid-size, 24px);
+  /* 径向渐变的点位于每个 tile 中心，左 / 上补偿半个 tile 后，
+     点正好落在世界 24px 网格交点上（缩小时只取其中一部分点）。 */
+  background-position: calc(var(--lx-grid-x, 0px) - var(--lx-grid-size, 24px) / 2)
+    calc(var(--lx-grid-y, 0px) - var(--lx-grid-size, 24px) / 2);
+  opacity: 0.14;
+  pointer-events: none;
+  animation: lx-canvas-breathe 16s ease-in-out infinite alternate;
+  will-change: opacity;
+}
+
+@keyframes lx-canvas-breathe {
+  from {
+    opacity: 0.07;
+  }
+  to {
+    opacity: 0.245;
+  }
+}
+
+.lx-canvas.is-interacting {
+  cursor: grabbing;
+}
+
+/* 视口图层：transform: translate(x, y) scale(zoom)。 */
+.lx-canvas-world {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+/* ---------------- 左侧工具栏 ---------------- */
+
+.lx-canvas-toolbar {
+  position: fixed;
+  left: 16px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  width: 64px;
+  max-height: calc(100vh - 32px);
+  padding: 8px;
+  overflow-y: auto;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 18px;
+  background: rgba(16, 16, 16, 0.74);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.6);
+  backdrop-filter: blur(16px);
+  scrollbar-width: none;
+}
+
+.lx-canvas-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* 未选择项目时只保留第一个按钮（退出画布）。 */
+.lx-canvas-toolbar.is-empty > *:not(:first-child) {
+  display: none;
+}
+
+.lx-canvas-tool {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.68);
+  font-family: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  outline: none;
+  transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.lx-canvas-tool:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.lx-canvas-tool:active {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.lx-canvas-tool.is-active {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.2);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.04);
+}
+
+.lx-canvas-tool:focus-visible {
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.45);
+}
+
+.lx-canvas-tool .anticon {
+  font-size: 16px;
+}
+
+.lx-canvas-tool-sep {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 1px;
+  margin: 3px 0;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+/* ---------------- 右上角窗口置顶 ---------------- */
+
+.lx-canvas-topmost {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  /* 高于工具栏（30），低于 antd Tooltip（1070）。 */
+  z-index: 31;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  background: rgba(16, 16, 16, 0.74);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  color: rgba(255, 255, 255, 0.7);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+  backdrop-filter: blur(16px);
+  transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.lx-canvas-topmost:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.lx-canvas-topmost:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.45), 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.lx-canvas-topmost.is-active {
+  color: #fff;
+  background: rgba(22, 119, 255, 0.22);
+  border-color: rgba(90, 160, 255, 0.65);
+  box-shadow: 0 0 0 1px rgba(90, 160, 255, 0.25), 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.lx-canvas-topmost.is-active .anticon {
+  color: #69b1ff;
+}
+
+/* 窄窗口只保留图标。 */
+@media (max-width: 720px) {
+  .lx-canvas-topmost {
+    width: 38px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .lx-canvas-topmost span {
+    display: none;
+  }
+}
+
+/* ---------------- 节点通用 ---------------- */
+
+.lx-canvas-node {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  background: rgba(20, 20, 20, 0.9);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.5);
+  outline: 1px solid transparent;
+  outline-offset: 2px;
+  cursor: grab;
+  transition: box-shadow 0.16s ease, outline-color 0.16s ease, border-color 0.16s ease;
+}
+
+.lx-canvas.is-interacting .lx-canvas-node {
+  cursor: grabbing;
+}
+
+.lx-canvas-node.is-selected {
+  outline-color: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), 0 16px 40px rgba(0, 0, 0, 0.6);
+}
+
+/* 右上角删除小按钮：悬停 / 选中时出现。 */
+.lx-canvas-node-close {
+  position: absolute;
+  top: -11px;
+  right: -11px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  border-radius: 50%;
+  background: rgba(18, 18, 18, 0.96);
+  color: rgba(255, 255, 255, 0.75);
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: scale(0.86);
+  transition: opacity 0.15s ease, transform 0.15s ease, background-color 0.15s ease;
+}
+
+.lx-canvas-node:hover .lx-canvas-node-close,
+.lx-canvas-node.is-selected .lx-canvas-node-close {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: scale(1);
+}
+
+.lx-canvas-node-close:hover {
+  background: #d9363e;
+  border-color: #d9363e;
+  color: #fff;
+}
+
+.lx-canvas-missing {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: rgba(255, 255, 255, 0.4);
+  font-size: 13px;
+}
+
+/* ---------------- 图片 / 视频 ---------------- */
+
+.lx-canvas-node--image,
+.lx-canvas-node--video {
+  padding: 0;
+  background: #080808;
+}
+
+.lx-canvas-media {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: inherit;
+}
+
+.lx-canvas-image,
+.lx-canvas-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: #050505;
+  object-fit: contain;
+}
+
+.lx-canvas-image {
+  pointer-events: none;
+  user-select: none;
+}
+
+/* 视频顶部可拖动区域：控件本身不参与节点拖动。 */
+.lx-canvas-drag-strip {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 18px;
+  cursor: grab;
+}
+
+.lx-canvas.is-interacting .lx-canvas-drag-strip {
+  cursor: grabbing;
+}
+
+/* ---------------- 音频 ---------------- */
+
+.lx-canvas-node--audio {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px 14px;
+}
+
+.lx-canvas-audio-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 13px;
+}
+
+.lx-canvas-audio-icon {
+  flex: 0 0 auto;
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 15px;
+}
+
+.lx-canvas-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lx-canvas-audio {
+  width: 100%;
+  height: 32px;
+}
+
+/* ---------------- 文档卡片 ---------------- */
+
+.lx-canvas-node--document {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+}
+
+.lx-canvas-document-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 26px;
+  line-height: 1;
+}
+
+.lx-canvas-document-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.lx-canvas-document-name {
+  overflow: hidden;
+  color: #f2f2f2;
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lx-canvas-document-ext {
+  color: rgba(255, 255, 255, 0.4);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+}
+
+/* ---------------- 文字 ---------------- */
+
+.lx-canvas-node--text {
+  min-height: 60px;
+  padding: 12px 16px;
+  border-color: rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.lx-canvas-text {
+  min-height: 24px;
+  color: #f5f5f5;
+  font-family: MiSans, 'Xiaomi Sans', sans-serif;
+  font-size: 16px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  outline: none;
+  cursor: inherit;
+}
+
+.lx-canvas-text:empty::before {
+  content: attr(data-placeholder);
+  color: rgba(255, 255, 255, 0.32);
+  pointer-events: none;
+}
+
+.lx-canvas-text[contenteditable='true'] {
+  cursor: text;
+  user-select: text;
+}
+
+/* ---------------- 分组 ---------------- */
+
+.lx-canvas-node--group {
+  border: 1px dashed rgba(255, 255, 255, 0.36);
+  border-radius: 16px;
+  background: rgba(0, 0, 0, 0.34);
+  box-shadow: none;
+}
+
+.lx-canvas-node--group:hover {
+  border-color: rgba(255, 255, 255, 0.58);
+}
+
+.lx-canvas-node--group.is-selected {
+  box-shadow: none;
+}
+
+.lx-canvas-group-label {
+  position: absolute;
+  left: 14px;
+  top: 10px;
+  max-width: calc(100% - 28px);
+  padding: 3px 9px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.5);
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+/* ---------------- 底部提示 / 加载 ---------------- */
+
+.lx-canvas-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 28px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 16px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  background: rgba(16, 16, 16, 0.86);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 13px;
+  pointer-events: none;
+  transform: translateX(-50%);
+  backdrop-filter: blur(12px);
+}
+
+.lx-canvas-hint-sub {
+  color: rgba(255, 255, 255, 0.4);
+  font-size: 12px;
+}
+
+.lx-canvas-empty {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 30;
+  max-width: min(560px, calc(100vw - 160px));
+  padding: 18px 26px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 16px;
+  background: rgba(16, 16, 16, 0.72);
+  color: rgba(255, 255, 255, 0.68);
+  font-size: 14px;
+  line-height: 1.6;
+  letter-spacing: 0.04em;
+  text-align: center;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  backdrop-filter: blur(12px);
+}
+
+.lx-canvas-loading {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 30;
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 13px;
+  letter-spacing: 0.12em;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lx-canvas::before {
+    opacity: 0.175;
+    animation: none;
+  }
+
+  .lx-canvas-node,
+  .lx-canvas-tool,
+  .lx-canvas-node-close {
+    transition: none;
+  }
+}

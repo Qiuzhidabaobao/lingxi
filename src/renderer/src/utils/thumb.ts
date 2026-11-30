@@ -11,7 +11,8 @@ pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 export async function renderThumbDataUrl(bytes: Uint8Array): Promise<string | null> {
   try {
     const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
-    const doc = await pdfjs.getDocument({ data }).promise
+    // isEvalSupported: false —— 生产 CSP 禁止 eval/new Function，同时避免解析不可信 PDF 时执行动态代码
+    const doc = await pdfjs.getDocument({ data, isEvalSupported: false }).promise
     try {
       const page = await doc.getPage(1)
       const viewport = page.getViewport({ scale: 1 })

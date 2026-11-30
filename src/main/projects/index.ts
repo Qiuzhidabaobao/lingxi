@@ -1,14 +1,26 @@
-import { ipcMain, BrowserWindow } from 'electron'
-import { join, relative, basename, extname } from 'path'
+import { ipcMain, BrowserWindow, dialog, shell } from 'electron'
+import { join, relative, basename, extname, parse, resolve } from 'path'
 import * as fs from 'fs'
 import type { Dirent, Stats } from 'fs'
-import { removeSync, existsSync } from 'fs-extra'
+import { removeSync, existsSync, ensureDirSync } from 'fs-extra'
 import { nanoid } from 'nanoid'
-import { CH, EVT } from '@shared/types'
-import type { Project, Category, ProjectFile, ProjectStats, ScanProgress } from '@shared/types'
+import { CH, EVT, STANDARD_PROJECT_FOLDERS } from '@shared/types'
+import type {
+  Project,
+  Category,
+  ProjectDirectory,
+  ProjectFile,
+  ProjectStats,
+  ScanProgress
+} from '@shared/types'
+import { getDefaultProjectBaseDir, getAppRootDir } from '@/config'
 import { store, FINAL_LABEL_NAME } from '@/store'
-import { logError, logPerf } from '@/util/logger'
+import { closePropertiesWatch } from '@/properties'
+import { logError, logPerf, logWarn } from '@/util/logger'
+import { validateProjectRoot } from '@/util/security'
+import { detectColorMode } from '@/ai'
 import { toPosix } from '@/util/paths'
+import { EXPORT_MARKER_NAME } from '@/export'
 
 // ---------- 结果包装 ----------
 const ok = <T>(data: T): { ok: true; data: T } => ({ ok: true, data })
@@ -31,43 +43,8 @@ const SKIP_DIR_NAMES = new Set(['node_modules', '.git', '.svn', '.designfm', '__
 /** 扫描时跳过的系统垃圾文件名（小写比较）。 */
 const SKIP_FILE_NAMES = new Set(['thumbs.db', 'desktop.ini', '.ds_store'])
 
-/** 扫描时按文件类型自动创建的系统分类分组。 */
-interface TypeCategoryGroup {
-  name: string
-  order: number
-  /** 小写扩展名（含点）；空数组表示兜底分组，不参与扩展名映射。 */
-  exts: string[]
-}
-
-/** 兜底分组：未命中的扩展名统一归入「其他」。 */
-const OTHER_TYPE_GROUP: TypeCategoryGroup = { name: '其他', order: 999, exts: [] }
-
-const TYPE_CATEGORY_GROUPS: TypeCategoryGroup[] = [
-  { name: 'AI 源文件', order: 10, exts: ['.ai', '.eps'] },
-  { name: 'PSD 源文件', order: 20, exts: ['.psd', '.psb'] },
-  { name: 'PDF 文档', order: 30, exts: ['.pdf'] },
-  {
-    name: '图片',
-    order: 40,
-    exts: ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tif', '.tiff', '.svg', '.ico']
-  },
-  { name: 'Word 文档', order: 50, exts: ['.doc', '.docx'] },
-  { name: '表格', order: 60, exts: ['.xls', '.xlsx', '.csv'] },
-  { name: '演示文稿', order: 70, exts: ['.ppt', '.pptx'] },
-  { name: '设计工程', order: 80, exts: ['.indd', '.cdr', '.sketch', '.fig', '.xd'] },
-  { name: '字体', order: 90, exts: ['.ttf', '.otf', '.woff', '.woff2', '.eot'] },
-  { name: '压缩包', order: 100, exts: ['.zip', '.rar', '.7z', '.tar', '.gz'] },
-  { name: '视频', order: 110, exts: ['.mp4', '.mov', '.avi', '.mkv', '.webm'] },
-  { name: '音频', order: 120, exts: ['.mp3', '.wav', '.flac', '.aac'] },
-  { name: '文本', order: 130, exts: ['.txt', '.md', '.json', '.xml'] },
-  OTHER_TYPE_GROUP
-]
-
-/** 扩展名 → 类型分组，扫描时 O(1) 命中。 */
-const TYPE_GROUP_BY_EXT = new Map<string, TypeCategoryGroup>()
-for (const group of TYPE_CATEGORY_GROUPS) {
-  for (const ext of group.exts) TYPE_GROUP_BY_EXT.set(ext, group)
-}
+/** 扫描时顺带探测色彩模式的设计稿扩展名（PSD 只读文件头，PDF 需结构化解析内容流）。 */
+const COLOR_MODE_EXTS = new Set(['.ai', '.pdf', '.eps', '.ps', '.psd'])
 
 /** 每处理多少个文件让出一次事件循环，避免长时间阻塞主进程。 */
 const SCAN_BATCH = 50
@@ -122,14 +99,76 @@ export function registerProjectsIpc(): void {
 
   ipcMain.handle(
     CH.projectCreate,
-    async (_e, args: { name: string; rootPath: string; description?: string }) => {
+    async (
+      e,
+      args: { name: string; rootPath?: string; description?: string; createFolders?: boolean }
+    ) => {
       try {
         const name = (args?.name ?? '').trim()
-        const rootPath = (args?.rootPath ?? '').trim()
+        let rootPath = (args?.rootPath ?? '').trim()
         if (!name) return fail('项目名称不能为空')
+        // 没填工作目录：弹窗询问创建位置，再按项目名称自动建文件夹
+        if (!rootPath) {
+          const win = BrowserWindow.fromWebContents(e.sender)
+          const defaultBase = getDefaultProjectBaseDir()
+          const askOptions: Electron.MessageBoxOptions = {
+            type: 'question',
+            title: '选择项目创建位置',
+            message: `没有填写工作目录，将按项目名称自动创建文件夹「${name}」`,
+            detail: `默认位置：${defaultBase}`,
+            // 各平台统一使用系统「文档」目录，不再默认写软件安装目录
+            buttons: ['使用「文档」目录', '选择其他位置…', '取消'],
+            defaultId: 0,
+            cancelId: 2,
+            noLink: true
+          }
+          const { response } = win
+            ? await dialog.showMessageBox(win, askOptions)
+            : await dialog.showMessageBox(askOptions)
+          // 用户取消：不创建项目，返回 null 让渲染端提示「已取消创建」而不是报错
+          if (response === 2) return ok(null)
+          let base = defaultBase
+          if (response === 1) {
+            const pickOptions: Electron.OpenDialogOptions = {
+              title: '选择项目创建位置',
+              properties: ['openDirectory', 'createDirectory'],
+              defaultPath: defaultBase
+            }
+            const picked = win
+              ? await dialog.showOpenDialog(win, pickOptions)
+              : await dialog.showOpenDialog(pickOptions)
+            if (picked.canceled || !picked.filePaths[0]) return ok(null)
+            base = picked.filePaths[0]
+          }
+          // 项目名里的非法文件名字符替换为下划线，避免建目录失败
+          const safeName = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_') || '未命名项目'
+          rootPath = join(base, safeName)
+          try {
+            ensureDirSync(rootPath)
+          } catch (err) {
+            return fail(`创建项目目录失败：${msg(err)}`)
+          }
+        }
         if (!rootPath) return fail('源文件目录不能为空')
         if (!existsSync(rootPath) || !fs.statSync(rootPath).isDirectory()) {
           return fail('源文件目录不存在或不是目录')
+        }
+        // 拒绝把磁盘根目录 / 系统目录 / 用户主目录 / 软件或数据目录当作项目目录
+        const rootError = validateProjectRoot(rootPath)
+        if (rootError) return fail(rootError)
+        // 不再调用 icacls 递归放开 Everyone/Users 完全控制：
+        // 项目默认建在「文档」下，由当前用户创建，天然可读写；靠 ACL 提权掩盖路径错误
+        // 会永久破坏目标目录原有的 NTFS 权限（指向桌面 / 共享目录时尤其危险）。
+        // 标准文件夹固定创建（链接图 / 资料 / 设计源文件）：不再依赖界面勾选，
+        // 空的「新项目」也一定有完整的目录结构。显式传 false 时仍保留兼容行为。
+        if (args?.createFolders !== false) {
+          try {
+            for (const folder of STANDARD_PROJECT_FOLDERS) {
+              ensureDirSync(join(rootPath, folder))
+            }
+          } catch (e) {
+            return fail(`创建标准文件夹失败：${msg(e)}`)
+          }
         }
         const project: Project = {
           id: nanoid(),
@@ -161,6 +200,13 @@ export function registerProjectsIpc(): void {
       if ('rootPath' in patch) {
         const rootPath = (patch.rootPath ?? '').trim()
         if (!rootPath) return fail('源文件目录不能为空')
+        // 目录变更同样要过安全校验（系统目录 / 用户主目录 / 软件与数据目录不允许）
+        const rootError = validateProjectRoot(rootPath)
+        if (rootError) return fail(rootError)
+        if (rootPath !== p.rootPath) {
+          // 目录换了：关掉旧目录的属性监听，下次读取属性时会在新目录重新建立
+          closePropertiesWatch(p.id)
+        }
         p.rootPath = rootPath
       }
       if ('description' in patch) {
@@ -174,16 +220,49 @@ export function registerProjectsIpc(): void {
     }
   })
 
-  ipcMain.handle(CH.projectRemove, async (_e, args: { id: string }) => {
+  ipcMain.handle(CH.projectRemove, async (_e, args: { id: string; deleteFiles?: boolean }) => {
     try {
       const id = args?.id
       const p = store.data.projects.find((x) => x.id === id)
       if (!p) return fail('项目不存在')
+      // 属性文件监听（哪怕改成轮询）没有保留的意义，先关掉：
+      // 旧版原生监听会持有项目目录句柄，Windows 下会让回收站操作直接失败。
+      if (id) closePropertiesWatch(id)
+      // 删除磁盘文件：先做安全校验并移入回收站；失败时一条记录都不删，方便用户修正后重试
+      if (args?.deleteFiles === true) {
+        const rawRoot = (p.rootPath ?? '').trim()
+        if (!rawRoot) return fail('项目目录为空，无法删除文件')
+        const target = resolve(rawRoot)
+        // 目标是磁盘根目录：删掉会波及整块磁盘
+        if (target === parse(target).root) return fail('不能删除磁盘根目录')
+        // 目标是软件安装目录：删掉会把软件本身一起移走
+        if (target === resolve(getAppRootDir())) return fail('不能删除软件安装目录')
+        if (existsSync(target)) {
+          // 同样的安全边界：拒绝把系统目录 / 用户主目录 / 数据目录移入回收站
+          const rootError = validateProjectRoot(target)
+          if (rootError) return fail(rootError)
+          try {
+            // 移入系统回收站而非直接删除，用户可从回收站还原
+            await shell.trashItem(target)
+          } catch (e) {
+            // 删除失败时不再用 icacls 递归提权后重试：那会永久改写目录 ACL。
+            // 明确报错，让用户检查文件夹是否被占用 / 权限是否不足。
+            logError('删除项目文件失败', { target, error: e })
+            return fail(
+              `删除项目文件失败：${msg(e)}。请确认文件夹未被其他程序占用，或先在资源管理器中关闭它`
+            )
+          }
+        }
+      }
       const fileIds = new Set(store.data.files.filter((f) => f.projectId === id).map((f) => f.id))
       for (const fid of fileIds) removeVersionsDir(fid)
       store.data.versions = store.data.versions.filter((v) => !fileIds.has(v.fileId))
       store.data.files = store.data.files.filter((f) => f.projectId !== id)
       store.data.categories = store.data.categories.filter((c) => c.projectId !== id)
+      // 项目目录索引一并清理，避免残留指向不存在项目的目录记录
+      store.data.directories = store.data.directories.filter((d) => d.projectId !== id)
+      // 汇总文件夹属于项目：项目删除后一并清理，避免残留虚拟文件夹指向不存在的项目
+      store.data.groups = store.data.groups.filter((g) => g.projectId !== id)
       store.data.projects = store.data.projects.filter((x) => x.id !== id)
       store.save()
       return ok(null)
@@ -210,8 +289,12 @@ export function registerProjectsIpc(): void {
         if (f.projectId === id) byRel.set(f.relativePath, f)
       }
 
-      // 本轮磁盘上实际存在的 relativePath，用于收尾删除失效记录
+      // 本轮扫描到的子目录索引（扫描结束后整体替换该项目的旧索引）
+      const dirs: ProjectDirectory[] = []
+      // 本轮磁盘上实际存在的 relativePath，用于收尾判断离线记录
       const scannedRels = new Set<string>()
+      // 本轮读取失败的目录 / 文件：只要出现一次，就绝不把未扫到的文件标记为离线
+      const scanErrors: string[] = []
       // 流式扫描状态：scanned 为累计已处理文件数
       let scanned = 0
       // 距上次进度推送后累计待推送的文件（时间节流，攒够间隔再发）
@@ -221,31 +304,36 @@ export function registerProjectsIpc(): void {
       let sinceYield = 0
 
       // 惰性分类缓存：分类名 → 分类 id（预填已存在的根级分类，避免重名重复创建）
-      const typeCategoryIds = new Map<string, string>()
+      const autoCategoryIds = new Map<string, string>()
       for (const c of store.data.categories) {
-        if (c.projectId === id && c.parentId === null) typeCategoryIds.set(c.name, c.id)
+        if (c.projectId === id && c.parentId === null) autoCategoryIds.set(c.name, c.id)
       }
 
-      /** 取某类型分组的根级分类 id；不存在则创建并缓存（每个类型只创建一次）。 */
-      const ensureTypeCategory = (group: TypeCategoryGroup): string => {
-        const cached = typeCategoryIds.get(group.name)
+      /** 取某根级分类 id（仅用于一级文件夹自动分类）；不存在则创建并缓存。 */
+      const ensureRootCategory = (name: string, order: number): string => {
+        const cached = autoCategoryIds.get(name)
         if (cached) return cached
         const cat: Category = {
           id: nanoid(),
           projectId: id,
-          name: group.name,
+          name,
           parentId: null,
-          order: group.order,
+          order,
           kind: 'system'
         }
         store.data.categories.push(cat)
-        typeCategoryIds.set(group.name, cat.id)
+        autoCategoryIds.set(name, cat.id)
         return cat.id
       }
 
-      /** 扩展名 → 自动分类 id（未命中扩展名的文件归入「其他」）。 */
-      const categoryIdForExt = (ext: string): string =>
-        ensureTypeCategory(TYPE_GROUP_BY_EXT.get(ext) ?? OTHER_TYPE_GROUP)
+      /** 取相对路径的第一段目录名；文件在项目根目录时返回空串。 */
+      const firstLevelFolder = (rel: string): string => {
+        const idx = rel.indexOf('/')
+        return idx > 0 ? rel.slice(0, idx) : ''
+      }
+
+      /** 文件夹 → 自动分类 id。 */
+      const categoryIdForFolder = (folder: string): string => ensureRootCategory(folder, 0)
 
       /**
        * 按时间节流推送进度：距上次推送不足 SCAN_PROGRESS_PUSH_MS 且非强制时跳过，
@@ -276,8 +364,10 @@ export function registerProjectsIpc(): void {
         let st: Stats
         try {
           st = await fs.promises.stat(full)
-        } catch {
-          // 遍历与读取之间文件可能已被删除/移动，跳过即可，不中断整体扫描
+        } catch (err) {
+          // 权限 / 网络盘抖动导致 stat 失败时记录下来：本次扫描不做离线判定
+          scanErrors.push(full)
+          logWarn('扫描文件失败', { file: full, error: msg(err) })
           return
         }
         if (!st.isFile()) return
@@ -285,6 +375,10 @@ export function registerProjectsIpc(): void {
 
         const name = basename(full)
         const ext = extname(name).toLowerCase()
+        // 扫描时顺带探测 CMYK / RGB（PDF 会解析内容流），让文件列表不用打开详情就能显示标签
+        const colorMode = COLOR_MODE_EXTS.has(ext) ? await detectColorMode(full) : undefined
+        // 文件所在的第一层文件夹；根目录下的文件为空串
+        const folder = firstLevelFolder(rel)
         const prev = byRel.get(rel)
         let record: ProjectFile
         if (prev) {
@@ -304,10 +398,24 @@ export function registerProjectsIpc(): void {
           prev.ext = ext
           prev.size = st.size
           prev.mtime = st.mtimeMs
+          // 文件重新出现：清除离线标记
+          prev.offline = false
+          if (colorMode && colorMode !== 'UNKNOWN') prev.colorMode = colorMode
           prev.isFinal = finalLabelId ? prev.labelIds.includes(finalLabelId) : false
-          // categoryId 仅在原本为空时补自动分类；用户手动归类过的绝不覆盖
-          if (prev.categoryId === null || prev.categoryId === undefined) {
-            prev.categoryId = categoryIdForExt(ext)
+          // 用户手动设置过分类（含主动选择「不分类」）时完全保留，重新扫描不得覆盖。
+          // 其余情况：已有分类里含自定义分类则保留并补写手动标记，否则按一级文件夹重算。
+          if (prev.categoryManual !== true) {
+            const currentIds = Array.isArray(prev.categoryIds) ? prev.categoryIds : []
+            const hasCustom = currentIds.some(
+              (cid) => store.data.categories.find((c) => c.id === cid)?.kind === 'custom'
+            )
+            if (hasCustom) {
+              // 用户手动创建的分类：保留原分类，兼容旧数据补写手动标记
+              prev.categoryManual = true
+            } else {
+              // 没有分类 / 只有文件夹自动分类：按当前一级文件夹重算（根目录文件不分类）
+              prev.categoryIds = folder ? [categoryIdForFolder(folder)] : []
+            }
           }
           record = prev
         } else {
@@ -317,13 +425,14 @@ export function registerProjectsIpc(): void {
             name,
             relativePath: rel,
             ext,
-            categoryId: categoryIdForExt(ext),
+            categoryIds: folder ? [categoryIdForFolder(folder)] : [],
             labelIds: [],
             currentVersionId: null,
             versionCount: 0,
             isFinal: false,
             size: st.size,
-            mtime: st.mtimeMs
+            mtime: st.mtimeMs,
+            ...(colorMode && colorMode !== 'UNKNOWN' ? { colorMode } : {})
           }
           store.data.files.push(record)
           byRel.set(rel, record)
@@ -343,13 +452,20 @@ export function registerProjectsIpc(): void {
 
       /**
        * 异步逐目录遍历：readdir 后立即处理文件，不预先收集全部路径。
-       * 跳过符号链接、隐藏项、依赖/版本库目录与系统垃圾文件。
+       * 跳过符号链接、隐藏项、依赖/版本库目录、系统垃圾文件，
+       * 以及带 .designfm-export 标记的导出目录（导出包不进入文件库索引）。
        */
       const walk = async (dir: string): Promise<void> => {
+        // 一键导出的产物目录：带隐藏标记文件，整棵子树直接跳过，不再递归读取
+        if (existsSync(join(dir, EXPORT_MARKER_NAME))) return
         let entries: Dirent[]
         try {
           entries = await fs.promises.readdir(dir, { withFileTypes: true })
-        } catch {
+        } catch (err) {
+          // 临时权限问题、网络盘 / NAS 闪断都会走到这里：记录后跳过，
+          // 本次扫描结束时不再把未扫到的文件判定为「磁盘已删除」。
+          scanErrors.push(dir)
+          logWarn('扫描目录失败，本次跳过离线判定', { dir, error: msg(err) })
           return
         }
         for (const ent of entries) {
@@ -360,9 +476,18 @@ export function registerProjectsIpc(): void {
           const full = join(dir, name)
           if (ent.isDirectory()) {
             if (SKIP_DIR_NAMES.has(lower)) continue
+            // 先记录目录索引（含空文件夹），再递归进入
+            const relDir = toPosix(relative(rootPath, full))
+            if (relDir) dirs.push({ projectId: id, relativePath: relDir, name: basename(full) })
             await walk(full)
           } else if (ent.isFile()) {
             if (SKIP_FILE_NAMES.has(lower)) continue
+            // 一键导出的 zip 与导出文件夹同级：若同名文件夹带导出标记，
+            // 这个 zip 也是导出产物，不进入文件库索引。
+            if (lower.endsWith('.zip')) {
+              const sibling = full.slice(0, -4)
+              if (existsSync(join(sibling, EXPORT_MARKER_NAME))) continue
+            }
             await handleFile(full)
           }
         }
@@ -372,13 +497,57 @@ export function registerProjectsIpc(): void {
       // 扫描结束强制 flush 剩余的节流进度
       pushProgress(true)
 
-      // 删除磁盘上已不存在的文件记录（级联删除版本记录与快照目录）
-      const stale = [...byRel.values()].filter((f) => !scannedRels.has(f.relativePath))
-      const staleIds = new Set(stale.map((f) => f.id))
-      for (const fid of staleIds) removeVersionsDir(fid)
-      if (staleIds.size > 0) {
-        store.data.versions = store.data.versions.filter((v) => !staleIds.has(v.fileId))
-        store.data.files = store.data.files.filter((f) => !staleIds.has(f.id))
+      // 扫描不完整（有目录 / 文件读取失败）时，绝不能把未扫到的记录当 stale 删除：
+      // 只跳过本次离线判定，保留全部文件记录、版本快照和汇总文件夹引用。
+      if (scanErrors.length > 0) {
+        logWarn('扫描存在读取失败，已跳过离线标记与目录索引替换', {
+          projectId: id,
+          failed: scanErrors.length
+        })
+      } else {
+        // 磁盘上找不到的文件只标记「离线」，不删除记录、不删除历史版本快照。
+        // 用户把文件移走 / 网络盘未挂载时，恢复后下一次扫描会自动清除 offline 标记。
+        const missing = [...byRel.values()].filter((f) => !scannedRels.has(f.relativePath))
+        // 旧版本已经扫描进文件库的导出 zip：若同名导出文件夹带标记，说明是导出产物，
+        // 直接从索引移除（不删磁盘文件），避免升级后仍残留导出包记录。
+        const exportZipIds = new Set(
+          missing
+            .filter(
+              (f) =>
+                f.name.toLowerCase().endsWith('.zip') &&
+                existsSync(
+                  join(
+                    rootPath,
+                    f.name.slice(0, -4),
+                    EXPORT_MARKER_NAME
+                  )
+                )
+            )
+            .map((f) => f.id)
+        )
+        if (exportZipIds.size > 0) {
+          store.data.files = store.data.files.filter((f) => !exportZipIds.has(f.id))
+          store.data.versions = store.data.versions.filter((v) => !exportZipIds.has(v.fileId))
+          store.data.groups = store.data.groups.map((g) =>
+            g.projectId === id
+              ? { ...g, fileIds: g.fileIds.filter((fid) => !exportZipIds.has(fid)) }
+              : g
+          )
+        }
+        const missingRecords = missing.filter((f) => !exportZipIds.has(f.id))
+        for (const f of missingRecords) f.offline = true
+        if (missingRecords.length > 0) {
+          logWarn('发现磁盘上暂时不存在的文件，已标记为离线', {
+            projectId: id,
+            count: missingRecords.length
+          })
+        }
+
+        // 整体替换该项目的目录索引：扫描不到的旧目录自然被淘汰
+        store.data.directories = [
+          ...store.data.directories.filter((d) => d.projectId !== id),
+          ...dirs
+        ]
       }
 
       p.updatedAt = Date.now()
@@ -437,7 +606,15 @@ export function registerProjectsIpc(): void {
           (c) => c.projectId === projectId && c.parentId === parentId
         )
         const order = siblings.reduce((max, c) => Math.max(max, c.order), -1) + 1
-        const cat: Category = { id: nanoid(), projectId, name, parentId, order }
+        const cat: Category = {
+          id: nanoid(),
+          projectId,
+          name,
+          parentId,
+          order,
+          // 用户手动创建的分类：扫描时不会被文件夹自动分类覆盖
+          kind: 'custom'
+        }
         store.data.categories.push(cat)
         store.save()
         return ok(cat)
@@ -487,9 +664,13 @@ export function registerProjectsIpc(): void {
       for (const d of collectDescendantIds(c.id)) toDelete.add(d)
       store.data.categories = store.data.categories.filter((x) => !toDelete.has(x.id))
       for (const f of store.data.files) {
-        if (f.projectId === c.projectId && f.categoryId && toDelete.has(f.categoryId)) {
-          f.categoryId = null
-        }
+        if (f.projectId !== c.projectId) continue
+        const currentIds = Array.isArray(f.categoryIds) ? f.categoryIds : []
+        const keptIds = currentIds.filter((cid) => !toDelete.has(cid))
+        if (keptIds.length === currentIds.length) continue
+        f.categoryIds = keptIds
+        // 移除后没有其它分类：清掉手动标记，下一次扫描可以重新按文件夹自动分类
+        if (keptIds.length === 0) f.categoryManual = false
       }
       store.save()
       return ok(null)

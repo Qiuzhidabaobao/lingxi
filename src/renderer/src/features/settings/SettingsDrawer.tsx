@@ -3,12 +3,15 @@ import type { ChangeEvent } from 'react'
 import {
   Alert,
   Button,
+  Card,
   ColorPicker,
   Descriptions,
   Divider,
   Drawer,
   Empty,
+  InputNumber,
   Modal,
+  Popconfirm,
   Radio,
   Slider,
   Space,
@@ -19,16 +22,18 @@ import {
   message
 } from 'antd'
 import {
+  ClearOutlined,
   DeleteOutlined,
   FileTextOutlined,
   FolderOpenOutlined,
   PictureOutlined,
-  ReloadOutlined
+  ReloadOutlined,
+  ThunderboltOutlined
 } from '@ant-design/icons'
 import { contrastTextFor, useAppearanceStore } from '@/appearance/store'
 import type { OverlayMode, SidebarTextMode } from '@/appearance/store'
 import { api } from '@/api'
-import type { StorageInfo } from '@shared/types'
+import type { AppSettings, CacheStats, StorageInfo } from '@shared/types'
 
 interface SettingsDrawerProps {
   open: boolean
@@ -36,6 +41,25 @@ interface SettingsDrawerProps {
 }
 
 type SettingsTab = 'appearance' | 'storage' | 'logs'
+
+/** 缩略图自动清理的默认天数（与主进程 DEFAULT_SETTINGS 保持一致）。 */
+const DEFAULT_AUTO_CLEAN_DAYS = 30
+/** 自动清理天数上限，与主进程保持一致。 */
+const MAX_AUTO_CLEAN_DAYS = 3650
+
+/** 把字节数格式化成 B / KB / MB / GB。 */
+function formatSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  const units = ['KB', 'MB', 'GB']
+  let value = bytes / 1024
+  let index = 0
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024
+    index += 1
+  }
+  return `${value.toFixed(1)} ${units[index]}`
+}
 
 /** 右上角「设置」抽屉：外观 / 存储位置 / 日志 三个页签。 */
 export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): JSX.Element {
@@ -67,11 +91,28 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
   const [migrating, setMigrating] = useState(false)
   const [openingLogs, setOpeningLogs] = useState(false)
   const [readingImage, setReadingImage] = useState(false)
+  const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [autoDays, setAutoDays] = useState<number>(DEFAULT_AUTO_CLEAN_DAYS)
+  const [stats, setStats] = useState<CacheStats | null>(null)
+  const [statsLoading, setStatsLoading] = useState(false)
+  const [statsError, setStatsError] = useState<string | null>(null)
+  const [cleaningCache, setCleaningCache] = useState(false)
+  const [savingAutoDays, setSavingAutoDays] = useState(false)
+  const [autoCleaning, setAutoCleaning] = useState(false)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
+  // 卸载标记：所有异步回调在 setState 前统一检查，避免组件卸载后更新状态
+  const aliveRef = useRef(true)
 
   const autoTextColor = contrastTextFor(sidebarColor)
   const opacityPercent = Math.round(bgImageOpacity * 100)
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+    }
+  }, [])
 
   const loadStorage = useCallback(async (): Promise<void> => {
     setStorageLoading(true)
@@ -94,10 +135,57 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
     }
   }, [])
 
+  const loadCacheStats = useCallback(async (): Promise<void> => {
+    if (!aliveRef.current) return
+    setStatsLoading(true)
+    try {
+      const res = await api.cache.stats()
+      if (!aliveRef.current) return
+      if (res.ok && res.data) {
+        setStats(res.data)
+        setStatsError(null)
+      } else {
+        const error = res.error || '读取缓存占用失败'
+        setStatsError(error)
+        message.error(error)
+      }
+    } catch (err) {
+      if (!aliveRef.current) return
+      const error = err instanceof Error ? err.message : '读取缓存占用失败'
+      setStatsError(error)
+      message.error(error)
+    } finally {
+      if (aliveRef.current) setStatsLoading(false)
+    }
+  }, [])
+
+  const loadSettings = useCallback(async (): Promise<void> => {
+    try {
+      const res = await api.settings.get()
+      if (!aliveRef.current) return
+      if (res.ok && res.data) {
+        setSettings(res.data)
+        setAutoDays(res.data.thumbAutoCleanDays)
+      } else {
+        message.error(res.error || '读取设置失败')
+      }
+    } catch (err) {
+      if (!aliveRef.current) return
+      message.error(err instanceof Error ? err.message : '读取设置失败')
+    }
+  }, [])
+
   // 每次切到「存储」页都重新读取，保证展示的是主进程最新状态
   useEffect(() => {
     if (open && activeTab === 'storage') void loadStorage()
   }, [open, activeTab, loadStorage])
+
+  // 打开抽屉或切到「存储」页签时，重新加载缓存占用与自动清理设置
+  useEffect(() => {
+    if (!open) return
+    void loadCacheStats()
+    void loadSettings()
+  }, [open, activeTab, loadCacheStats, loadSettings])
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>): void => {
     const file = event.target.files?.[0]
@@ -199,6 +287,80 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
       message.error(err instanceof Error ? err.message : '打开日志目录失败')
     } finally {
       setOpeningLogs(false)
+    }
+  }
+
+  const handleCleanCache = async (): Promise<void> => {
+    setCleaningCache(true)
+    try {
+      const res = await api.cache.clean({ thumbs: true, logs: true })
+      if (!aliveRef.current) return
+      if (!res.ok || !res.data) {
+        message.error(res.error || '清理缓存失败')
+        return
+      }
+      message.success(
+        `已清理 ${res.data.removedThumbs} 个缩略图，释放 ${formatSize(res.data.removedBytes)}`
+      )
+      await loadCacheStats()
+    } catch (err) {
+      if (!aliveRef.current) return
+      message.error(err instanceof Error ? err.message : '清理缓存失败')
+    } finally {
+      if (aliveRef.current) setCleaningCache(false)
+    }
+  }
+
+  const handleSaveAutoDays = async (): Promise<void> => {
+    const days = Number.isFinite(autoDays)
+      ? Math.min(MAX_AUTO_CLEAN_DAYS, Math.max(0, Math.round(autoDays)))
+      : DEFAULT_AUTO_CLEAN_DAYS
+    setSavingAutoDays(true)
+    try {
+      const res = await api.settings.save({ thumbAutoCleanDays: days })
+      if (!aliveRef.current) return
+      if (!res.ok || !res.data) {
+        message.error(res.error || '保存自动清理设置失败')
+        return
+      }
+      setSettings(res.data)
+      setAutoDays(res.data.thumbAutoCleanDays)
+      message.success(
+        res.data.thumbAutoCleanDays > 0
+          ? `已设为 ${res.data.thumbAutoCleanDays} 天无操作后自动清理缩略图`
+          : '已关闭缩略图自动清理'
+      )
+    } catch (err) {
+      if (!aliveRef.current) return
+      message.error(err instanceof Error ? err.message : '保存自动清理设置失败')
+    } finally {
+      if (aliveRef.current) setSavingAutoDays(false)
+    }
+  }
+
+  const handleRunAutoClean = async (): Promise<void> => {
+    setAutoCleaning(true)
+    try {
+      const res = await api.cache.autoClean()
+      if (!aliveRef.current) return
+      if (!res.ok || !res.data) {
+        message.error(res.error || '执行自动清理失败')
+        return
+      }
+      const result = res.data
+      if (!result.ran) {
+        message.info('未到执行间隔或已关闭自动清理')
+      } else {
+        message.success(
+          `已清理 ${result.projects} 个项目的 ${result.files} 个缩略图，释放 ${formatSize(result.bytes)}`
+        )
+      }
+      await loadCacheStats()
+    } catch (err) {
+      if (!aliveRef.current) return
+      message.error(err instanceof Error ? err.message : '执行自动清理失败')
+    } finally {
+      if (aliveRef.current) setAutoCleaning(false)
     }
   }
 
@@ -451,6 +613,122 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
           </Typography.Text>
         )}
       </div>
+
+      <Divider style={{ margin: '2px 0' }} />
+
+      <Card size="small" title="缓存与清理">
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          {/* 缓存占用 */}
+          <div>
+            <Typography.Text strong>缓存占用</Typography.Text>
+            <div style={{ marginTop: 8 }}>
+              {statsLoading && !stats ? (
+                <div style={{ padding: '12px 0', textAlign: 'center' }}>
+                  <Spin size="small" />
+                </div>
+              ) : stats ? (
+                <Descriptions
+                  bordered
+                  column={1}
+                  size="small"
+                  items={[
+                    {
+                      key: 'thumbs',
+                      label: '缩略图',
+                      children: `${stats.thumbsCount} 个 · ${formatSize(stats.thumbsBytes)}`
+                    },
+                    {
+                      key: 'logs',
+                      label: '日志',
+                      children: formatSize(stats.logsBytes)
+                    },
+                    {
+                      key: 'versions',
+                      label: '版本快照',
+                      children: formatSize(stats.versionsBytes)
+                    },
+                    {
+                      key: 'total',
+                      label: '合计',
+                      children: formatSize(stats.totalBytes)
+                    }
+                  ]}
+                />
+              ) : (
+                <Typography.Text type="secondary">
+                  {statsError ?? '暂无缓存数据'}
+                </Typography.Text>
+              )}
+            </div>
+            <div style={{ marginTop: 8 }}>
+              <Space wrap>
+                <Button
+                  icon={<ReloadOutlined />}
+                  loading={statsLoading}
+                  onClick={() => void loadCacheStats()}
+                >
+                  刷新占用
+                </Button>
+                <Popconfirm
+                  title="清理缓存"
+                  description="将删除全部缩略图与日志文件，不影响项目数据库与版本快照；缩略图会在需要时重新生成。"
+                  okText="确认清理"
+                  cancelText="取消"
+                  onConfirm={() => void handleCleanCache()}
+                >
+                  <Button danger icon={<ClearOutlined />} loading={cleaningCache}>
+                    清理缓存
+                  </Button>
+                </Popconfirm>
+              </Space>
+            </div>
+            <Typography.Paragraph type="secondary" style={{ margin: '8px 0 0' }}>
+              清理只删除缩略图与日志，不动数据库与版本快照。
+            </Typography.Paragraph>
+          </div>
+
+          <Divider style={{ margin: '2px 0' }} />
+
+          {/* 缩略图自动清理 */}
+          <div>
+            <Typography.Text strong>缩略图自动清理</Typography.Text>
+            <Typography.Paragraph type="secondary" style={{ margin: '4px 0 8px' }}>
+              项目超过 N 天没有操作时自动删除它生成的缩略图（需要时会重新生成），默认 30 天，0 表示关闭。
+            </Typography.Paragraph>
+            <Space wrap>
+              <InputNumber
+                min={0}
+                max={MAX_AUTO_CLEAN_DAYS}
+                step={1}
+                precision={0}
+                addonAfter="天"
+                value={autoDays}
+                style={{ width: 150 }}
+                onChange={(value) => setAutoDays(typeof value === 'number' ? value : 0)}
+              />
+              <Button
+                type="primary"
+                loading={savingAutoDays}
+                onClick={() => void handleSaveAutoDays()}
+              >
+                保存
+              </Button>
+              <Button
+                icon={<ThunderboltOutlined />}
+                loading={autoCleaning}
+                onClick={() => void handleRunAutoClean()}
+              >
+                立即执行一次
+              </Button>
+            </Space>
+            {settings && settings.lastAutoCleanAt ? (
+              <Typography.Paragraph type="secondary" style={{ margin: '8px 0 0' }}>
+                上次自动清理：{new Date(settings.lastAutoCleanAt).toLocaleString()}
+              </Typography.Paragraph>
+            ) : null}
+          </div>
+        </Space>
+      </Card>
     </Space>
   )
 
