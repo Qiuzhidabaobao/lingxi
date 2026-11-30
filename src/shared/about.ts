@@ -2,7 +2,7 @@
 export const APP_NAME = '灵析管理'
 export const APP_REPO_URL = 'https://github.com/Qiuzhidabaobao/lingxi'
 export const APP_LICENSE = 'Apache-2.0'
-export const APP_COPYRIGHT = 'Copyright © 2026 Qiuzhidabaobao（秋之宝宝）'
+export const APP_COPYRIGHT = 'Copyright © 2026 秋栀大宝宝（Qiuzhidabaobao）'
 
 /** 更新说明：只展示最近几个版本，完整记录见 docs/ 发布说明。 */
 export interface AboutReleaseNote {
@@ -12,6 +12,14 @@ export interface AboutReleaseNote {
 }
 
 export const APP_RELEASE_NOTES: readonly AboutReleaseNote[] = [
+  {
+    version: '0.28.1',
+    date: '2026-12-01',
+    items: [
+      '更正软件署名与版权信息为「秋栀大宝宝」。',
+      '「关于」页、NOTICE、安装包版权信息同步更新。'
+    ]
+  },
   {
     version: '0.28.0',
     date: '2026-12-01',
