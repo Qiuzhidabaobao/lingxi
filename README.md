@@ -405,4 +405,5 @@ PDF 兼容的 `.ai` 与 `.pdf` 由 pdfjs 渲染；纯 PostScript 文件优先读
 - 软件名称「灵析管理 / Lingxi Manager」、Logo 与图标不随代码许可授权，使用规则见 [`TRADEMARK.md`](TRADEMARK.md)。
 - 界面字体随包分发 **MiSans**（Apache 2.0），授权文件路径不变：`src/renderer/src/assets/fonts/misans/LICENSE.txt`；打包后位于安装目录的 `resources/MiSans-LICENSE.txt`。
 - 原项目地址：<https://github.com/Qiuzhidabaobao/lingxi>
+- 版权归属：`Copyright © 2026 秋栀大宝宝（Qiuzhidabaobao）`。
 
