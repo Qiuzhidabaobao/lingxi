@@ -1,0 +1,81 @@
+{
+  "name": "design-file-manager",
+  "version": "0.9.0",
+  "description": "设计文件管理系统（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
+  "main": "./out/main/index.js",
+  "author": "design-fm",
+  "license": "MIT",
+  "build": {
+    "appId": "com.designfm.app",
+    "productName": "设计文件管理系统",
+    "directories": {
+      "output": "release"
+    },
+    "electronDist": "node_modules/electron/dist",
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "compression": "normal",
+    "asar": true,
+    "npmRebuild": false,
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "${productName}-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "设计文件管理系统"
+    }
+  },
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
+    "start": "electron-vite preview",
+    "pack": "electron-vite build && electron-builder --dir",
+    "dist": "electron-vite build && electron-builder"
+  },
+  "dependencies": {
+    "@ant-design/icons": "^5.5.1",
+    "ag-psd": "^34.2.3",
+    "antd": "^5.21.0",
+    "archiver": "^7.0.1",
+    "chokidar": "^3.6.0",
+    "docx-preview": "^0.4.1",
+    "exceljs": "^4.4.0",
+    "fast-xml-parser": "^4.5.0",
+    "fs-extra": "^11.2.0",
+    "nanoid": "^5.0.7",
+    "octokit": "^4.0.2",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^4.7.76",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "zustand": "^4.5.5"
+  },
+  "devDependencies": {
+    "@types/archiver": "^6.0.2",
+    "@types/fs-extra": "^11.0.4",
+    "@types/node": "^20.14.0",
+    "@types/react": "^18.3.5",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "electron": "^33.0.0",
+    "electron-builder": "^25.1.8",
+    "electron-vite": "^2.3.0",
+    "typescript": "^5.5.4",
+    "vite": "^5.4.6"
+  }
+}
