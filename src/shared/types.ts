@@ -461,6 +461,18 @@ export interface AlwaysOnTopState {
   alwaysOnTop: boolean
 }
 
+// ---------------- 应用信息 ----------------
+/** 设置「关于」页展示的运行时信息。 */
+export interface AppAboutInfo {
+  name: string
+  version: string
+  electron: string
+  platform: string
+  license: string
+  repoUrl: string
+  copyright: string
+}
+
 // ---------------- 品牌资产库 ----------------
 export type BrandAssetKind = 'logo' | 'color' | 'font' | 'layout'
 
@@ -661,6 +673,7 @@ export const CH = {
   cacheClean: 'cache:clean',
   cacheAutoClean: 'cache:autoClean',
   appPaths: 'app:paths',
+  appAbout: 'app:about',
   appOpenLogs: 'app:openLogs',
   appOpenPath: 'shell:openPath',
   appGetMyLogo: 'app:getMyLogo',

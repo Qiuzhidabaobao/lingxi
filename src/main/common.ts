@@ -2,7 +2,8 @@ import { ipcMain, dialog, BrowserWindow, app, shell, nativeImage } from 'electro
 import { dirname, join, resolve } from 'path'
 import { lstatSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs'
 import { ensureDirSync, removeSync } from 'fs-extra'
-import { CH, type IpcResult } from '@shared/types'
+import { CH, type AppAboutInfo, type IpcResult } from '@shared/types'
+import { APP_COPYRIGHT, APP_LICENSE, APP_NAME, APP_REPO_URL } from '@shared/about'
 import { getConfiguredDataDir } from '@/config'
 import { store } from '@/store'
 import { getLogDir, initLogger } from '@/util/logger'
@@ -104,6 +105,26 @@ export function registerCommonIpc(): void {
       }
     })
   )
+
+  // 设置「关于」页的运行时信息：版本号与运行环境实时读取，其余取共享常量
+  ipcMain.handle(CH.appAbout, async (): Promise<IpcResult<AppAboutInfo>> => {
+    try {
+      return {
+        ok: true,
+        data: {
+          name: APP_NAME,
+          version: app.getVersion(),
+          electron: process.versions.electron,
+          platform: process.platform,
+          license: APP_LICENSE,
+          repoUrl: APP_REPO_URL,
+          copyright: APP_COPYRIGHT
+        }
+      }
+    } catch {
+      return { ok: false, error: '读取应用信息失败' }
+    }
+  })
 
   ipcMain.handle(CH.appOpenLogs, async (): Promise<IpcResult<null>> => {
     try {

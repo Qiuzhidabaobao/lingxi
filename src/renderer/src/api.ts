@@ -36,7 +36,8 @@ import {
   type BrandReferencesResult,
   type BrandLogoCandidate,
   type AlwaysOnTopState,
-  type ExternalImportResult
+  type ExternalImportResult,
+  type AppAboutInfo
 } from '@shared/types'
 
 // IPC 边界本身是动态的，这里统一视为 any 以适配各方法声明的 IpcResult<T> 返回类型。
@@ -298,6 +299,7 @@ export const api = {
     openFile: (filters?: unknown[]): Promise<IpcResult<string | null>> =>
       invoke(CH.dialogOpenFile, filters),
     paths: (): Promise<IpcResult<{ userData: string; dataDir: string }>> => invoke(CH.appPaths),
+    about: (): Promise<IpcResult<AppAboutInfo>> => invoke(CH.appAbout),
     openPath: (p: string): Promise<IpcResult<string>> => invoke(CH.appOpenPath, p),
     openLogs: (): Promise<IpcResult<null>> => invoke(CH.appOpenLogs),
     getMyLogo: (): Promise<IpcResult<{ dataUrl: string } | null>> => invoke(CH.appGetMyLogo),
