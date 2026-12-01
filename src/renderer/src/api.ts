@@ -12,6 +12,7 @@ import {
   type ProjectFile,
   type FileVersion,
   type AiParseResult,
+  type AiPreviewCheck,
   type ExportOptions,
   type ExportResult,
   type ProjectProperties,
@@ -181,7 +182,18 @@ export const api = {
     previewPs: (
       id: string
     ): Promise<IpcResult<{ dataUrl: string; width: number; height: number }>> =>
-      invoke(CH.aiPreviewPs, { id })
+      invoke(CH.aiPreviewPs, { id }),
+    /** 文件内嵌的 XMP 缩略图（base64 JPEG，纯 JS 解码，不依赖 Ghostscript）。 */
+    xmpThumbnail: (
+      id: string
+    ): Promise<IpcResult<{ dataUrl: string; width: number; height: number; format: string }>> =>
+      invoke(CH.aiXmpThumbnail, { id }),
+    /** 落盘 .ai 第一页判定结果（占位页检测），并清掉占位页生成的旧缩略图。 */
+    setPreviewCheck: (
+      id: string,
+      check: AiPreviewCheck,
+      mtime: number
+    ): Promise<IpcResult<null>> => invoke(CH.aiSetPreviewCheck, { id, check, mtime })
   },
   export: {
     run: (options: ExportOptions): Promise<IpcResult<ExportResult>> =>

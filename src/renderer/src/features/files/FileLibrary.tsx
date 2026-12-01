@@ -81,6 +81,7 @@ import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
 import { isDocx, isRasterPreviewable, renderDocxPreview } from '@/utils/preview'
 import { FILE_TYPE_GROUPS, fileTypeOf } from '@shared/fileTypes'
+import { isAiPlaceholderCheck } from '@shared/aiPlaceholder'
 import { EVT } from '@shared/types'
 import type {
   AiParseResult,
@@ -1321,6 +1322,7 @@ export default function FileLibrary(): JSX.Element {
     thumbOf,
     ensureThumb,
     hasFailed,
+    aiCheckOf,
     invalidate,
     clear,
     observeRow,
@@ -2657,20 +2659,41 @@ export default function FileLibrary(): JSX.Element {
     }
     if (isRasterPreviewable(selected.ext)) {
       const dataUrl = thumbOf(selected.id)
+      // .ai 占位页判定：保存时没勾选「创建 PDF 兼容文件」时，PDF 第 1 页只是样板文字，
+      // 不能拿它当缩略图；这里给出可理解的说明，而不是让人以为软件坏了。
+      const aiPlaceholder = isAiPlaceholderCheck(aiCheckOf(selected.id))
       if (dataUrl) {
         return (
-          <img
-            src={dataUrl}
-            alt={selected.name}
-            style={{ maxWidth: '100%', maxHeight: 360, objectFit: 'contain' }}
-          />
+          <div style={{ width: '100%', textAlign: 'center' }}>
+            <img
+              src={dataUrl}
+              alt={selected.name}
+              style={{ maxWidth: '100%', maxHeight: 360, objectFit: 'contain' }}
+            />
+            {aiPlaceholder && (
+              <div style={{ marginTop: 8, fontSize: 12, color: '#ad6800' }}>
+                该 AI 保存时未勾选「创建 PDF 兼容文件」，当前显示的是文件内嵌的低分辨率预览。
+              </div>
+            )}
+          </div>
         )
       }
       const failed = hasFailed(selected.id)
       return (
-        <div style={{ textAlign: 'center', color: '#8c8c8c' }}>
+        <div style={{ width: '100%', maxWidth: 440, textAlign: 'center', color: '#8c8c8c' }}>
           {failed ? (
-            <FileThumb ext={selected.ext} size={64} />
+            <>
+              <FileThumb ext={selected.ext} size={64} />
+              {aiPlaceholder ? (
+                <Alert
+                  style={{ marginTop: 12, textAlign: 'left' }}
+                  type="warning"
+                  showIcon
+                  message="该 AI 保存时未勾选「创建 PDF 兼容文件」，无法生成预览"
+                  description="文件里只有 Illustrator 的占位页，没有可渲染的画面，因此这里显示文件类型图标。在 Illustrator 里重新保存并勾选「创建 PDF 兼容文件」后，重新扫描项目即可恢复缩略图。"
+                />
+              ) : null}
+            </>
           ) : (
             <>
               <Spin />
