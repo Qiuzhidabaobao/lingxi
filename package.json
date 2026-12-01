@@ -1,6 +1,6 @@
 {
   "name": "design-file-manager",
-  "version": "0.29.1",
+  "version": "0.29.2",
   "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "秋栀大宝宝",
@@ -142,5 +142,5 @@
   "engines": {
     "node": ">=22.12.0"
   },
-  "_changeNotice": "2026-12-01: Release 0.29.1 keeps the ASCII executable name (Lingxi) and Unicode NSIS installer from 0.28.3 on top of the 0.29.0 accounting features."
+  "_changeNotice": "2026-12-01: Release 0.29.2 keeps thumbnails in a persistent cache and reads them from disk before re-rendering."
 }
