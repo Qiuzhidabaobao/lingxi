@@ -1,4 +1,5 @@
-import { ipcMain } from 'electron'
+// 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
+import { handleIpc } from '@/util/ipc'
 import { join, resolve } from 'path'
 import { readdirSync, statSync, unlinkSync } from 'fs'
 import type { Dirent } from 'fs'
@@ -244,7 +245,7 @@ function runAutoClean(): AutoCleanResult {
 /** 注册设置与缓存相关的 5 个 IPC 通道。 */
 export function registerSettingsIpc(): void {
   // 读取设置（缺字段时补默认值）
-  ipcMain.handle(CH.settingsGet, async (): Promise<IpcResult<AppSettings>> => {
+  handleIpc(CH.settingsGet, async (): Promise<IpcResult<AppSettings>> => {
     try {
       return ok(readSettings())
     } catch (e) {
@@ -253,7 +254,7 @@ export function registerSettingsIpc(): void {
   })
 
   // 保存设置：thumbAutoCleanDays 取整并夹到 0~3650（0 = 关闭）
-  ipcMain.handle(
+  handleIpc(
     CH.settingsSave,
     async (_e, args: { patch?: Partial<AppSettings> }): Promise<IpcResult<AppSettings>> => {
       try {
@@ -281,7 +282,7 @@ export function registerSettingsIpc(): void {
   )
 
   // 缓存占用统计
-  ipcMain.handle(CH.cacheStats, async (): Promise<IpcResult<CacheStats>> => {
+  handleIpc(CH.cacheStats, async (): Promise<IpcResult<CacheStats>> => {
     try {
       return ok(computeCacheStats())
     } catch (e) {
@@ -290,7 +291,7 @@ export function registerSettingsIpc(): void {
   })
 
   // 手动清理缓存：默认缩略图与日志都清（不动数据库与版本快照）
-  ipcMain.handle(
+  handleIpc(
     CH.cacheClean,
     async (
       _e,
@@ -335,7 +336,7 @@ export function registerSettingsIpc(): void {
   )
 
   // 手动立即执行一次自动清理：与启动共用内部函数，节流规则一致
-  ipcMain.handle(CH.cacheAutoClean, async (): Promise<IpcResult<AutoCleanResult>> => {
+  handleIpc(CH.cacheAutoClean, async (): Promise<IpcResult<AutoCleanResult>> => {
     try {
       return ok(runAutoClean())
     } catch (e) {

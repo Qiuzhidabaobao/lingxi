@@ -1,4 +1,6 @@
+// 2026-12-01 · 0.28.2 保护迁移数据与历史备份。
 import { app } from 'electron'
+import { randomUUID } from 'crypto'
 import { dirname, join, resolve } from 'path'
 import {
   copySync,
@@ -115,16 +117,18 @@ export function getConfiguredDataDir(): string {
 
 /** 写入指针文件，下次启动/重载时生效。写失败时保持原有配置。 */
 export function setConfiguredDataDir(dir: string): void {
+  const file = getLocationFilePath()
+  const tmp = `${file}.${randomUUID()}.tmp`
   try {
-    const file = getLocationFilePath()
     ensureDirSync(dirname(file))
     const pointer: LocationPointer = { dataDir: dir }
     // 先写临时文件再原子替换：避免写到一半断电导致指针 JSON 损坏、下次启动回退默认目录
-    const tmp = `${file}.tmp`
-    writeJsonSync(tmp, pointer, { spaces: 2 })
+    writeJsonSync(tmp, pointer, { spaces: 2, flag: 'wx' })
     renameSync(tmp, file)
   } catch {
     /* 指针写入失败：不抛出，调用方继续使用当前目录 */
+  } finally {
+    try { removeSync(tmp) } catch { /* 不影响当前指针 */ }
   }
 }
 
@@ -211,12 +215,7 @@ export function migrateLegacyDataDir(): void {
           if (backup && existsSync(backup)) renameSync(backup, target)
           throw err
         }
-        // 成功替换后才清理旧目录；失败时旧数据始终保持原样
-        try {
-          removeSync(src)
-        } catch {
-          /* 旧目录删不掉不影响新目录可用 */
-        }
+        // 保留旧目录，以便覆盖升级后仍可恢复原始数据。
         return
       } catch (err) {
         try {

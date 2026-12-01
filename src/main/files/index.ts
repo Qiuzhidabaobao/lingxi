@@ -1,5 +1,8 @@
-import { BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electron'
+// 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
+import { handleIpc } from '@/util/ipc'
+import { BrowserWindow, dialog, nativeImage, shell } from 'electron'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path'
+import { constants, copyFileSync } from 'fs'
 import { nanoid } from 'nanoid'
 import {
   copySync,
@@ -20,10 +23,14 @@ import {
   hasReservedDeviceName,
   isDangerousRealFile,
   isPathInside,
+  isProjectRegularFile,
   isRealPathInside,
+  isUnlinkedPath,
   isValidFileId,
   resolveProjectFile
 } from '@/util/security'
+import { sha256File } from '@/util/fileDigest'
+import { approvedSnapshot, hasFinalLabel, versionSnapshotPath } from './approvedVersion'
 
 /** 内置「分支稿」标注的名称：branch 模式复制时自动打上该标注。 */
 const BRANCH_LABEL_NAME = '分支稿'
@@ -48,10 +55,36 @@ function unsupported(): { ok: true; data: ThumbResult } {
 }
 
 /** 根据 labelIds 重算 isFinal（是否含「定稿」标注）。 */
-function recomputeIsFinal(file: ProjectFile): void {
-  file.isFinal = file.labelIds.some(
-    (id) => store.data.labels.find((l) => l.id === id)?.name === FINAL_LABEL_NAME
-  )
+function setFileLabels(file: ProjectFile, labels: string[], confirmFinal = false): void {
+  const isFinal = hasFinalLabel({ labelIds: labels })
+  if (isFinal && (!hasFinalLabel(file) || confirmFinal)) {
+    const root = rootOf(file)
+    if (!root) throw new Error('项目目录不存在')
+    const source = absOf(root, file)
+    if (!isProjectRegularFile(root, source)) throw new Error('定稿必须是项目内的普通文件')
+    const before = statSync(source)
+    let digest = ''
+    const version = createSnapshotVersion(file, source, '确认定稿', labels, (snapshot) => {
+      digest = sha256File(snapshot)
+      const after = statSync(source)
+      if (before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs ||
+          before.size !== after.size || sha256File(source) !== digest) {
+        throw new Error('工作文件在确认期间发生变化，请保存完成后再确认')
+      }
+    })
+    file.approvedVersion = {
+      versionId: version.id,
+      sha256: digest,
+      size: before.size,
+      sourceMtime: before.mtimeMs,
+      confirmedAt: Date.now()
+    }
+    file.size = before.size
+    file.mtime = before.mtimeMs
+    file.offline = false
+  }
+  file.labelIds = labels
+  file.isFinal = isFinal
 }
 
 /**
@@ -143,7 +176,8 @@ function hasPathConflict(projectId: string, relPath: string, excludeId: string):
 }
 
 /** 删除某文件的缩略图缓存（原图缩略图 + 各尺寸小图）。 */
-function removeThumbCache(fileId: string): void {
+export function removeThumbCache(fileId: string): void {
+  if (!isValidFileId(fileId)) return
   try {
     const dir = store.getThumbsDir()
     if (!existsSync(dir)) return
@@ -170,24 +204,43 @@ function removeVersionSnapshots(fileId: string): void {
  * 把当前工作文件复制成一份版本快照（versions/<fileId>/v<n><ext>），并更新索引计数。
  * snapshotPath 以「相对数据目录」的路径入库：迁移数据目录 / 重启后仍能按新目录解析。
  */
-function createSnapshotVersion(file: ProjectFile, absPath: string, note?: string): FileVersion {
+function createSnapshotVersion(
+  file: ProjectFile,
+  absPath: string,
+  note?: string,
+  labels = file.labelIds,
+  validate?: (snapshot: string) => void
+): FileVersion {
+  if (!isValidFileId(file.id) || !isUnlinkedPath(store.getVersionsDir(), 'directory')) {
+    throw new Error('版本快照目录无效')
+  }
   const versions = store.data.versions.filter((v) => v.fileId === file.id)
-  const versionNo = versions.reduce((m, v) => Math.max(m, v.versionNo), 0) + 1
+  let versionNo = versions.reduce((m, v) => Math.max(m, v.versionNo), 0) + 1
 
   const snapDir = join(store.getVersionsDir(), file.id)
   ensureDirSync(snapDir)
-  const ext = file.ext || extname(file.relativePath)
-  const snapshotAbs = join(snapDir, `v${versionNo}${ext}`)
-  copySync(absPath, snapshotAbs)
+  if (!isUnlinkedPath(snapDir, 'directory')) throw new Error('版本快照目录包含目录联接')
+  const ext = extname(absPath)
+  let snapshotAbs = join(snapDir, `v${versionNo}${ext}`)
+  while (existsSync(snapshotAbs)) snapshotAbs = join(snapDir, `v${++versionNo}${ext}`)
+  copyFileSync(absPath, snapshotAbs, constants.COPYFILE_EXCL)
+  let size: number
+  try {
+    validate?.(snapshotAbs)
+    size = statSync(snapshotAbs).size
+  } catch (err) {
+    removeSync(snapshotAbs)
+    throw err
+  }
 
   const version: FileVersion = {
     id: nanoid(),
     fileId: file.id,
     versionNo,
     snapshotPath: store.toDataRelative(snapshotAbs),
-    labelIds: [...file.labelIds],
+    labelIds: [...labels],
     note,
-    size: statSync(absPath).size,
+    size,
     createdAt: Date.now()
   }
   store.data.versions.push(version)
@@ -197,7 +250,7 @@ function createSnapshotVersion(file: ProjectFile, absPath: string, note?: string
 }
 
 export function registerFilesIpc(): void {
-  ipcMain.handle(
+  handleIpc(
     CH.fileList,
     async (
       _e,
@@ -220,7 +273,7 @@ export function registerFilesIpc(): void {
     }
   )
 
-  ipcMain.handle(CH.fileGet, async (_e, args: { id: string }) => {
+  handleIpc(CH.fileGet, async (_e, args: { id: string }) => {
     try {
       const file = store.data.files.find((f) => f.id === args.id)
       if (!file) return fail('文件不存在')
@@ -230,7 +283,7 @@ export function registerFilesIpc(): void {
     }
   })
 
-  ipcMain.handle(
+  handleIpc(
     CH.fileUpdate,
     async (_e, args: { id: string; patch: Partial<ProjectFile> }) => {
       try {
@@ -252,14 +305,13 @@ export function registerFilesIpc(): void {
           if (!ids) return fail('分类不存在')
           nextCategoryIds = ids
         }
-        if (labelIds !== undefined) file.labelIds = sanitizeLabelIds(labelIds)
+        if (labelIds !== undefined) setFileLabels(file, sanitizeLabelIds(labelIds))
         if (nextCategoryIds !== undefined) {
           file.categoryIds = nextCategoryIds
           // 手动设置分类（含主动清空）：重新扫描时不再自动补回
           file.categoryManual = true
         }
         if (Array.isArray(owners)) file.owners = owners
-        recomputeIsFinal(file)
         store.save()
         return { ok: true, data: file }
       } catch (e) {
@@ -268,14 +320,13 @@ export function registerFilesIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.fileSetLabels,
-    async (_e, args: { id: string; labelIds: string[] }) => {
+    async (_e, args: { id: string; labelIds: string[]; confirmFinal?: boolean }) => {
       try {
         const file = store.data.files.find((f) => f.id === args.id)
         if (!file) return fail('文件不存在')
-        file.labelIds = sanitizeLabelIds(args.labelIds)
-        recomputeIsFinal(file)
+        setFileLabels(file, sanitizeLabelIds(args.labelIds), args.confirmFinal === true)
         store.save()
         return { ok: true, data: file }
       } catch (e) {
@@ -285,7 +336,7 @@ export function registerFilesIpc(): void {
   )
 
   // 一次设置多个分类：空数组表示用户主动「不分类」，同样视为手动设置。
-  ipcMain.handle(
+  handleIpc(
     CH.fileSetCategories,
     async (_e, args: { id: string; categoryIds: string[] }) => {
       try {
@@ -306,7 +357,7 @@ export function registerFilesIpc(): void {
   )
 
   // 旧版单分类通道：保留兼容，内部按「单元素数组 / 空数组」走与多分类相同的校验与写入。
-  ipcMain.handle(
+  handleIpc(
     CH.fileSetCategory,
     async (_e, args: { id: string; categoryId: string | null }) => {
       try {
@@ -326,7 +377,7 @@ export function registerFilesIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.fileCreateVersion,
     async (_e, args: { id: string; note?: string }) => {
       try {
@@ -346,7 +397,7 @@ export function registerFilesIpc(): void {
     }
   )
 
-  ipcMain.handle(CH.fileListVersions, async (_e, args: { id: string }) => {
+  handleIpc(CH.fileListVersions, async (_e, args: { id: string }) => {
     try {
       const versions = store.data.versions
         .filter((v) => v.fileId === args.id)
@@ -357,7 +408,7 @@ export function registerFilesIpc(): void {
     }
   })
 
-  ipcMain.handle(
+  handleIpc(
     CH.fileRestoreVersion,
     async (_e, args: { fileId: string; versionId: string }) => {
       try {
@@ -372,11 +423,10 @@ export function registerFilesIpc(): void {
         const abs = absOf(root, file)
 
         // 快照路径存的是相对数据目录的路径：先解析成绝对路径，再校验确实落在 versions 目录内
-        const snapshotAbs = store.resolveDataPath(version.snapshotPath)
-        if (!isPathInside(store.getVersionsDir(), snapshotAbs)) {
-          return fail('版本快照路径不合法')
-        }
-        if (!existsSync(snapshotAbs)) return fail('版本快照文件不存在，可能已被清理')
+        const snapshotAbs = file.approvedVersion?.versionId === version.id
+          ? approvedSnapshot(file)
+          : versionSnapshotPath(file, version)
+        if (!snapshotAbs) return fail('版本快照文件缺失、路径无效或已被修改')
 
         // 覆盖工作文件前先留一份自动备份：还原后仍可再撤回这次操作
         if (existsSync(abs)) {
@@ -389,11 +439,25 @@ export function registerFilesIpc(): void {
           }
         }
 
-        copySync(snapshotAbs, abs)
+        const temporary = join(dirname(abs), `.${nanoid()}.restore`)
+        try {
+          copyFileSync(snapshotAbs, temporary, constants.COPYFILE_EXCL)
+          if (file.approvedVersion?.versionId === version.id &&
+              sha256File(temporary) !== file.approvedVersion.sha256) {
+            throw new Error('定稿快照在还原期间变化')
+          }
+          renameSync(temporary, abs)
+        } finally {
+          removeSync(temporary)
+        }
         const st = statSync(abs)
         file.mtime = st.mtimeMs
         file.size = st.size
+        if (file.approvedVersion?.versionId === version.id) file.approvedVersion.sourceMtime = st.mtimeMs
+        removeThumbCache(file.id)
+        file.thumbnailPath = undefined
         file.currentVersionId = version.id
+        file.offline = false
         store.save()
         return { ok: true, data: file }
       } catch (e) {
@@ -402,7 +466,7 @@ export function registerFilesIpc(): void {
     }
   )
 
-  ipcMain.handle(CH.fileReveal, async (_e, args: { id: string }) => {
+  handleIpc(CH.fileReveal, async (_e, args: { id: string }) => {
     try {
       const file = store.data.files.find((f) => f.id === args.id)
       if (!file) return fail('文件不存在')
@@ -417,7 +481,7 @@ export function registerFilesIpc(): void {
 
   // 用系统默认程序打开文件（.ai 交给 Illustrator、.jpg 交给看图软件等）。
   // shell.openPath 的返回值为空字符串表示成功，非空则是系统给出的失败说明。
-  ipcMain.handle(CH.fileOpen, async (_e, args: { id: string }) => {
+  handleIpc(CH.fileOpen, async (_e, args: { id: string }) => {
     try {
       const file = store.data.files.find((f) => f.id === args.id)
       if (!file) return fail('文件不存在')
@@ -443,7 +507,7 @@ export function registerFilesIpc(): void {
   // 原位置复制一份并加上版本号 / 分支后缀。
   // version: <base>_v<n><ext>（n 从 2 起）；branch: <base>_分支<n><ext>（n 从 1 起）。
   // 新文件落在源文件同目录，磁盘已存在或 db 里已有同 relativePath 都视为冲突，序号递增。
-  ipcMain.handle(
+  handleIpc(
     CH.fileCopy,
     async (_e, args: { id: string; mode: FileCopyMode }) => {
       try {
@@ -536,7 +600,7 @@ export function registerFilesIpc(): void {
 
   // 重命名：只改文件名、留在原目录；新名称不带扩展名时自动沿用原扩展名。
   // 项目内唯一性同时校验磁盘与 db，避免出现两条同 relativePath 的记录。
-  ipcMain.handle(CH.fileRename, async (_e, args: { id: string; name: string }) => {
+  handleIpc(CH.fileRename, async (_e, args: { id: string; name: string }) => {
     try {
       const file = store.data.files.find((f) => f.id === args?.id)
       if (!file) return fail('文件不存在')
@@ -593,7 +657,7 @@ export function registerFilesIpc(): void {
 
   // 移动：把文件移动到项目目录内的另一个文件夹。
   // targetDir 缺省时弹出目录选择；返回 null 表示用户取消。
-  ipcMain.handle(CH.fileMove, async (e, args: { id: string; targetDir?: string }) => {
+  handleIpc(CH.fileMove, async (e, args: { id: string; targetDir?: string }) => {
     try {
       const file = store.data.files.find((f) => f.id === args?.id)
       if (!file) return fail('文件不存在')
@@ -660,7 +724,7 @@ export function registerFilesIpc(): void {
 
   // 删除：磁盘文件移入系统回收站（可从回收站还原），同时清理索引、版本快照、
   // 缩略图缓存和汇总文件夹里的引用。
-  ipcMain.handle(CH.fileDelete, async (_e, args: { id: string }) => {
+  handleIpc(CH.fileDelete, async (_e, args: { id: string }) => {
     try {
       const file = store.data.files.find((f) => f.id === args?.id)
       if (!file) return fail('文件不存在')
@@ -693,7 +757,7 @@ export function registerFilesIpc(): void {
 
   // 读取已落盘的缩略图：优先 file.thumbnailPath，其次约定命名 thumbs/<id>.png。
   // 两者都没有则返回空 dataUrl，让渲染端决定是否现渲染。
-  ipcMain.handle(CH.fileThumbDataUrl, async (_e, args: { id: string }) => {
+  handleIpc(CH.fileThumbDataUrl, async (_e, args: { id: string }) => {
     try {
       const file = store.data.files.find((f) => f.id === args.id)
       if (!file) return fail('文件不存在')
@@ -718,7 +782,7 @@ export function registerFilesIpc(): void {
   // 主进程缩略图：直接用 nativeImage 读原图并缩放，只把很小的 PNG dataUrl 传给渲染进程，
   // 避免整张原图（可能几十 MB）跨 IPC 传输后在渲染进程里再解码。
   // 快速路径：缩略图已落盘时直接读 PNG，跳过原图解码 + 缩放。
-  ipcMain.handle(CH.imageThumb, async (_e, args: { id: string }) => {
+  handleIpc(CH.imageThumb, async (_e, args: { id: string }) => {
     try {
       const fileId = typeof args?.id === 'string' ? args.id : ''
       // id 参与缓存文件名：先过白名单，避免 ../../x 之类的路径穿越
@@ -785,7 +849,7 @@ export function registerFilesIpc(): void {
   // 直接把 PNG 缩到 120px 宽再传 dataUrl（通常只有几 KB），避免渲染端一次拉几十 MB 的 400px 图。
   // 结果按尺寸落盘缓存（thumbs/<id>@<size>.png），同一文件重复打开时直接读盘。
   // 契约：任何异常 / 文件不存在都返回空 dataUrl，绝不抛错。
-  ipcMain.handle(
+  handleIpc(
     CH.fileThumbSmall,
     async (
       _e,
@@ -884,7 +948,7 @@ export function registerFilesIpc(): void {
   )
 
   // 读取项目的目录索引（扫描时记录了含空文件夹在内的全部子目录）。
-  ipcMain.handle(CH.fileDirs, async (_e, args: { projectId: string }) => {
+  handleIpc(CH.fileDirs, async (_e, args: { projectId: string }) => {
     try {
       const projectId = args?.projectId
       if (!store.data.projects.some((p) => p.id === projectId)) return fail('项目不存在')
@@ -898,7 +962,7 @@ export function registerFilesIpc(): void {
   })
 
   // 在系统资源管理器中打开项目根目录。
-  ipcMain.handle(CH.fileOpenProjectDir, async (_e, args: { projectId: string }) => {
+  handleIpc(CH.fileOpenProjectDir, async (_e, args: { projectId: string }) => {
     try {
       const projectId = args?.projectId
       const p = store.data.projects.find((x) => x.id === projectId)

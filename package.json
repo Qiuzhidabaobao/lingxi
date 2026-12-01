@@ -1,6 +1,6 @@
 {
   "name": "design-file-manager",
-  "version": "0.28.1",
+  "version": "0.28.2",
   "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "秋栀大宝宝",
@@ -11,7 +11,6 @@
     "directories": {
       "output": "release"
     },
-    "electronDist": "node_modules/electron/dist",
     "files": [
       "out/**/*",
       "package.json",
@@ -19,7 +18,10 @@
     ],
     "compression": "maximum",
     "asar": true,
-    "electronLanguages": ["zh-CN", "en-US"],
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
     "extraResources": [
       {
         "from": "src/renderer/src/assets/fonts/misans/LICENSE.txt",
@@ -83,7 +85,6 @@
       "shortcutName": "灵析管理",
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
-      "include": "build/installer.nsh",
       "artifactName": "${productName}-Setup-${version}.${ext}"
     },
     "portable": {
@@ -99,17 +100,20 @@
     "start": "electron-vite preview",
     "pack": "electron-vite build && electron-builder --dir",
     "dist": "electron-vite build && electron-builder",
-    "dist:mac": "electron-vite build && electron-builder --mac"
+    "dist:mac": "electron-vite build && electron-builder --mac",
+    "dist:win": "electron-vite build && electron-builder --win nsis --x64",
+    "test": "node --test tests/regressions.cjs",
+    "dist:win:cross": "electron-vite build && node tools/build-windows-cross.cjs"
   },
   "dependencies": {
     "@ant-design/icons": "^5.5.1",
     "ag-psd": "^34.2.3",
     "antd": "^5.21.0",
-    "archiver": "^7.0.1",
+    "archiver": "8.0.0",
     "chokidar": "^3.6.0",
     "docx-preview": "^0.4.1",
     "exceljs": "^4.4.0",
-    "fast-xml-parser": "^4.5.0",
+    "fast-xml-parser": "5.12.0",
     "fs-extra": "^11.2.0",
     "nanoid": "^5.0.7",
     "octokit": "^4.0.2",
@@ -120,16 +124,21 @@
     "zustand": "^4.5.5"
   },
   "devDependencies": {
-    "@types/archiver": "^6.0.2",
+    "@types/archiver": "8.0.0",
     "@types/fs-extra": "^11.0.4",
     "@types/node": "^20.14.0",
     "@types/react": "^18.3.5",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^4.3.1",
-    "electron": "^45.5.0",
-    "electron-builder": "^25.1.8",
-    "electron-vite": "^2.3.0",
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0",
+    "electron-vite": "5.0.0",
     "typescript": "^5.5.4",
-    "vite": "^5.4.6"
-  }
+    "vite": "6.4.6"
+  },
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "_changeNotice": "2026-12-01: Release 0.28.2 updates Windows packaging and pins the build dependencies."
 }

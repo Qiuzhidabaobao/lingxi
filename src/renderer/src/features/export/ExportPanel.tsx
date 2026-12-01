@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.28.2 校验交付版本、资源与实际文件清单。
 // 一键导出 —— 渲染端面板。
 // 选择导出范围（定稿 / 全部 / 汇总文件夹 / 按标注 / 手动选择）、导出位置与导出项，
 // 调用主进程完成打包导出，并展示结果。
@@ -81,7 +82,7 @@ export default function ExportPanel(): JSX.Element {
   const projects = useAppStore((s) => s.projects)
 
   const [includeLinkedImages, setIncludeLinkedImages] = useState(true)
-  const [includeFonts, setIncludeFonts] = useState(true)
+  const [includeFonts, setIncludeFonts] = useState(false)
   const [includeVersions, setIncludeVersions] = useState(false)
   const [includeTable, setIncludeTable] = useState(true)
   const [targetDir, setTargetDir] = useState<string | null>(null)
@@ -354,6 +355,7 @@ export default function ExportPanel(): JSX.Element {
       const r = await api.export.run(options)
       hide()
       if (r.ok && r.data) {
+        if (r.data.cancelled) return
         // 印刷交付色彩检查未通过：主进程不建导出目录，直接切到独立检查页
         if (r.data.success === false) {
           const blocked = r.data.blockedFiles ?? []
@@ -370,7 +372,8 @@ export default function ExportPanel(): JSX.Element {
         }
         setResult(r.data)
         setResultScopeText(scopeText)
-        message.success('导出完成')
+        if (r.data.zipPath) message.success('导出完成')
+        else message.warning(r.data.message || '文件夹已导出，ZIP 未生成')
       } else {
         message.error(r.error || '导出失败')
       }
@@ -429,6 +432,7 @@ export default function ExportPanel(): JSX.Element {
       const r = await api.export.run(options)
       hide()
       if (r.ok && r.data) {
+        if (r.data.cancelled) return
         if (r.data.success === false) {
           const blocked = r.data.blockedFiles ?? []
           if (blocked.length > 0) {
@@ -444,7 +448,8 @@ export default function ExportPanel(): JSX.Element {
         setResult(r.data)
         setResultScopeText(pendingScopeText)
         backToExport()
-        message.success('导出完成')
+        if (r.data.zipPath) message.success('导出完成')
+        else message.warning(r.data.message || '文件夹已导出，ZIP 未生成')
       } else {
         message.error(r.error || '导出失败')
       }
@@ -698,7 +703,7 @@ export default function ExportPanel(): JSX.Element {
             包含链接图
           </Checkbox>
           <Checkbox checked={includeFonts} onChange={(e) => setIncludeFonts(e.target.checked)}>
-            包含字体
+            包含本次作品引用的字体
           </Checkbox>
           <Checkbox
             checked={includeVersions}

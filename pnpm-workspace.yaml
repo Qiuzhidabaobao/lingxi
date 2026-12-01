@@ -1,0 +1,9 @@
+allowBuilds:
+  electron: true
+  esbuild: true
+overrides:
+  tar: ^7.5.8
+  'exceljs>uuid': 11.1.1
+  'app-builder-lib>minimatch': 11.0.1
+  '@electron/universal>minimatch': 11.0.1
+  'readdir-glob>minimatch': 11.0.1

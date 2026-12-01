@@ -1,3 +1,5 @@
+// 2026-12-01 · 0.28.2 限制解析引用资源的文件访问范围。
+import { handleIpc } from '@/util/ipc'
 // =====================================================================
 // Adobe AI 文件解析模块
 // - registerAiIpc(): 注册 CH.aiParse / CH.aiReadBytes / CH.aiSaveThumbnail / PS 预览
@@ -9,7 +11,6 @@
 //   （Windows 版 .eps 常见形态，pdfjs 与 Ghostscript 都不认这种封装），同样输出 BMP dataUrl。
 // - renderPsPreview(absolutePath): 用 Ghostscript 将 PostScript 首页渲染成 PNG dataUrl。
 // =====================================================================
-import { ipcMain } from 'electron'
 import { join, resolve, dirname, isAbsolute, extname } from 'path'
 import { closeSync, mkdtempSync, openSync, readSync, statSync } from 'fs'
 import {
@@ -43,7 +44,7 @@ import type {
   ProjectFile
 } from '@shared/types'
 import { store } from '@/store'
-import { isValidFileId, resolveProjectFile } from '@/util/security'
+import { isProjectRegularFile, isUncPath, isValidFileId, resolveProjectFile } from '@/util/security'
 import { toPosix } from '@/util/paths'
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'tiff', 'tif', 'psd', 'svg', 'webp', 'bmp', 'pdf'])
@@ -242,17 +243,16 @@ function resolveAsset(
   fileAbs: string,
   projectRoot: string | null
 ): { exists: boolean; resolvedPath: string } {
-  if (isAbsolute(filePath)) {
-    const p = resolve(filePath)
-    if (existsSync(p)) return { exists: true, resolvedPath: toPosix(p) }
+  if (!projectRoot || isUncPath(filePath) || filePath.includes('\u0000')) {
     return { exists: false, resolvedPath: filePath }
   }
-  const candidates: string[] = []
-  const baseDir = dirname(fileAbs)
-  if (baseDir) candidates.push(resolve(baseDir, filePath))
-  if (projectRoot) candidates.push(resolve(projectRoot, filePath))
-  for (const c of candidates) {
-    if (existsSync(c)) return { exists: true, resolvedPath: toPosix(c) }
+  const candidates = isAbsolute(filePath)
+    ? [resolve(filePath)]
+    : [resolve(dirname(fileAbs), filePath), resolve(projectRoot, filePath)]
+  for (const candidate of candidates) {
+    if (isProjectRegularFile(projectRoot, candidate)) {
+      return { exists: true, resolvedPath: toPosix(candidate) }
+    }
   }
   return { exists: false, resolvedPath: filePath }
 }
@@ -920,10 +920,9 @@ function parsePostScript(raw: string): { meta: Record<string, string>; fonts: st
   return { meta, fonts: [...fonts], assets }
 }
 
-function parsePostScriptResult(raw: string, absolutePath: string): AiParseResult {
+function parsePostScriptResult(raw: string, absolutePath: string, projectRoot: string | null): AiParseResult {
   const { meta, fonts, assets } = parsePostScript(raw)
   const metadata: Record<string, string> = { 兼容性: 'PostScript 文件（非 PDF 兼容）', ...meta }
-  const projectRoot = inferProjectRoot(absolutePath)
   const linkedAssets = dedupeAssets(
     assets.map((p): LinkedAsset => {
       const type = detectType(p)
@@ -1481,7 +1480,12 @@ async function renderDosEpsPostScript(
 // 对外导出
 // =====================================================================
 
-export async function parseAiFile(absolutePath: string): Promise<AiParseResult> {
+export async function parseAiFile(
+  absolutePath: string,
+  resourceContext?: { originalPath: string; projectRoot: string }
+): Promise<AiParseResult> {
+  const originalPath = resourceContext?.originalPath ?? absolutePath
+  const projectRoot = resourceContext?.projectRoot ?? inferProjectRoot(originalPath)
   try {
     // 先按文件头判断兼容性：只有 PDF 兼容内容（%PDF）或 PostScript（%!PS）才值得继续解析
     const size = statSync(absolutePath).size
@@ -1507,7 +1511,7 @@ export async function parseAiFile(absolutePath: string): Promise<AiParseResult> 
 
     // 1. 非 PDF 兼容内容（旧版 .ai 纯 PostScript / .ps / .eps）
     if (!isPdfCompatible) {
-      return parsePostScriptResult(bytes.toString('latin1'), absolutePath)
+      return parsePostScriptResult(bytes.toString('latin1'), originalPath, projectRoot)
     }
 
     const raw = bytes.toString('latin1')
@@ -1538,15 +1542,13 @@ export async function parseAiFile(absolutePath: string): Promise<AiParseResult> 
     const collected: Collected = { ingredients: [], fonts: [], meta: {} }
     if (xmpData) walk(xmpData, collected)
 
-    const projectRoot = inferProjectRoot(absolutePath)
-
     // 4. linkedAssets（跳过 Embedded 内嵌，按 path 去重）
     const linkedAssets = dedupeAssets(
       collected.ingredients
         .filter((ing) => ing.linkForm.toLowerCase() !== 'embedded')
         .map((ing): LinkedAsset => {
           const type = detectType(ing.filePath)
-          const { exists, resolvedPath } = resolveAsset(ing.filePath, absolutePath, projectRoot)
+          const { exists, resolvedPath } = resolveAsset(ing.filePath, originalPath, projectRoot)
           return { path: ing.filePath, type, exists, resolvedPath }
         })
     )
@@ -1582,7 +1584,7 @@ function findFile(id: string): { file: ProjectFile | null; absolutePath: string;
 
 export function registerAiIpc(): void {
   // 解析 AI 文件元数据 / 链接资源 / 字体
-  ipcMain.handle(CH.aiParse, async (_e, args: { id: string }) => {
+  handleIpc(CH.aiParse, async (_e, args: { id: string }) => {
     try {
       const r = findFile(args.id)
       if (!r.file) return { ok: false, error: r.error }
@@ -1600,7 +1602,7 @@ export function registerAiIpc(): void {
   })
 
   // 读取文件原始字节（供渲染进程预览）
-  ipcMain.handle(CH.aiReadBytes, async (_e, args: { id: string }) => {
+  handleIpc(CH.aiReadBytes, async (_e, args: { id: string }) => {
     try {
       const r = findFile(args.id)
       if (!r.file) return { ok: false, error: r.error }
@@ -1616,7 +1618,7 @@ export function registerAiIpc(): void {
   })
 
   // 保存缩略图（dataUrl → png 文件）
-  ipcMain.handle(CH.aiSaveThumbnail, async (_e, args: { id: string; dataUrl: string }) => {
+  handleIpc(CH.aiSaveThumbnail, async (_e, args: { id: string; dataUrl: string }) => {
     try {
       const r = findFile(args.id)
       if (!r.file) return { ok: false, error: r.error }
@@ -1650,7 +1652,7 @@ export function registerAiIpc(): void {
   // 2) 以 %!PS 开头的 PostScript（含非 PDF 兼容的旧版 .ai / .eps）：%%BeginPreview → Ghostscript；
   // 3) 以 %PDF 开头的（PDF 兼容 .ai / .pdf）：Ghostscript（首页），不可用时明确报错；
   // 4) 其它格式返回不支持。任何一步失败都继续下一策略，不抛错。
-  ipcMain.handle(PS_PREVIEW_CHANNEL, async (_e, args: { id: string }) => {
+  handleIpc(PS_PREVIEW_CHANNEL, async (_e, args: { id: string }) => {
     try {
       const r = findFile(args.id)
       if (!r.file) return { ok: false, error: r.error }

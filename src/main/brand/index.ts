@@ -1,7 +1,9 @@
+// 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
+import { handleIpc } from '@/util/ipc'
 // 品牌资产库模块 —— LOGO / 色值 / 字体 / 标准版式的版本管理、项目引用与 PDF 规范导出。
 // 品牌库独立存放在 <数据目录>/brand/library.json，文件按资产 + 版本分目录保存，
 // 旧版本只追加不覆盖，避免项目引用绑定到被就地改坏的文件。
-import { app, BrowserWindow, dialog, ipcMain, nativeImage, net } from 'electron'
+import { app, BrowserWindow, dialog, nativeImage, net } from 'electron'
 import {
   copyFileSync,
   existsSync,
@@ -1661,7 +1663,7 @@ function describeError(err: unknown, fallback: string): string {
 }
 
 export function registerBrandIpc(): void {
-  ipcMain.handle(CH.brandList, async (): Promise<IpcResult<BrandLibrary>> => {
+  handleIpc(CH.brandList, async (): Promise<IpcResult<BrandLibrary>> => {
     try {
       const lib = getLibrary()
       return okResult({ assets: lib.assets, references: lib.references })
@@ -1670,7 +1672,7 @@ export function registerBrandIpc(): void {
     }
   })
 
-  ipcMain.handle(
+  handleIpc(
     CH.brandDiscoverLogos,
     async (_e, args?: { projectId?: string }): Promise<IpcResult<BrandLogoCandidate[]>> => {
       try {
@@ -1684,7 +1686,7 @@ export function registerBrandIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.brandImportLogo,
     async (_e, args: BrandImportLogoPayload): Promise<IpcResult<BrandAsset>> => {
       try {
@@ -1695,7 +1697,7 @@ export function registerBrandIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.brandCreate,
     async (_e, args: BrandCreatePayload): Promise<IpcResult<BrandAsset>> => {
       try {
@@ -1706,7 +1708,7 @@ export function registerBrandIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.brandAddVersion,
     async (_e, args: BrandAddVersionPayload): Promise<IpcResult<BrandAsset>> => {
       try {
@@ -1717,7 +1719,7 @@ export function registerBrandIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.brandUpdate,
     async (_e, args: BrandUpdatePayload): Promise<IpcResult<BrandAsset>> => {
       try {
@@ -1728,7 +1730,7 @@ export function registerBrandIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.brandRemove,
     async (_e, args: BrandAssetIdPayload): Promise<IpcResult<null>> => {
       try {
@@ -1739,7 +1741,7 @@ export function registerBrandIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.brandReference,
     async (_e, args: BrandReferencePayload): Promise<IpcResult<BrandReference>> => {
       try {
@@ -1750,7 +1752,7 @@ export function registerBrandIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.brandUnreference,
     async (_e, args: BrandIdPayload): Promise<IpcResult<null>> => {
       try {
@@ -1761,7 +1763,7 @@ export function registerBrandIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.brandReferences,
     async (_e, args: { projectId?: string }): Promise<IpcResult<BrandReferencesResult>> => {
       try {
@@ -1772,7 +1774,7 @@ export function registerBrandIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.brandSyncReference,
     async (_e, args: BrandSyncPayload): Promise<IpcResult<BrandReference>> => {
       try {
@@ -1783,7 +1785,7 @@ export function registerBrandIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.brandAssetDataUrl,
     async (_e, args: BrandAssetDataUrlPayload): Promise<IpcResult<{ dataUrl: string }>> => {
       try {
@@ -1794,7 +1796,7 @@ export function registerBrandIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.brandExportPdf,
     async (
       e,

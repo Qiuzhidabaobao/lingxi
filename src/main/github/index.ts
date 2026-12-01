@@ -1,5 +1,6 @@
+// 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
+import { handleIpc } from '@/util/ipc'
 // GitHub 开源资源浏览 / 下载 / 导入模块 —— IPC 注册
-import { ipcMain } from 'electron'
 import { dirname, extname, isAbsolute } from 'path'
 import { ensureDir, writeFile } from 'fs-extra'
 import { Octokit } from 'octokit'
@@ -187,7 +188,7 @@ async function downloadBytes(url: string): Promise<Buffer> {
 
 export function registerGithubIpc(): void {
   // ---------------- 搜索 ----------------
-  ipcMain.handle(CH.githubSearch, async (_e, args: SearchArgs): Promise<IpcResult<GitHubSearchResult[]>> => {
+  handleIpc(CH.githubSearch, async (_e, args: SearchArgs): Promise<IpcResult<GitHubSearchResult[]>> => {
     try {
       if (args.kind === 'code' && !process.env.GITHUB_TOKEN) {
         return { ok: false, error: '代码搜索需要 GitHub Token：请在环境变量 GITHUB_TOKEN 中配置后重试' }
@@ -232,7 +233,7 @@ export function registerGithubIpc(): void {
   })
 
   // ---------------- 目录内容 ----------------
-  ipcMain.handle(CH.githubContents, async (_e, args: ContentsArgs): Promise<IpcResult<GitHubFileEntry[]>> => {
+  handleIpc(CH.githubContents, async (_e, args: ContentsArgs): Promise<IpcResult<GitHubFileEntry[]>> => {
     try {
       // owner / repo / path 都来自渲染进程：非法时直接返回中文错误，不发出任何请求
       const owner = safeRepoPart(args?.owner)
@@ -258,7 +259,7 @@ export function registerGithubIpc(): void {
   })
 
   // ---------------- 下载 / 导入 ----------------
-  ipcMain.handle(CH.githubDownload, async (_e, args: DownloadArgs): Promise<IpcResult<{ relativePath: string }>> => {
+  handleIpc(CH.githubDownload, async (_e, args: DownloadArgs): Promise<IpcResult<{ relativePath: string }>> => {
     try {
       const root = store.getProjectRoot(args.projectId)
       if (!root) return { ok: false, error: '项目不存在或已被删除，请重新选择项目' }

@@ -1,3 +1,5 @@
+// 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
+import { handleIpc } from '@/util/ipc'
 // 无限画布 —— 按项目隔离的画板持久化、素材导入 / 截图 / 剪贴板，以及 lingxi-canvas:// 资源协议。
 // 每个项目一块画布：board.json 与素材都在 <数据目录>/canvas/projects/<projectId>/ 下。
 import {
@@ -6,7 +8,6 @@ import {
   ClipboardItem,
   desktopCapturer,
   dialog,
-  ipcMain,
   nativeImage,
   net,
   screen,
@@ -1118,7 +1119,7 @@ export function registerCanvasIpc(): void {
   }
 
   // 读取指定项目的画板
-  ipcMain.handle(CH.canvasLoad, async (_e, args: unknown): Promise<IpcResult<CanvasBoard>> => {
+  handleIpc(CH.canvasLoad, async (_e, args: unknown): Promise<IpcResult<CanvasBoard>> => {
     try {
       const resolved = resolveProject(readObject(args).projectId)
       if (!resolved.ok) return fail(resolved.error)
@@ -1130,7 +1131,7 @@ export function registerCanvasIpc(): void {
   })
 
   // 保存指定项目的画板：严格校验 + 原子替换
-  ipcMain.handle(CH.canvasSave, async (_e, args: unknown): Promise<IpcResult<null>> => {
+  handleIpc(CH.canvasSave, async (_e, args: unknown): Promise<IpcResult<null>> => {
     try {
       const input = readObject(args)
       const resolved = resolveProject(input.projectId)
@@ -1161,7 +1162,7 @@ export function registerCanvasIpc(): void {
   })
 
   // 选择本地文件（只负责弹窗，导入由 canvas:importFiles 按项目完成）
-  ipcMain.handle(CH.canvasChooseFiles, async (e): Promise<IpcResult<string[]>> => {
+  handleIpc(CH.canvasChooseFiles, async (e): Promise<IpcResult<string[]>> => {
     try {
       const win = BrowserWindow.fromWebContents(e.sender)
       if (!win) return fail('窗口不可用')
@@ -1176,7 +1177,7 @@ export function registerCanvasIpc(): void {
   })
 
   // 导入本地文件：复制到指定项目的 assets 目录，返回素材元数据
-  ipcMain.handle(CH.canvasImportFiles, async (_e, args: unknown): Promise<IpcResult<CanvasAsset[]>> => {
+  handleIpc(CH.canvasImportFiles, async (_e, args: unknown): Promise<IpcResult<CanvasAsset[]>> => {
     try {
       const input = readObject(args)
       const resolved = resolveProject(input.projectId)
@@ -1235,7 +1236,7 @@ export function registerCanvasIpc(): void {
   })
 
   // 导入 data URL 图片（剪贴板粘贴 / 截图）到指定项目
-  ipcMain.handle(CH.canvasImportDataUrl, async (_e, args: unknown): Promise<IpcResult<CanvasAsset>> => {
+  handleIpc(CH.canvasImportDataUrl, async (_e, args: unknown): Promise<IpcResult<CanvasAsset>> => {
     try {
       const input = readObject(args)
       const resolved = resolveProject(input.projectId)
@@ -1278,7 +1279,7 @@ export function registerCanvasIpc(): void {
   })
 
   // 截取主屏并写入剪贴板（与项目无关）：首次调用需用户确认
-  ipcMain.handle(
+  handleIpc(
     CH.canvasCaptureScreen,
     async (e): Promise<IpcResult<{ dataUrl: string; width: number; height: number }>> => {
       try {
@@ -1301,7 +1302,7 @@ export function registerCanvasIpc(): void {
   )
 
   // 读取剪贴板图片（与项目无关）：首次调用需用户确认
-  ipcMain.handle(
+  handleIpc(
     CH.canvasClipboardImage,
     async (e): Promise<IpcResult<{ dataUrl: string } | null>> => {
       try {
@@ -1325,7 +1326,7 @@ export function registerCanvasIpc(): void {
   )
 
   // 用系统默认程序打开指定项目里的素材
-  ipcMain.handle(CH.canvasOpenAsset, async (_e, args: unknown): Promise<IpcResult<null>> => {
+  handleIpc(CH.canvasOpenAsset, async (_e, args: unknown): Promise<IpcResult<null>> => {
     try {
       const input = readObject(args)
       const resolved = resolveProject(input.projectId)

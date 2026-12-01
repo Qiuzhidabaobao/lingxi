@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.28.2 补充 0.28.2 版本确认和导出信息。
 // 关于页使用的固定信息：版本号由主进程实时读取，其余为发布信息与仓库地址。
 export const APP_NAME = '灵析管理'
 export const APP_REPO_URL = 'https://github.com/Qiuzhidabaobao/lingxi'
@@ -12,6 +13,16 @@ export interface AboutReleaseNote {
 }
 
 export const APP_RELEASE_NOTES: readonly AboutReleaseNote[] = [
+  {
+    version: '0.28.2',
+    date: '2026-12-01',
+    items: [
+      '定稿关联已确认的版本快照，旧定稿可在文件库逐项确认。',
+      '项目路径和属性存档加强校验，交付与报价附件导出增加清单确认。',
+      '数据迁移保留原库，补齐 LOGO、数据库备份及历史资料。',
+      '统一 Electron 运行时和依赖锁文件，安装升级保留之前的安装包。'
+    ]
+  },
   {
     version: '0.28.1',
     date: '2026-12-01',

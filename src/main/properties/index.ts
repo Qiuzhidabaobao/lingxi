@@ -1,9 +1,12 @@
+// 2026-12-01 · 0.28.2 在文件访问入口校验具名路径与真实边界。
+import { handleIpc } from '@/util/ipc'
 // 项目属性条模块 —— IPC 注册 + 存档文件外部双向同步
 // 存档文件位于项目源目录下的 .designfm/项目信息.txt（纯文本，一行一个字段），
 // 软件内编辑与外部记事本编辑通过 chokidar 双向同步。
-import { ipcMain, shell, BrowserWindow } from 'electron'
+import { shell, BrowserWindow } from 'electron'
 import { watch, type FSWatcher } from 'chokidar'
-import { ensureDirSync, writeFileSync, readFileSync, existsSync } from 'fs-extra'
+import { mkdirSync, lstatSync, writeFileSync, readFileSync, existsSync, renameSync, rmSync } from 'fs'
+import { randomUUID } from 'crypto'
 import { CH, type IpcResult, type ProjectProperties } from '@shared/types'
 import { store } from '@/store'
 import {
@@ -12,6 +15,24 @@ import {
   legacyProjectPropertiesPath
 } from '@/util/paths'
 import { logError } from '@/util/logger'
+import { isUnlinkedPath, isProjectRegularFile } from '@/util/security'
+
+/** 旧版 JSON 和当前文本共用同一边界，只有首次写入可以创建元数据目录。 */
+function safePropertyFile(rootPath: string, legacy = false, createDirectory = false): string {
+  if (!isUnlinkedPath(rootPath, 'directory')) throw new Error('项目目录离线或包含目录联接')
+  const directory = projectMetaDir(rootPath)
+  if (!lstatSync(directory, { throwIfNoEntry: false }) && createDirectory) {
+    mkdirSync(directory)
+  }
+  if (lstatSync(directory, { throwIfNoEntry: false }) && !isUnlinkedPath(directory, 'directory')) {
+    throw new Error('项目属性目录必须是项目内的普通目录')
+  }
+  const file = legacy ? legacyProjectPropertiesPath(rootPath) : projectPropertiesPath(rootPath)
+  if (lstatSync(file, { throwIfNoEntry: false }) && !isProjectRegularFile(rootPath, file)) {
+    throw new Error('项目属性存档必须是项目内的普通文件')
+  }
+  return file
+}
 
 /** 统一为正斜杠，规避 Windows 下 chokidar 返回路径分隔符差异。 */
 const norm = (p: string): string => p.replace(/\\/g, '/')
@@ -154,13 +175,15 @@ function normalizeProps(raw: unknown, projectId: string, fallbackName: string): 
 function readProps(rootPath: string, projectId: string): ProjectProperties {
   const p = store.data.projects.find((x) => x.id === projectId)
   const fallbackName = p ? p.name : ''
+  const file = safePropertyFile(rootPath)
   try {
-    const text = readFileSync(projectPropertiesPath(rootPath), 'utf-8')
+    const text = readFileSync(file, 'utf-8')
     return textToProps(text, projectId, fallbackName)
   } catch {
     // 升级兼容：0.16.x 及更早版本把属性存在 project.properties.json 里
+    const oldFile = safePropertyFile(rootPath, true)
     try {
-      const legacy = readFileSync(legacyProjectPropertiesPath(rootPath), 'utf-8')
+      const legacy = readFileSync(oldFile, 'utf-8')
       return normalizeProps(JSON.parse(legacy), projectId, fallbackName)
     } catch {
       return defaultProps(projectId)
@@ -170,19 +193,27 @@ function readProps(rootPath: string, projectId: string): ProjectProperties {
 
 /** 写盘「项目信息.txt」，并在写前标记「自写」以抑制 watcher 的自触发通知。 */
 function writeProps(rootPath: string, props: ProjectProperties): void {
-  ensureDirSync(projectMetaDir(rootPath))
-  const file = projectPropertiesPath(rootPath)
+  const file = safePropertyFile(rootPath, false, true)
+  const temporary = `${file}.${randomUUID()}.tmp`
   selfWriting.add(norm(file))
-  writeFileSync(file, propsToText(props), 'utf-8')
-  // 写盘后延迟移除标记，覆盖 chokidar 异步触发的 change / add 事件。
-  setTimeout(() => selfWriting.delete(norm(file)), 600)
+  try {
+    writeFileSync(temporary, propsToText(props), { encoding: 'utf8', flag: 'wx' })
+    renameSync(temporary, safePropertyFile(rootPath))
+  } finally {
+    if (isProjectRegularFile(rootPath, temporary)) rmSync(temporary, { force: true })
+    setTimeout(() => selfWriting.delete(norm(file)), 600)
+  }
 }
 
 /** 读取最新内容并通知渲染端。 */
 function notifyChanged(projectId: string, rootPath: string): void {
-  const props = readProps(rootPath, projectId)
-  const win = BrowserWindow.getAllWindows()[0]
-  win?.webContents.send('properties:changed', props)
+  try {
+    const props = readProps(rootPath, projectId)
+    BrowserWindow.getAllWindows()[0]?.webContents.send('properties:changed', props)
+  } catch (err) {
+    closePropertiesWatch(projectId)
+    logError('读取外部项目属性失败，已关闭监听', { projectId, error: err })
+  }
 }
 
 /** 惰性确保某个项目已有 watcher 监听其存档文件。 */
@@ -192,10 +223,10 @@ function ensurePropertiesWatch(projectId: string, rootPath: string): void {
   if (!rootPath || !existsSync(rootPath)) return
   try {
     // 先确保元数据目录存在，让 chokidar 精确监听该文件而非递归整个项目根目录。
-    ensureDirSync(projectMetaDir(rootPath))
-    const file = projectPropertiesPath(rootPath)
+    const file = safePropertyFile(rootPath)
     const watcher = watch(file, {
       ignoreInitial: true,
+      followSymlinks: false,
       persistent: true,
       // 必须用轮询：Windows 原生文件监听会持有项目目录句柄，
       // 导致用户在资源管理器里重命名 / 删除整个项目文件夹时报「访问被拒绝」。
@@ -238,7 +269,7 @@ export function closeAllPropertiesWatch(): void {
 }
 
 export function registerPropertiesIpc(): void {
-  ipcMain.handle(
+  handleIpc(
     CH.propGet,
     async (_e, args: { projectId?: string }): Promise<IpcResult<ProjectProperties>> => {
       try {
@@ -247,7 +278,7 @@ export function registerPropertiesIpc(): void {
         const rootPath = store.getProjectRoot(projectId)
         if (!rootPath) return { ok: false, error: '项目不存在或已被删除' }
         ensurePropertiesWatch(projectId, rootPath)
-        const file = projectPropertiesPath(rootPath)
+        const file = safePropertyFile(rootPath)
         if (!existsSync(file)) {
           // 首次访问：旧版 JSON 存档（如果有）转成 项目信息.txt，没有旧文件就写默认内容
           const initial = readProps(rootPath, projectId)
@@ -261,7 +292,7 @@ export function registerPropertiesIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.propSave,
     async (
       _e,
@@ -284,7 +315,7 @@ export function registerPropertiesIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.propPath,
     async (_e, args: { projectId?: string }): Promise<IpcResult<string>> => {
       try {
@@ -292,14 +323,14 @@ export function registerPropertiesIpc(): void {
         if (!projectId) return { ok: false, error: '缺少项目 ID' }
         const rootPath = store.getProjectRoot(projectId)
         if (!rootPath) return { ok: false, error: '项目不存在或已被删除' }
-        return { ok: true, data: projectPropertiesPath(rootPath) }
+        return { ok: true, data: safePropertyFile(rootPath) }
       } catch (err) {
         return { ok: false, error: `获取属性存档路径失败：${(err as Error).message}` }
       }
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.propOpenFile,
     async (_e, args: { projectId?: string }): Promise<IpcResult<null>> => {
       try {
@@ -308,9 +339,9 @@ export function registerPropertiesIpc(): void {
         const rootPath = store.getProjectRoot(projectId)
         if (!rootPath) return { ok: false, error: '项目不存在或已被删除' }
         ensurePropertiesWatch(projectId, rootPath)
-        const file = projectPropertiesPath(rootPath)
+        const file = safePropertyFile(rootPath)
         if (!existsSync(file)) writeProps(rootPath, readProps(rootPath, projectId))
-        const errMsg = await shell.openPath(file)
+        const errMsg = await shell.openPath(safePropertyFile(rootPath))
         if (errMsg) return { ok: false, error: `打开存档文件失败：${errMsg}` }
         return { ok: true, data: null }
       } catch (err) {

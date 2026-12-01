@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.28.2 保护迁移数据与历史备份。
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import {
@@ -280,7 +281,7 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
         message.error(res.error || '迁移数据失败')
         return
       }
-      message.success('数据迁移完成，建议重启应用后继续使用')
+      message.success('数据迁移完成，原位置已保留供恢复')
       // 迁移成功后重新读取，展示主进程返回的最新目录状态
       await loadStorage()
     } catch (err) {
@@ -309,7 +310,7 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
         content: (
           <div>
             <p style={{ marginTop: 0 }}>
-              将把现有数据迁移到新位置，可能需要几秒。迁移期间请勿关闭应用。
+              请选择空目录。复制完成后会校验新位置的数据，原位置将保留供恢复。
             </p>
             <Typography.Text type="secondary" style={{ wordBreak: 'break-all' }}>
               {dir}
@@ -596,7 +597,7 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
         type="info"
         showIcon
         message="切换位置会迁移现有数据"
-        description="迁移耗时取决于数据量，期间请勿关闭应用；迁移完成后建议重启应用。"
+        description="迁移需要空的目标目录。校验通过后切换到新位置，旧位置保留供恢复。"
       />
 
       {storageLoading && !storage ? (

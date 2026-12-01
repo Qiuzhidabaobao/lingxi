@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
 import { app, shell, BrowserWindow, session, dialog, protocol } from 'electron'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
@@ -14,6 +15,7 @@ import { handleBrandProtocol } from './brand'
 import { CANVAS_PROTOCOL, BRAND_PROTOCOL } from '@shared/types'
 import { flushLogQueueSync, initLogger, logError, logInfo } from '@/util/logger'
 import { isSafeExternalUrl } from '@/util/security'
+import { setIpcOwner, waitForStorageMigration } from '@/util/ipc'
 
 // 自定义协议必须在 app ready 之前注册为特权协议，渲染进程才能用 <img>/<video> 加载本地素材。
 // 只放行标准 / 安全协议，不绕过 CSP；真正的文件路径校验在各自的 protocol handler 内完成。
@@ -149,9 +151,10 @@ function createWindow(): void {
       return false
     }
   }
+  setIpcOwner(webContents, isAppUrl)
   // 阻止窗口被导航到外部页面（远程页面同样会拿到 preload 暴露的 IPC 能力）
-  webContents.on('will-navigate', (event, url) => {
-    if (!isAppUrl(url)) event.preventDefault()
+  webContents.on('will-navigate', (details) => {
+    if (!isAppUrl(details.url)) details.preventDefault()
   })
 
   if (devUrl) {
@@ -231,8 +234,9 @@ app.on('will-quit', (event) => {
   event.preventDefault()
   quitting = true
   closeAllPropertiesWatch()
-  void store
-    .flush()
+  void Promise.resolve(waitForStorageMigration())
+    .catch((err) => logError('退出前的数据迁移失败', err))
+    .then(() => store.flush())
     .catch((err) => logError('退出前保存数据库失败', err))
     .finally(() => {
       store.flushSync()

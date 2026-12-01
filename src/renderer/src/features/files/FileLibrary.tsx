@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
 // 文件库：三类视图（网格 / 列表 / 文件夹）+ 视口驱动缩略图 + 增量渲染 + 流式扫描消费。
 // 预览能力统一来自 @/utils/preview（栅格化缩略图与 docx 渲染），本文件不直接依赖 pdfjs / docx-preview。
 //
@@ -1862,6 +1863,7 @@ export default function FileLibrary(): JSX.Element {
       if (r.ok && r.data) {
         patchFile(r.data)
         setLabelModalOpen(false)
+        if (r.data.versionCount !== selected.versionCount) await reloadVersions(selected.id)
         message.success('已更新标注')
       } else {
         message.error(r.error || '设置标注失败')
@@ -1869,7 +1871,27 @@ export default function FileLibrary(): JSX.Element {
     } finally {
       setLabelSaving(false)
     }
-  }, [selected, labelDraft, patchFile])
+  }, [selected, labelDraft, patchFile, reloadVersions])
+
+  const confirmFinalVersion = useCallback((): void => {
+    if (!selected) return
+    Modal.confirm({
+      title: selected.approvedVersion ? '重新确认当前工作稿？' : '确认旧定稿版本？',
+      content: '将当前文件保存为定稿快照，此后交付使用这个快照。现有历史版本仍可查看。',
+      okText: '确认定稿',
+      cancelText: '取消',
+      onOk: async () => {
+        const result = await api.files.setLabels(selected.id, selected.labelIds, true)
+        if (!result.ok || !result.data) {
+          message.error(result.error || '确认定稿失败')
+          return
+        }
+        patchFile(result.data)
+        await reloadVersions(selected.id)
+        message.success('已确认定稿版本')
+      }
+    })
+  }, [selected, patchFile, reloadVersions])
 
   // 标注管理：编辑态
   const startEditLabel = useCallback((label: Label): void => {
@@ -2973,6 +2995,21 @@ export default function FileLibrary(): JSX.Element {
               <Divider orientation="left" style={{ margin: '16px 0 12px' }}>
                 版本
               </Divider>
+              {selected.isFinal && (
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}>
+                  <Tag color={selected.approvedVersion ? 'success' : 'warning'}>
+                    {selected.approvedVersion
+                      ? selected.approvedVersion.sourceMtime !== selected.mtime ||
+                          selected.approvedVersion.size !== selected.size
+                        ? '工作稿已修改，交付仍使用确认快照'
+                        : '已锁定定稿快照'
+                      : '旧定稿待确认'}
+                  </Tag>
+                  <Button size="small" onClick={confirmFinalVersion} disabled={selected.offline}>
+                    {selected.approvedVersion ? '重新确认定稿' : '确认定稿'}
+                  </Button>
+                </div>
+              )}
               <div style={{ display: 'flex', gap: 8 }}>
                 <Input
                   style={{ flex: 1 }}

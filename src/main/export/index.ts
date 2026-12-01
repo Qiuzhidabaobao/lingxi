@@ -1,11 +1,16 @@
+// 2026-12-01 · 0.28.2 校验交付版本、资源与实际文件清单。
+import { handleIpc } from '@/util/ipc'
 // 一键导出模块 —— 支持自定义导出范围的文件打包导出。
 // 按 scope 解析导出文件集合（定稿 / 全部 / 手动选择 / 汇总文件夹），
 // 将其链接图片 / 字体 / 版本快照整理到目标目录，可选生成清单（xlsx）并打包为 zip。
-import { ipcMain, dialog, BrowserWindow } from 'electron'
+import { dialog, BrowserWindow } from 'electron'
 import { join, relative, basename, extname, resolve } from 'path'
-import { ensureDirSync, copySync, existsSync, readdirSync, lstatSync, statSync } from 'fs-extra'
-import { createWriteStream, writeFileSync } from 'fs'
-import archiver from 'archiver'
+import { ensureDirSync } from 'fs-extra'
+import {
+  constants, copyFileSync, createWriteStream, existsSync, mkdtempSync,
+  renameSync, rmSync, statSync, writeFileSync
+} from 'fs'
+import { ZipArchive } from 'archiver'
 import ExcelJS from 'exceljs'
 import {
   CH,
@@ -18,11 +23,15 @@ import {
   type ProjectFile,
   type AiParseResult
 } from '@shared/types'
-import { store, FINAL_LABEL_NAME } from '@/store'
+import { store } from '@/store'
+import { approvedSnapshot, hasFinalLabel, versionSnapshotPath } from '@/files/approvedVersion'
+import { sha256File } from '@/util/fileDigest'
+import { confirmExport } from '@/util/exportConfirmation'
 import { detectColorMode, parseAiFile } from '../ai'
 import {
-  isPathInside,
-  isRealPathInside,
+  isDangerousRealFile,
+  isProjectRegularFile,
+  isUnlinkedPath,
   resolveProjectFile,
   validateOutputDir
 } from '@/util/security'
@@ -109,50 +118,29 @@ function formatTime(ms: number): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
 
-/** 递归收集目录下所有字体文件（.ttf/.otf/.woff/.woff2）。 */
-function collectFontFiles(dir: string, out: string[], excludeDir: string): void {
-  let entries: string[]
-  try {
-    entries = readdirSync(dir)
-  } catch {
-    return
-  }
-  for (const name of entries) {
-    if (name === '.designfm' || name === 'node_modules') continue
-    const p = join(dir, name)
-    let isDir = false
-    try {
-      // 用 lstat 判断：目录联接 / 符号链接一律跳过，避免递归到项目外或形成自环
-      if (lstatSync(p).isSymbolicLink()) continue
-      isDir = lstatSync(p).isDirectory()
-    } catch {
-      continue
-    }
-    if (isDir) {
-      if (p === excludeDir) continue
-      // 历史导出产物目录（带隐藏标记）：不再收集其中的字体，避免把上次导出的包重复打包
-      if (existsSync(join(p, EXPORT_MARKER_NAME))) continue
-      collectFontFiles(p, out, excludeDir)
-    } else if (/\.(ttf|otf|woff|woff2)$/i.test(name)) {
-      out.push(p)
-    }
-  }
+const FONT_FILE = /\.(ttf|otf|woff|woff2)$/i
+
+/** 文档字体元数据与文件名精确匹配。遇到重名时由缺失清单提示人工处理。 */
+function fontKey(name: string): string {
+  return name.replace(/^[A-Z]{6}\+/, '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 }
 
-/** 将目录打包为 zip（内容平铺在压缩包根目录）。 */
 function zipDirectory(srcDir: string, outPath: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const output = createWriteStream(outPath)
-    const archive = archiver('zip', { zlib: { level: 9 } })
+    const output = createWriteStream(outPath, { flags: 'wx' })
+    const archive = new ZipArchive({ zlib: { level: 9 } })
+    const onError = (err: Error): void => {
+      archive.abort()
+      output.destroy()
+      reject(err)
+    }
     output.on('close', () => resolve())
-    output.on('error', (err) => reject(err))
-    archive.on('error', (err) => reject(err))
-    archive.on('warning', () => {
-      // 忽略打包告警（如个别文件被移动），不影响整体成功
-    })
+    output.on('error', onError)
+    archive.on('error', onError)
+    archive.on('warning', onError)
     archive.pipe(output)
     archive.directory(srcDir, false)
-    void archive.finalize()
+    void archive.finalize().catch(onError)
   })
 }
 
@@ -225,9 +213,7 @@ function resolveExportFiles(options: ExportOptions): {
   }
 
   // final：项目内带「定稿」标注的文件
-  const finalFiles = projectFiles.filter((f) =>
-    f.labelIds.some((id) => store.data.labels.find((l) => l.id === id)?.name === FINAL_LABEL_NAME)
-  )
+  const finalFiles = projectFiles.filter(hasFinalLabel)
   if (finalFiles.length === 0) throw new Error('该项目没有标注为「定稿」的文件')
   return { scope: 'final', files: finalFiles, scopeLabel: '定稿文件' }
 }
@@ -289,12 +275,12 @@ function defaultExportFolderName(
   return '导出文件'
 }
 
-async function runExport(options: ExportOptions): Promise<ExportResult> {
+async function runExport(options: ExportOptions, window: BrowserWindow): Promise<ExportResult> {
   const project = store.data.projects.find((p) => p.id === options.projectId)
   if (!project) throw new Error('项目不存在或已被删除，请重新选择项目')
 
   // 1. 按导出范围解析文件集合
-  const { scope, files: exportFiles, scopeLabel } = resolveExportFiles(options)
+  const { scope, files: exportFiles, scopeLabel } = structuredClone(resolveExportFiles(options))
   const isFinalScope = scope === 'final'
 
   // 2. 目标目录：缺省（一键导出）默认是项目根目录，也可以来自主进程的目录对话框。
@@ -311,34 +297,160 @@ async function runExport(options: ExportOptions): Promise<ExportResult> {
   const dirError = validateOutputDir(targetDir)
   if (dirError) throw new Error(dirError)
 
-  // 印刷交付：按「导出集合的内容」判定，而不是只看本次 scope ——
-  // 只要待导出文件里带有「印刷交付」标注的文件，无论 scope 是 label / all / selected /
-  // group / final，都必须全部为 CMYK。检查在创建导出目录 / 复制文件之前完成，
-  // 不合格时直接返回拦截清单，不创建任何目标文件夹。
-  // 按名称取全部同名标注 id：旧数据里可能残留同名标注，只取一个会漏检。
+  const projectRoot = project.rootPath
   const printLabelIds = new Set(
-    store.data.labels.filter((l) => l.name === PRINT_DELIVERY_LABEL_NAME).map((l) => l.id)
+    store.data.labels.filter((label) => label.name === PRINT_DELIVERY_LABEL_NAME).map((label) => label.id)
   )
-  const printFiles = exportFiles.filter((f) => f.labelIds.some((id) => printLabelIds.has(id)))
-  if (printFiles.length > 0) {
-    const blockedFiles: ExportBlockedFile[] = []
-    for (const f of printFiles) {
-      // 重新读盘检测颜色模式：db 里的 colorMode 只是上次扫描的快照，
-      // 文件被替换 / 改内容后旧值不可信（也不跟随扫描时「UNKNOWN 不覆盖」的旧值）。
-      const absPath = resolveProjectFile(project.rootPath, f.relativePath)
-      const colorMode =
-        absPath && existsSync(absPath) ? await detectColorMode(absPath) : ('UNKNOWN' as const)
-      // 文件不存在 / 无法识别 / 非 CMYK 一律拦截（fail-closed）
-      if (colorMode !== 'CMYK') {
-        blockedFiles.push({
-          fileId: f.id,
-          name: f.name,
-          relativePath: f.relativePath,
-          colorMode
-        })
+  const blockedFiles: ExportBlockedFile[] = []
+  const needsReview = exportFiles.filter((file) => hasFinalLabel(file) && !file.approvedVersion)
+  if (needsReview.length) {
+    const names = needsReview.slice(0, 8).map((file) => file.name).join('、')
+    throw new Error(`有 ${needsReview.length} 个旧定稿需要先在文件库确认版本：${names}`)
+  }
+
+  const staging = mkdtempSync(join(targetDir, '.lingxi-export-'))
+  try {
+    const exportRoot = join(staging, '交付')
+    const folderName = defaultExportFolderName(options, exportFiles, project)
+    const mainDir = join(exportRoot, isFinalScope ? '定稿文件' : '导出文件')
+    const imagesDir = join(exportRoot, '链接图')
+    const fontsDir = join(exportRoot, '字体')
+    const othersDir = join(exportRoot, '其他文件')
+    const versionsDir = join(exportRoot, '版本快照')
+    ensureDirSync(mainDir)
+    writeFileSync(join(exportRoot, EXPORT_MARKER_NAME), `designfm-export ${project.id}\n`, 'utf8')
+    if (options.includeLinkedImages) {
+      ensureDirSync(imagesDir)
+      ensureDirSync(othersDir)
+    }
+    if (options.includeFonts) ensureDirSync(fontsDir)
+    if (options.includeVersions) ensureDirSync(versionsDir)
+
+    // 已复制到目标目录的文件（相对路径），最终作为 ExportResult.exportedFiles 返回
+    const copiedFiles: string[] = []
+    const missingAssets: string[] = []
+    const missingSet = new Set<string>()
+    const copiedKeys = new Set<string>()
+    const linkedFontKeys = new Set<string>()
+    const fontReferences = new Set<string>()
+    const deliveredFiles: ProjectFile[] = []
+
+    const rel = (p: string): string => relative(exportRoot, p).replace(/\\/g, '/')
+    const pushMissing = (p: string): void => {
+      if (!missingSet.has(p)) {
+        missingSet.add(p)
+        missingAssets.push(p)
       }
     }
-    if (blockedFiles.length > 0) {
+    /** 复制资源到目标目录（按 dedupKey 去重），返回相对路径；不存在或越界返回 null。 */
+    const copyAsset = (src: string, destDir: string, dedupKey: string): string | null => {
+      if (copiedKeys.has(dedupKey)) return null
+      if (!isProjectRegularFile(projectRoot, src) || isDangerousRealFile(src)) {
+        pushMissing(src)
+        return null
+      }
+      const dest = uniquePath(destDir, basename(src))
+      copyFileSync(src, dest, constants.COPYFILE_EXCL)
+      copiedKeys.add(dedupKey)
+      return rel(dest)
+    }
+
+    // AI 解析结果缓存（同一文件仅解析一次）
+    const aiCache = new Map<string, AiParseResult | null>()
+
+    // 3~6. 逐文件复制（导出集合已由 resolveExportFiles 按范围解析）
+    for (const f of exportFiles) {
+      const workingPath = resolveProjectFile(projectRoot, f.relativePath)
+      const final = hasFinalLabel(f)
+      const source = final ? approvedSnapshot(f) : workingPath
+      if (final && !source) throw new Error(`定稿快照缺失或内容已变化，请复核并重新确认：${f.name}`)
+
+      const forPrint = f.labelIds.some((id) => printLabelIds.has(id))
+      if (!source || (!final && !isProjectRegularFile(projectRoot, source)) || isDangerousRealFile(source)) {
+        if (forPrint) blockedFiles.push({ fileId: f.id, name: f.name, relativePath: f.relativePath, colorMode: 'UNKNOWN' })
+        pushMissing(f.relativePath)
+        continue
+      }
+      const dest = uniquePath(mainDir, f.name)
+      copyFileSync(source, dest, constants.COPYFILE_EXCL)
+      if (final && sha256File(dest) !== f.approvedVersion?.sha256) {
+        throw new Error(`定稿快照在导出期间变化：${f.name}`)
+      }
+      copiedFiles.push(rel(dest))
+      deliveredFiles.push(f)
+
+      if (forPrint) {
+        const colorMode = await detectColorMode(dest)
+        if (colorMode !== 'CMYK') {
+          blockedFiles.push({ fileId: f.id, name: f.name, relativePath: f.relativePath, colorMode })
+        }
+      }
+
+      let ai: AiParseResult | null = null
+      if ((options.includeLinkedImages || options.includeFonts || options.includeTable) &&
+          AI_PARSE_EXTS.has(extname(dest).toLowerCase()) && statSync(dest).size <= AI_PARSE_MAX_SIZE) {
+        ai = await parseAiFile(dest, {
+          originalPath: workingPath ?? join(projectRoot, f.relativePath),
+          projectRoot
+        }).catch(() => null)
+        aiCache.set(f.id, ai)
+      }
+
+      // 链接资源（图片 / 其他 / 字体）
+      if (ai) {
+        if (options.includeFonts) {
+          for (const font of ai.fonts) fontReferences.add(font)
+        }
+        for (const asset of ai.linkedAssets) {
+          const src = asset.resolvedPath || asset.path
+          if (asset.type === 'image' && options.includeLinkedImages) {
+            if (asset.exists && src) {
+              const out = copyAsset(src, imagesDir, src)
+              if (out) copiedFiles.push(out)
+            } else {
+              pushMissing(asset.path)
+            }
+          } else if (asset.type === 'other' && options.includeLinkedImages) {
+            if (asset.exists && src) {
+              const out = copyAsset(src, othersDir, src)
+              if (out) copiedFiles.push(out)
+            } else {
+              pushMissing(asset.path)
+            }
+          } else if (asset.type === 'font' && options.includeFonts) {
+            if (asset.exists && src) {
+              const out = copyAsset(src, fontsDir, src)
+              if (out || copiedKeys.has(src)) linkedFontKeys.add(fontKey(basename(src, extname(src))))
+              if (out) copiedFiles.push(out)
+            } else {
+              pushMissing(asset.path)
+            }
+          }
+        }
+      }
+
+      // 版本快照（按文件名分组）
+      if (options.includeVersions) {
+        const versions = store.data.versions.filter((v) => v.fileId === f.id)
+        if (versions.length > 0) {
+          const groupDir = uniqueDir(versionsDir, f.name)
+          ensureDirSync(groupDir)
+          for (const v of versions) {
+            // 快照路径可能是旧数据的绝对路径，先按当前数据目录解析，再限制在 versions 目录内
+            const snapshotAbs = versionSnapshotPath(f, v)
+            if (snapshotAbs && !isDangerousRealFile(snapshotAbs)) {
+              const dest = uniquePath(groupDir, basename(snapshotAbs))
+              copyFileSync(snapshotAbs, dest, constants.COPYFILE_EXCL)
+              copiedFiles.push(rel(dest))
+            } else if (v.snapshotPath) {
+              pushMissing(v.snapshotPath)
+            }
+          }
+        }
+      }
+    }
+
+    if (blockedFiles.length) {
       return {
         success: false,
         targetDir,
@@ -348,240 +460,146 @@ async function runExport(options: ExportOptions): Promise<ExportResult> {
         message: `印刷交付要求全部文件为 CMYK 模式，当前有 ${blockedFiles.length} 个文件不符合`
       }
     }
-  }
+    if (!deliveredFiles.length) throw new Error('没有可导出的普通项目文件')
 
-  const projectRoot = project.rootPath
-  // 每次导出都建独立子目录，避免多次导出互相覆盖，也避免把 targetDir 里已有内容一起打包。
-  // 文件夹名默认按文件标注生成（用户可改），重名时由 uniqueDir 追加 (1) / (2) 后缀。
-  const folderName = defaultExportFolderName(options, exportFiles, project)
-  const exportRoot = uniqueDir(targetDir, folderName)
-  // 非定稿范围时主文件夹改名「导出文件」，避免把非定稿文件叫成定稿
-  const mainDir = join(exportRoot, isFinalScope ? '定稿文件' : '导出文件')
-  const imagesDir = join(exportRoot, '链接图')
-  const fontsDir = join(exportRoot, '字体')
-  const othersDir = join(exportRoot, '其他文件')
-  const versionsDir = join(exportRoot, '版本快照')
-
-  ensureDirSync(exportRoot)
-  // 写入隐藏标记文件：项目扫描看到它就跳过整个导出目录，
-  // 避免导出到项目根下的包被下次扫描当成项目文件重新索引。
-  try {
-    writeFileSync(join(exportRoot, EXPORT_MARKER_NAME), `designfm-export ${project.id}\n`, 'utf8')
-  } catch {
-    /* 标记写入失败不影响本次导出，只是扫描时可能再次索引到导出包 */
-  }
-  ensureDirSync(mainDir)
-  if (options.includeLinkedImages) {
-    ensureDirSync(imagesDir)
-    ensureDirSync(othersDir)
-  }
-  if (options.includeFonts) ensureDirSync(fontsDir)
-  if (options.includeVersions) ensureDirSync(versionsDir)
-
-  // 已复制到目标目录的文件（相对路径），最终作为 ExportResult.exportedFiles 返回
-  const copiedFiles: string[] = []
-  const missingAssets: string[] = []
-  const missingSet = new Set<string>()
-  const copiedKeys = new Set<string>()
-
-  const rel = (p: string): string => relative(exportRoot, p).replace(/\\/g, '/')
-  const pushMissing = (p: string): void => {
-    if (!missingSet.has(p)) {
-      missingSet.add(p)
-      missingAssets.push(p)
-    }
-  }
-  /** 复制资源到目标目录（按 dedupKey 去重），返回相对路径；不存在或越界返回 null。 */
-  const copyAsset = (src: string, destDir: string, dedupKey: string): string | null => {
-    if (copiedKeys.has(dedupKey)) return null
-    if (!existsSync(src)) return null
-    // AI 里的链接资源路径来自文件内容（可能是恶意的绝对路径），只复制项目目录内的真实文件
-    if (!isRealPathInside(projectRoot, src)) {
-      pushMissing(src)
-      return null
-    }
-    copiedKeys.add(dedupKey)
-    const dest = uniquePath(destDir, basename(src))
-    copySync(src, dest)
-    return rel(dest)
-  }
-
-  // AI 解析结果缓存（同一文件仅解析一次）
-  const aiCache = new Map<string, AiParseResult | null>()
-
-  // 3~6. 逐文件复制（导出集合已由 resolveExportFiles 按范围解析）
-  for (const f of exportFiles) {
-    const absPath = resolveProjectFile(projectRoot, f.relativePath)
-    if (!absPath) {
-      pushMissing(f.relativePath)
-      continue
-    }
-
-    // 导出文件本体
-    if (existsSync(absPath)) {
-      const dest = uniquePath(mainDir, f.name)
-      copySync(absPath, dest)
-      copiedFiles.push(rel(dest))
-    } else {
-      pushMissing(absPath)
-    }
-
-    // AI 解析（仅 .ai/.eps/.ps/.pdf 且不超过 64MB；其它类型不读文件内容）
-    let ai: AiParseResult | null = null
-    if (
-      existsSync(absPath) &&
-      AI_PARSE_EXTS.has(extname(absPath).toLowerCase()) &&
-      f.size <= AI_PARSE_MAX_SIZE
-    ) {
-      if (!aiCache.has(f.id)) {
-        aiCache.set(f.id, await parseAiFile(absPath).catch(() => null))
+    if (options.includeFonts && fontReferences.size) {
+      const candidates = new Map<string, string[]>()
+      for (const file of store.data.files) {
+        if (file.projectId !== project.id || file.offline || !FONT_FILE.test(file.name)) continue
+        const key = fontKey(basename(file.name, extname(file.name)))
+        const path = resolveProjectFile(projectRoot, file.relativePath)
+        if (!key || !path || !isProjectRegularFile(projectRoot, path)) continue
+        const matches = candidates.get(key) ?? []
+        matches.push(path)
+        candidates.set(key, matches)
       }
-      ai = aiCache.get(f.id) ?? null
-    }
-
-    // 链接资源（图片 / 其他 / 字体）
-    if (ai) {
-      for (const asset of ai.linkedAssets) {
-        const src = asset.resolvedPath || asset.path
-        if (asset.type === 'image' && options.includeLinkedImages) {
-          if (asset.exists && src) {
-            const out = copyAsset(src, imagesDir, src)
-            if (out) copiedFiles.push(out)
-          } else {
-            pushMissing(asset.path)
-          }
-        } else if (asset.type === 'other' && options.includeLinkedImages) {
-          if (asset.exists && src) {
-            const out = copyAsset(src, othersDir, src)
-            if (out) copiedFiles.push(out)
-          } else {
-            pushMissing(asset.path)
-          }
-        } else if (asset.type === 'font' && options.includeFonts) {
-          if (asset.exists && src) {
-            const out = copyAsset(src, fontsDir, `font:${basename(src)}`)
-            if (out) copiedFiles.push(out)
-          } else {
-            pushMissing(asset.path)
-          }
+      for (const font of fontReferences) {
+        const key = fontKey(font)
+        if (linkedFontKeys.has(key)) continue
+        const matches = candidates.get(key)
+        if (matches?.length === 1) {
+          const path = matches[0]
+          const out = copyAsset(path, fontsDir, path)
+          if (out) copiedFiles.push(out)
+        } else {
+          pushMissing(`字体需人工确认：${font}`)
         }
       }
     }
 
-    // 版本快照（按文件名分组）
-    if (options.includeVersions) {
-      const versions = store.data.versions.filter((v) => v.fileId === f.id)
-      if (versions.length > 0) {
-        const groupDir = uniqueDir(versionsDir, f.name)
-        ensureDirSync(groupDir)
-        for (const v of versions) {
-          // 快照路径可能是旧数据的绝对路径，先按当前数据目录解析，再限制在 versions 目录内
-          const snapshotAbs = v.snapshotPath ? store.resolveDataPath(v.snapshotPath) : ''
-          if (
-            snapshotAbs &&
-            isPathInside(store.getVersionsDir(), snapshotAbs) &&
-            existsSync(snapshotAbs)
-          ) {
-            const dest = uniquePath(groupDir, basename(snapshotAbs))
-            copySync(snapshotAbs, dest)
-            copiedFiles.push(rel(dest))
-          } else if (v.snapshotPath) {
-            pushMissing(v.snapshotPath)
-          }
-        }
-      }
-    }
-  }
+    // 7. 生成清单 xlsx（仅定稿范围用「定稿清单」，其余范围含标注导出统一用「导出清单」）
+    let tablePath: string | undefined
+    if (options.includeTable) {
+      const tableName = isFinalScope ? '定稿清单' : '导出清单'
+      tablePath = uniquePath(exportRoot, `${tableName}.xlsx`)
+      const wb = new ExcelJS.Workbook()
+      const ws = wb.addWorksheet(tableName)
+      ws.columns = [
+        { header: '序号', key: 'no', width: 8 },
+        { header: '文件名', key: 'name', width: 28 },
+        { header: '分类', key: 'category', width: 16 },
+        { header: '标注', key: 'labels', width: 24 },
+        { header: '版本数', key: 'versionCount', width: 10 },
+        { header: '大小(KB)', key: 'sizeKb', width: 12 },
+        { header: '修改时间', key: 'mtime', width: 20 },
+        { header: '相对路径', key: 'relativePath', width: 40 },
+        { header: '链接图数', key: 'imageCount', width: 10 },
+        { header: '字体数', key: 'fontCount', width: 10 }
+      ]
 
-  // 5. 递归扫描项目根目录下的字体文件（排除本次导出的子目录）
-  if (options.includeFonts) {
-    const fontFiles: string[] = []
-    collectFontFiles(projectRoot, fontFiles, exportRoot)
-    for (const p of fontFiles) {
-      const out = copyAsset(p, fontsDir, `font:${basename(p)}`)
-      if (out) copiedFiles.push(out)
-    }
-  }
-
-  // 7. 生成清单 xlsx（仅定稿范围用「定稿清单」，其余范围含标注导出统一用「导出清单」）
-  let tablePath: string | undefined
-  if (options.includeTable) {
-    const tableName = isFinalScope ? '定稿清单' : '导出清单'
-    tablePath = uniquePath(exportRoot, `${tableName}.xlsx`)
-    const wb = new ExcelJS.Workbook()
-    const ws = wb.addWorksheet(tableName)
-    ws.columns = [
-      { header: '序号', key: 'no', width: 8 },
-      { header: '文件名', key: 'name', width: 28 },
-      { header: '分类', key: 'category', width: 16 },
-      { header: '标注', key: 'labels', width: 24 },
-      { header: '版本数', key: 'versionCount', width: 10 },
-      { header: '大小(KB)', key: 'sizeKb', width: 12 },
-      { header: '修改时间', key: 'mtime', width: 20 },
-      { header: '相对路径', key: 'relativePath', width: 40 },
-      { header: '链接图数', key: 'imageCount', width: 10 },
-      { header: '字体数', key: 'fontCount', width: 10 }
-    ]
-
-    exportFiles.forEach((f, idx) => {
-      const ai = aiCache.get(f.id) ?? null
-      // 一个文件可属于多个分类：分类名去重后用「、」连接，没有分类时留空
-      const categoryName = [
-        ...new Set(
-          f.categoryIds
-            .map((id) => store.data.categories.find((c) => c.id === id)?.name)
-            .filter((n): n is string => Boolean(n))
-        )
-      ].join('、')
-      const labelNames = f.labelIds
-        .map((id) => store.data.labels.find((l) => l.id === id)?.name)
-        .filter((n): n is string => Boolean(n))
-        .join('、')
-      ws.addRow({
-        no: idx + 1,
-        name: f.name,
-        category: categoryName,
-        labels: labelNames,
-        versionCount: f.versionCount,
-        sizeKb: Number((f.size / 1024).toFixed(1)),
-        mtime: formatTime(f.mtime),
-        relativePath: f.relativePath,
-        imageCount: ai ? ai.linkedAssets.filter((a) => a.type === 'image').length : 0,
-        fontCount: ai ? ai.linkedAssets.filter((a) => a.type === 'font').length : 0
+      deliveredFiles.forEach((f, idx) => {
+        const ai = aiCache.get(f.id) ?? null
+        // 一个文件可属于多个分类：分类名去重后用「、」连接，没有分类时留空
+        const categoryName = [
+          ...new Set(
+            f.categoryIds
+              .map((id) => store.data.categories.find((c) => c.id === id)?.name)
+              .filter((n): n is string => Boolean(n))
+          )
+        ].join('、')
+        const labelNames = f.labelIds
+          .map((id) => store.data.labels.find((l) => l.id === id)?.name)
+          .filter((n): n is string => Boolean(n))
+          .join('、')
+        ws.addRow({
+          no: idx + 1,
+          name: f.name,
+          category: categoryName,
+          labels: labelNames,
+          versionCount: f.versionCount,
+          sizeKb: Number((f.size / 1024).toFixed(1)),
+          mtime: formatTime(f.mtime),
+          relativePath: f.relativePath,
+          imageCount: ai ? ai.linkedAssets.filter((a) => a.type === 'image').length : 0,
+          fontCount: ai ? ai.linkedAssets.filter((a) => a.type === 'font').length : 0
+        })
       })
-    })
 
-    const headerRow = ws.getRow(1)
-    headerRow.font = { bold: true }
-    headerRow.alignment = { vertical: 'middle' }
+      const headerRow = ws.getRow(1)
+      headerRow.font = { bold: true }
+      headerRow.alignment = { vertical: 'middle' }
 
-    await wb.xlsx.writeFile(tablePath)
-  }
+      await wb.xlsx.writeFile(tablePath)
+    }
 
-  // 8. 打包 zip（失败不影响成功）
-  let zipPath: string | undefined
-  try {
-    // 不在已有文件上静默覆盖：重名时生成 xxx(1).zip
-    zipPath = uniquePath(targetDir, `${basename(exportRoot)}.zip`)
-    await zipDirectory(exportRoot, zipPath)
-  } catch {
-    zipPath = undefined
-  }
+    const items = [...copiedFiles, ...(tablePath ? [rel(tablePath)] : [])]
+    const listing = items.map((path) => path.replace(/[\r\n]/g, ' ')).join('\n')
+    const manifest = join(exportRoot, '交付文件清单.txt')
+    writeFileSync(manifest, `实际交付文件\n${listing}\n\n缺失或待确认项数：${missingAssets.length}\n`, 'utf8')
 
-  // 9. 返回结果
-  return {
-    success: true,
-    targetDir: exportRoot,
-    zipPath,
-    tablePath,
-    exportedFiles: copiedFiles,
-    missingAssets,
-    message: `已导出 ${exportFiles.length} 个文件（范围：${scopeLabel}）`
+    const previewLimit = 45
+    const detail = [
+      ...items.slice(0, previewLimit).map((path) => path.replace(/[\r\n]/g, ' ')),
+      ...(items.length > previewLimit ? [`另有 ${items.length - previewLimit} 项，完整清单随包提供`] : []),
+      ...(missingAssets.length ? [`另有 ${missingAssets.length} 个缺失或待确认的资源`] : []),
+      ...(options.includeFonts ? ['继续前请确认所列字体允许外发。'] : [])
+    ].join('\n')
+    if (!await confirmExport(window, '确认交付文件',
+      `将导出 ${deliveredFiles.length} 个主文件，随附交付清单`, detail, manifest)) {
+      return { success: false, cancelled: true, targetDir, exportedFiles: [], missingAssets: [] }
+    }
+
+    const targetError = validateOutputDir(targetDir)
+    if (targetError || !isUnlinkedPath(staging, 'directory')) {
+      throw new Error(targetError ?? '交付临时目录不可用')
+    }
+    const finalExportDir = uniqueDir(targetDir, folderName)
+    let zipPath: string | undefined
+    const stagedZip = join(staging, '交付.zip')
+    let zipWarning = ''
+    try {
+      await zipDirectory(exportRoot, stagedZip)
+    } catch (err) {
+      zipWarning = `，ZIP 未生成：${err instanceof Error ? err.message : String(err)}`
+    }
+
+    // 用户确认后发布已预览的字节。ZIP 失败时保留完整文件夹并单独提示。
+    renameSync(exportRoot, finalExportDir)
+    if (!zipWarning) {
+      const destination = uniquePath(targetDir, `${basename(finalExportDir)}.zip`)
+      try {
+        renameSync(stagedZip, destination)
+        zipPath = destination
+      } catch (err) {
+        zipWarning = `，ZIP 未发布：${err instanceof Error ? err.message : String(err)}`
+      }
+    }
+    return {
+      success: true,
+      targetDir: finalExportDir,
+      zipPath,
+      tablePath: tablePath ? join(finalExportDir, basename(tablePath)) : undefined,
+      exportedFiles: copiedFiles,
+      missingAssets,
+      message: `已导出 ${deliveredFiles.length} 个主文件（范围：${scopeLabel}）${zipWarning}`
+    }
+  } finally {
+    if (isUnlinkedPath(staging, 'directory')) rmSync(staging, { recursive: true, force: true })
   }
 }
 
 export function registerExportIpc(): void {
-  ipcMain.handle(CH.exportChooseDir, async (e): Promise<IpcResult<string | null>> => {
+  handleIpc(CH.exportChooseDir, async (e): Promise<IpcResult<string | null>> => {
     try {
       const win = BrowserWindow.fromWebContents(e.sender)
       const r = win
@@ -598,11 +616,13 @@ export function registerExportIpc(): void {
     }
   })
 
-  ipcMain.handle(
+  handleIpc(
     CH.exportRun,
-    async (_e, options: ExportOptions): Promise<IpcResult<ExportResult>> => {
+    async (e, options: ExportOptions): Promise<IpcResult<ExportResult>> => {
       try {
-        return { ok: true, data: await runExport(options) }
+        const window = BrowserWindow.fromWebContents(e.sender)
+        if (!window) return { ok: false, error: '窗口不可用' }
+        return { ok: true, data: await runExport(options, window) }
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }

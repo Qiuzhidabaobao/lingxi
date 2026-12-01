@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
 import { useCallback, useEffect, useState } from 'react'
 import {
   Card,
@@ -208,7 +209,8 @@ export default function ProjectManager(): JSX.Element {
       description: values.description?.trim() || undefined
     })
     if (!r.ok || !r.data) {
-      message.error(r.error || '更新项目失败')
+      if (r.error === '已取消操作') message.info(r.error)
+      else message.error(r.error || '更新项目失败')
       return
     }
     message.success('项目已更新')
@@ -248,7 +250,8 @@ export default function ProjectManager(): JSX.Element {
     try {
       const r = await api.projects.remove(target.id, { deleteFiles })
       if (!r.ok) {
-        message.error(r.error || '删除项目失败')
+        if (r.error === '已取消操作') message.info(r.error)
+      else message.error(r.error || '删除项目失败')
         return
       }
       message.success(
@@ -434,7 +437,7 @@ export default function ProjectManager(): JSX.Element {
           {/* 项目目录留空时的行为说明：浅色小字，说明弹窗选择 + 按项目名称建文件夹 */}
           <div style={{ fontSize: 12, color: 'rgba(0, 0, 0, 0.45)', marginTop: -8 }}>
             不填则点击「创建项目」后弹窗选择位置（默认位置），并自动创建以项目名称命名的文件夹；
-            项目文件夹会自动创建「链接图 / 资料 / 设计源文件」三个子文件夹，并放开读写权限（以后直接删除整个项目文件夹不需要提权）
+            项目文件夹会自动创建「链接图 / 资料 / 设计源文件」三个子文件夹
           </div>
         </Form>
       </Card>

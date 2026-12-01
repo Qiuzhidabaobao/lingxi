@@ -1,8 +1,10 @@
+// 2026-12-01 · 0.28.2 隔离报价附件并增加发布前确认。
+import { handleIpc } from '@/util/ipc'
 // 报价单模块 —— 报价单的增删查（持久化到 store）与 Excel 导出。
-import { ipcMain, dialog, BrowserWindow, nativeImage } from 'electron'
+import { dialog, BrowserWindow, nativeImage } from 'electron'
 import { join, extname, basename, dirname, isAbsolute } from 'path'
-import { lstatSync } from 'fs'
-import { copySync, ensureDirSync, existsSync, readFileSync, statSync } from 'fs-extra'
+import { constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, readFileSync } from 'fs-extra'
 import { nanoid } from 'nanoid'
 import ExcelJS from 'exceljs'
 import {
@@ -16,13 +18,21 @@ import {
   type QuotationRow
 } from '@shared/types'
 import { store } from '@/store'
+import { approvedSnapshot, hasFinalLabel } from '@/files/approvedVersion'
+import { sha256File } from '@/util/fileDigest'
+import { isPickedPath } from '@/util/pickedPaths'
+import { confirmExport } from '@/util/exportConfirmation'
 import {
   isDangerousRealFile,
   isPathInside,
+  isProjectRegularFile,
+  isUnlinkedPath,
   isRealPathInside,
   isUncPath,
   isValidFileId,
-  resolveProjectFile
+  resolveProjectFile,
+  validateImportSourceLocation,
+  validateOutputDir
 } from '@/util/security'
 
 /** 主进程可直接用 nativeImage 读取的图片扩展名。 */
@@ -167,31 +177,31 @@ interface QuotationExportContext {
   rowsWithAttachment: Set<string>
 }
 
-/** 解析一条本地链接的绝对路径；url 或信息不完整时返回 null。 */
+function quotationFile(quotation: Quotation, fileId: string | undefined) {
+  return store.data.files.find((file) => file.id === fileId && file.projectId === quotation.projectId)
+}
+
+/** 外部附件必须是普通本地文件，项目内附件始终从报价所属项目解析。 */
 function resolveLinkAbsolutePath(quotation: Quotation, link: QuotationFileLink): string | null {
   if (link.kind === 'file') {
-    if (!link.fileId) return null
-    const file = store.data.files.find((f) => f.id === link.fileId)
-    if (!file || !file.relativePath) return null
+    const file = quotationFile(quotation, link.fileId)
     const root = store.getProjectRoot(quotation.projectId)
-    if (!root) return null
-    // 文件库里的相对路径来自磁盘扫描：必须走安全解析，越界 / 含 .. 时返回 null
-    return resolveProjectFile(root, file.relativePath)
+    if (!file || !root) return null
+    if (hasFinalLabel(file)) return approvedSnapshot(file)
+    const path = resolveProjectFile(root, file.relativePath)
+    return path && isProjectRegularFile(root, path) ? path : null
   }
-  if (link.kind === 'path') {
-    // path 链接必须是绝对路径：相对路径会按主进程 cwd 解析，行为不可控
-    if (!link.value || !isAbsolute(link.value)) return null
-    return link.value
-  }
+  if (link.kind === 'path' && link.value && isAbsolute(link.value) && !isUncPath(link.value) &&
+      !validateImportSourceLocation(link.value) && isUnlinkedPath(link.value, 'file')) return link.value
   return null
 }
 
 /** 附件文件名冲突时按「名称(1).ext」递增（仅针对本次导出的链接之间去重）。 */
 function uniqueAttachmentName(fileName: string, used: Set<string>): string {
-  const safeName = fileName || '未命名文件'
-  const ext = extname(safeName)
-  const base = basename(safeName, ext) || safeName
-  let candidate = safeName
+  const originalExt = extname(fileName)
+  const ext = /^\.[\w-]{1,16}$/.test(originalExt) ? originalExt : ''
+  const base = sanitizeFileNamePart(basename(fileName, originalExt)) || '未命名文件'
+  let candidate = base + ext
   let seq = 1
   while (used.has(candidate.toLowerCase())) {
     candidate = `${base}(${seq})${ext}`
@@ -281,7 +291,12 @@ function addRowThumbnail(
     // 报价单 fileId 来自渲染进程：先过白名单，避免拼出 thumbs 目录之外的路径
     if (!isValidFileId(row.fileId)) return
 
-    const file = store.data.files.find((f) => f.id === row.fileId)
+    const file = quotationFile(quotation, row.fileId)
+    if (!file) return
+    const approval = file.approvedVersion
+    // 工作稿更新后，已确认定稿的表格不沿用可能来自新稿的缓存。
+    const editedSinceApproval = Boolean(approval &&
+      (file.mtime !== approval.sourceMtime || file.size !== approval.size))
 
     // 1) 应用缓存的缩略图：缓存文件名固定为 thumbs/<fileId>.png
     const thumbsDir = store.getThumbsDir()
@@ -292,8 +307,8 @@ function addRowThumbnail(
       const resolved = store.resolveDataPath(file.thumbnailPath)
       if (resolved && isPathInside(thumbsDir, resolved)) cachedPaths.push(resolved)
     }
-    for (const cachedPath of cachedPaths) {
-      if (!existsSync(cachedPath)) continue
+    for (const cachedPath of editedSinceApproval ? [] : cachedPaths) {
+      if (!isProjectRegularFile(store.getDataDir(), cachedPath)) continue
       try {
         const buffer = readFileSync(cachedPath)
         if (buffer.length === 0) continue
@@ -315,8 +330,10 @@ function addRowThumbnail(
     const root = store.getProjectRoot(quotation.projectId)
     if (!root) return
     // 源图路径同样走安全解析，禁止直接 join(root, relativePath)
-    const absPath = resolveProjectFile(root, file.relativePath)
-    if (!absPath || !existsSync(absPath)) return
+    const absPath = editedSinceApproval
+      ? approvedSnapshot(file)
+      : resolveProjectFile(root, file.relativePath)
+    if (!absPath || !isUnlinkedPath(absPath, 'file')) return
 
     const source = nativeImage.createFromPath(absPath)
     if (source.isEmpty()) return
@@ -484,7 +501,7 @@ async function writeQuotationXlsx(
 
 export function registerQuotationIpc(): void {
   // 报价单列表：按项目过滤，最近更新的排在最前
-  ipcMain.handle(
+  handleIpc(
     CH.quotationList,
     async (_e, args: { projectId: string }): Promise<IpcResult<Quotation[]>> => {
       try {
@@ -499,7 +516,7 @@ export function registerQuotationIpc(): void {
   )
 
   // 新建 / 更新报价单：按 id upsert，缺 id 时生成
-  ipcMain.handle(
+  handleIpc(
     CH.quotationSave,
     async (_e, args: { quotation: Quotation }): Promise<IpcResult<Quotation>> => {
       try {
@@ -518,6 +535,31 @@ export function registerQuotationIpc(): void {
         const now = Date.now()
         const id = incoming.id || nanoid()
         const index = store.data.quotations.findIndex((q) => q.id === id)
+        const previous = store.data.quotations[index]
+        if (!store.getProjectRoot(incoming.projectId) ||
+            (previous && previous.projectId !== incoming.projectId)) {
+          return { ok: false, error: '报价单所属项目无效' }
+        }
+        const oldLinks = new Set(previous?.rows?.flatMap((row) =>
+          (row.links ?? []).map((link) => link.kind === 'path' ? link.value : undefined)))
+        const rows = Array.isArray(incoming.rows) ? incoming.rows : []
+        for (const row of rows) {
+          if (!row || typeof row !== 'object') return { ok: false, error: '报价明细无效' }
+          const oldRow = previous?.rows.find((item) => item.id === row.id)
+          if (row.fileId && !quotationFile(incoming, row.fileId) && row.fileId !== oldRow?.fileId) {
+            return { ok: false, error: '报价明细仅能关联本项目文件' }
+          }
+          for (const link of sanitizeRowLinks(row.links) ?? []) {
+            if (link.kind === 'file' && !quotationFile(incoming, link.fileId) &&
+                !oldRow?.links?.some((item) => item.kind === 'file' && item.fileId === link.fileId)) {
+              return { ok: false, error: '报价附件仅能关联本项目文件' }
+            }
+            if (link.kind === 'path' && link.value && !oldLinks.has(link.value) &&
+                !isPickedPath(link.value)) {
+              return { ok: false, error: '本地附件请通过系统文件选择器添加' }
+            }
+          }
+        }
         const createdAt =
           index >= 0 ? (store.data.quotations[index].createdAt ?? now) : now
 
@@ -527,15 +569,13 @@ export function registerQuotationIpc(): void {
           header: { ...headerOf(incoming) },
           // 保存前清洗每行的文件链接：丢弃非法项、补齐 id / label、去重；
           // 旧报价单没有 links 时保持 undefined，保证向后兼容。
-          rows: Array.isArray(incoming.rows)
-            ? incoming.rows.map((row) => {
+          rows: rows.map((row) => {
                 const next: QuotationRow = { ...row }
                 const links = sanitizeRowLinks(row?.links)
                 if (links) next.links = links
                 else delete next.links
                 return next
-              })
-            : [],
+              }),
           createdAt,
           updatedAt: now
         }
@@ -552,7 +592,7 @@ export function registerQuotationIpc(): void {
   )
 
   // 删除报价单
-  ipcMain.handle(
+  handleIpc(
     CH.quotationRemove,
     async (_e, args: { id: string }): Promise<IpcResult<null>> => {
       try {
@@ -565,10 +605,12 @@ export function registerQuotationIpc(): void {
     }
   )
 
+  const activeQuotationExports = new Set<string>()
+
   // 导出报价单为 xlsx（用户取消时 data 为 null）
   // 参数兼容旧版字符串 id；includeLinks 为 true 时把行上的本地文件链接复制到同目录的
   // 「<Excel 名>-附件」文件夹，并在第 9 列「附件」给出可点击的超链接。
-  ipcMain.handle(
+  handleIpc(
     CH.quotationExport,
     async (
       e,
@@ -583,135 +625,142 @@ export function registerQuotationIpc(): void {
 
         const header = headerOf(quotation)
         const win = BrowserWindow.fromWebContents(e.sender)
+        if (!win) return { ok: false, error: '窗口不可用' }
         // projectName 来自渲染进程：清洗掉路径分隔符 / 非法字符，避免影响默认保存目录
         const defaultName = sanitizeFileNamePart(header.projectName) || '报价单'
         const saveOptions: Electron.SaveDialogOptions = {
           defaultPath: `${defaultName}-报价单.xlsx`,
           filters: [{ name: 'Excel', extensions: ['xlsx'] }]
         }
-        const result = win
-          ? await dialog.showSaveDialog(win, saveOptions)
-          : await dialog.showSaveDialog(saveOptions)
+        const result = await dialog.showSaveDialog(win, saveOptions)
         if (result.canceled || !result.filePath) return { ok: true, data: null }
         const xlsxPath = result.filePath
-
-        const rows = Array.isArray(quotation.rows) ? quotation.rows : []
-
-        // 预清洗每行 links，并生成第 9 列的展示文本：
-        // file 用文件库文件名、path 用 basename、url 用链接本身，多选用「、」连接。
-        const rowLinks = new Map<string, QuotationFileLink[]>()
-        const linkTextByRow = new Map<string, string>()
-        for (const row of rows) {
-          const links = sanitizeRowLinks(row.links) ?? []
-          rowLinks.set(row.id, links)
-          if (links.length === 0) continue
-          const labels = links.map((link): string => {
-            if (link.kind === 'file') {
-              const file = store.data.files.find((f) => f.id === link.fileId)
-              return file?.name || link.label || '未命名文件'
-            }
-            if (link.kind === 'path') {
-              return (link.value ? basename(link.value) : '') || link.label || '未命名文件'
-            }
-            return link.value || link.label || '未命名链接'
-          })
-          linkTextByRow.set(row.id, labels.join('、'))
+        const parent = dirname(xlsxPath)
+        if (extname(xlsxPath).toLowerCase() !== '.xlsx') {
+          return { ok: false, error: '请选择 .xlsx 文件名' }
+        }
+        const dirError = validateOutputDir(parent)
+        if (dirError) return { ok: false, error: dirError }
+        const existing = lstatSync(xlsxPath, { throwIfNoEntry: false })
+        if (existing && !isUnlinkedPath(xlsxPath, 'file')) {
+          return { ok: false, error: 'Excel 目标包含链接或不是普通文件' }
         }
 
-        const hasLocalLinks = rows.some((row) =>
-          (rowLinks.get(row.id) ?? []).some(
-            (link) => link.kind === 'file' || link.kind === 'path'
-          )
-        )
-
-        let attachmentDir: string | undefined
-        const attachments: string[] = []
-        const missing: string[] = []
-        const rowsWithAttachment = new Set<string>()
-
-        // 只有显式要求导出链接、且确实存在本地文件链接时才创建附件目录
-        if (options.includeLinks === true && hasLocalLinks) {
-          const targetDir = join(dirname(xlsxPath), `${basename(xlsxPath, '.xlsx')}-附件`)
-          attachmentDir = targetDir
-          ensureDirSync(targetDir)
-
-          const copiedAbsPaths = new Set<string>()
+        const lockKey = process.platform === 'win32' ? xlsxPath.toLowerCase() : xlsxPath
+        if (activeQuotationExports.has(lockKey)) {
+          return { ok: false, error: '该文件已有一个导出任务正在进行' }
+        }
+        activeQuotationExports.add(lockKey)
+        let staging: string | undefined
+        let publishedAttachments: string | undefined
+        try {
+          staging = mkdtempSync(join(parent, '.lingxi-quotation-'))
+          const stagedXlsx = join(staging, '报价单.xlsx')
+          const stagedAttachments = join(staging, '附件')
+          const linkTextByRow = new Map<string, string>()
+          const rowsWithAttachment = new Set<string>()
+          const attachments: string[] = []
+          const missing: string[] = []
+          const copied = new Map<string, string>()
           const usedNames = new Set<string>()
+          const preview: string[] = []
+          const rows = Array.isArray(quotation.rows) ? quotation.rows : []
+
           rows.forEach((row, index) => {
-            const links = rowLinks.get(row.id) ?? []
+            const links = sanitizeRowLinks(row.links) ?? []
+            const labels: string[] = []
             for (const link of links) {
-              // url 只参与 Excel 列展示，不复制、不算 missing
-              if (link.kind === 'url') continue
-
-              const file =
-                link.kind === 'file'
-                  ? store.data.files.find((f) => f.id === link.fileId)
-                  : undefined
-              const displayName =
-                link.kind === 'file'
-                  ? file?.name || link.label || link.fileId || '未命名文件'
-                  : (link.value ? basename(link.value) : '') || link.label || '未命名文件'
-
-              const absPath = resolveLinkAbsolutePath(quotation, link)
-              // path 链接来自历史数据 / 渲染进程：导出前拒绝网络路径，
-              // 避免主进程对 UNC 做 stat / copy 时触发 SMB 出站
-              if (link.kind === 'path' && absPath && isUncPath(absPath)) {
-                missing.push(`行 ${index + 1} - 不支持网络路径：${displayName}`)
+              if (link.kind === 'url') {
+                if (link.value) labels.push(link.value)
                 continue
               }
-              let isFile = false
-              if (absPath) {
-                try {
-                  isFile = existsSync(absPath) && statSync(absPath).isFile()
-                } catch {
-                  isFile = false
-                }
-              }
-              if (!absPath || !isFile) {
-                missing.push(`行 ${index + 1} - 未找到：${displayName}`)
+              const file = link.kind === 'file' ? quotationFile(quotation, link.fileId) : undefined
+              const display = link.kind === 'file'
+                ? file?.name || '无效的项目附件'
+                : basename(link.value ?? '') || '未命名附件'
+              if (!options.includeLinks) {
+                labels.push(display)
                 continue
               }
-              // 本地文件链接不允许导出可执行 / 脚本类型（含符号链接指向的目标）
-              if (link.kind === 'path' && isDangerousRealFile(absPath)) {
-                missing.push(`行 ${index + 1} - 不能导出可执行文件：${displayName}`)
+              const path = resolveLinkAbsolutePath(quotation, link)
+              if (!path || isDangerousRealFile(path)) {
+                missing.push(`行 ${index + 1} - 路径、项目归属或定稿版本不可用：${display}`)
                 continue
               }
-
-              // 同一绝对路径只复制一次（Windows 路径大小写不敏感）
-              const dedupeKey =
-                process.platform === 'win32' ? absPath.toLowerCase() : absPath
-              if (copiedAbsPaths.has(dedupeKey)) {
+              const key = process.platform === 'win32' ? path.toLowerCase() : path
+              const previousName = copied.get(key)
+              if (previousName) {
+                labels.push(previousName)
                 rowsWithAttachment.add(row.id)
                 continue
               }
 
-              const fileName = uniqueAttachmentName(basename(absPath), usedNames)
+              const name = uniqueAttachmentName(display, usedNames)
+              if (!existsSync(stagedAttachments)) mkdirSync(stagedAttachments)
+              const stagedFile = join(stagedAttachments, name)
               try {
-                copySync(absPath, join(targetDir, fileName))
-                copiedAbsPaths.add(dedupeKey)
-                attachments.push(fileName)
+                copyFileSync(path, stagedFile, constants.COPYFILE_EXCL)
+                if (file?.approvedVersion && hasFinalLabel(file) &&
+                    sha256File(stagedFile) !== file.approvedVersion.sha256) {
+                  throw new Error('定稿内容已变化')
+                }
+                copied.set(key, name)
+                attachments.push(name)
+                preview.push(link.kind === 'path' ? `${name}（${path}）` : name)
+                labels.push(name)
                 rowsWithAttachment.add(row.id)
               } catch {
-                missing.push(`行 ${index + 1} - 复制失败：${displayName}`)
+                rmSync(stagedFile, { force: true })
+                missing.push(`行 ${index + 1} - 复制或校验失败：${display}`)
               }
             }
+            if (labels.length) linkTextByRow.set(row.id, labels.join('、'))
           })
-        }
 
-        await writeQuotationXlsx(quotation, xlsxPath, {
-          attachmentDir,
-          linkTextByRow,
-          rowsWithAttachment
-        })
-
-        return {
-          ok: true,
-          data: {
-            path: xlsxPath,
-            attachmentDir,
-            attachments,
-            missing
+          if (options.includeLinks && (preview.length || missing.length)) {
+            const cleanLine = (line: string): string => line.replace(/[\r\n]/g, ' ')
+            const manifest = join(staging, '报价附件预览.txt')
+            writeFileSync(manifest, [
+              '实际附件', ...preview, '', '未纳入', ...missing
+            ].map(cleanLine).join('\n'), 'utf8')
+            const detail = [...preview.slice(0, 20), ...missing.slice(0, 5)].map(cleanLine).join('\n')
+            if (!await confirmExport(win, '确认报价附件',
+              `将导出 ${attachments.length} 个附件，${missing.length} 项未纳入`, detail, manifest)) {
+              return { ok: true, data: null }
+            }
           }
+
+          const attachmentBase = `${basename(xlsxPath, extname(xlsxPath))}-附件`
+          let attachmentDir: string | undefined
+          if (attachments.length) {
+            attachmentDir = join(parent, attachmentBase)
+            for (let suffix = 1; lstatSync(attachmentDir, { throwIfNoEntry: false }); suffix++) {
+              attachmentDir = join(parent, `${attachmentBase}(${suffix})`)
+            }
+          }
+          await writeQuotationXlsx(quotation, stagedXlsx, { attachmentDir, linkTextByRow, rowsWithAttachment })
+
+          if (!isUnlinkedPath(parent, 'directory') || !isUnlinkedPath(staging, 'directory') ||
+              (lstatSync(xlsxPath, { throwIfNoEntry: false }) && !isUnlinkedPath(xlsxPath, 'file'))) {
+            throw new Error('导出目录或 Excel 目标发生变化，请重新选择')
+          }
+          if (attachmentDir) {
+            if (lstatSync(attachmentDir, { throwIfNoEntry: false })) {
+              throw new Error('附件目录已出现同名项目，请重试')
+            }
+            renameSync(stagedAttachments, attachmentDir)
+            publishedAttachments = attachmentDir
+          }
+          renameSync(stagedXlsx, xlsxPath)
+          return { ok: true, data: { path: xlsxPath, attachmentDir, attachments, missing } }
+        } catch (err) {
+          if (publishedAttachments && isUnlinkedPath(publishedAttachments, 'directory')) {
+            rmSync(publishedAttachments, { recursive: true, force: true })
+          }
+          throw err
+        } finally {
+          activeQuotationExports.delete(lockKey)
+          if (staging && isUnlinkedPath(staging, 'directory')) rmSync(staging, { recursive: true, force: true })
         }
       } catch (err) {
         return { ok: false, error: failMessage(err, '导出报价单失败') }

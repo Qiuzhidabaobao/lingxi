@@ -1,7 +1,8 @@
+// 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
+import { handleIpc } from '@/util/ipc'
 // 汇总文件夹（虚拟文件夹）的 IPC 实现。
 // 只维护 store.data.groups 里的文件 id 列表，绝不移动 / 复制磁盘上的源文件；
 // 文件被删除后，列表接口会在返回前把失效 id 清洗掉（只读，不因此写盘）。
-import { ipcMain } from 'electron'
 import { nanoid } from 'nanoid'
 import { CH, type FileGroup } from '@shared/types'
 import { store } from '@/store'
@@ -72,7 +73,7 @@ function findGroup(id: unknown): FileGroup | undefined {
 
 export function registerGroupsIpc(): void {
   // 列表：按项目过滤；返回前清洗 fileIds（只读，不写盘）；按 updatedAt 倒序。
-  ipcMain.handle(CH.groupList, async (_e, args: { projectId?: string }) => {
+  handleIpc(CH.groupList, async (_e, args: { projectId?: string }) => {
     try {
       const projectId = args?.projectId
       if (!projectId) return fail('缺少项目参数')
@@ -88,7 +89,7 @@ export function registerGroupsIpc(): void {
   })
 
   // 新建：名称必填 / 同项目不重名；fileIds 清洗 + 去重；note 可选。
-  ipcMain.handle(
+  handleIpc(
     CH.groupCreate,
     async (
       _e,
@@ -125,7 +126,7 @@ export function registerGroupsIpc(): void {
   )
 
   // 修改：支持 name（空 / 重名校验，重名时排除自身）与 note。
-  ipcMain.handle(
+  handleIpc(
     CH.groupUpdate,
     async (_e, args: { id?: string; patch?: { name?: string; note?: string } }) => {
       try {
@@ -164,7 +165,7 @@ export function registerGroupsIpc(): void {
   )
 
   // 删除：只删文件夹本身，不动文件记录与磁盘文件。
-  ipcMain.handle(CH.groupRemove, async (_e, args: { id?: string }) => {
+  handleIpc(CH.groupRemove, async (_e, args: { id?: string }) => {
     try {
       const id = args?.id
       if (!findGroup(id)) return fail('文件夹不存在')
@@ -177,7 +178,7 @@ export function registerGroupsIpc(): void {
   })
 
   // 整体替换：清洗 + 去重后覆盖 fileIds。
-  ipcMain.handle(
+  handleIpc(
     CH.groupSetFiles,
     async (_e, args: { id?: string; fileIds?: string[] }) => {
       try {
@@ -194,7 +195,7 @@ export function registerGroupsIpc(): void {
   )
 
   // 追加：保持原有顺序，新文件按传入顺序追加，已存在的 id 不重复添加。
-  ipcMain.handle(
+  handleIpc(
     CH.groupAddFiles,
     async (_e, args: { id?: string; fileIds?: string[] }) => {
       try {
@@ -217,7 +218,7 @@ export function registerGroupsIpc(): void {
   )
 
   // 移出单个文件（文件不在文件夹里时视为成功，保持幂等）。
-  ipcMain.handle(
+  handleIpc(
     CH.groupRemoveFile,
     async (_e, args: { id?: string; fileId?: string }) => {
       try {

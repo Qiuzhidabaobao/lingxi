@@ -1,7 +1,8 @@
-import { BrowserWindow, dialog, ipcMain } from 'electron'
-import { isAbsolute, join, relative, resolve } from 'path'
-import { rmdirSync } from 'fs'
-import { copy, ensureDir, ensureDirSync, existsSync, remove } from 'fs-extra'
+// 2026-12-01 · 0.28.2 保护迁移数据与历史备份。
+import { handleIpc } from '@/util/ipc'
+import { BrowserWindow, dialog } from 'electron'
+import { join, resolve } from 'path'
+import { constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync } from 'fs'
 import { CH } from '@shared/types'
 import type { IpcResult, StorageInfo } from '@shared/types'
 import {
@@ -11,12 +12,15 @@ import {
   setConfiguredDataDir
 } from '@/config'
 import { store } from '@/store'
-import { initLogger, logInfo, logWarn } from '@/util/logger'
-import { isPathInside, validateOutputDir } from '@/util/security'
+import { flushLogQueueSync, initLogger, logInfo } from '@/util/logger'
+import { isPathInside, isUnlinkedPath, validateOutputDir } from '@/util/security'
+import { sha256File } from '@/util/fileDigest'
 
 /** 需要随数据目录一起迁移的条目（相对于数据目录的路径）。 */
 const MIGRATION_ENTRIES = [
   'db.json',
+  'db.json.bak',
+  'branding',
   'thumbs',
   'versions',
   'logs',
@@ -53,62 +57,54 @@ function samePath(a: string, b: string): boolean {
   }
 }
 
-/** child 是否位于 parent 目录内部（用于拦截把数据目录迁移到自身子目录）。 */
-function isInside(parent: string, child: string): boolean {
-  try {
-    const rel = relative(resolve(parent), resolve(child))
-    return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel)
-  } catch {
-    return false
+/** 逐项校验普通文件和目录。复制到临时区后逐文件核对 SHA-256。 */
+function copyVerified(source: string, target: string): void {
+  const stat = lstatSync(source)
+  if (stat.isDirectory() && isUnlinkedPath(source, 'directory')) {
+    mkdirSync(target)
+    for (const entry of readdirSync(source)) copyVerified(join(source, entry), join(target, entry))
+    return
   }
+  if (!isUnlinkedPath(source, 'file')) throw new Error(`数据包含链接或特殊文件：${source}`)
+  copyFileSync(source, target, constants.COPYFILE_EXCL)
+  if (sha256File(source) !== sha256File(target)) throw new Error(`数据复制校验失败：${source}`)
 }
 
-/**
- * 把旧数据目录中的 db.json、thumbs、versions、logs（存在才处理）复制到新目录。
- * 不存在或为空的新目录同样可用；任一条目复制失败即抛出，调用方据此放弃切换。
- */
-async function migrateData(fromDir: string, toDir: string): Promise<void> {
-  await ensureDir(toDir)
-  for (const name of MIGRATION_ENTRIES) {
-    const src = join(fromDir, name)
-    if (!existsSync(src)) continue
-    try {
-      await copy(src, join(toDir, name), { overwrite: true, errorOnExist: false })
-    } catch (err) {
-      throw new Error(`${name} 复制失败：${errorMessage(err)}`)
-    }
-  }
-}
-
-/**
- * 迁移并成功切换后清理旧数据目录：删除已经复制到新目录的条目
- * （db.json / thumbs / versions / logs），旧目录变空时一并删掉。
- * 清理失败不影响切换结果（新目录数据完整），只写日志。
- */
-async function cleanupOldData(fromDir: string): Promise<void> {
-  const removed: string[] = []
-  for (const name of MIGRATION_ENTRIES) {
-    const src = join(fromDir, name)
-    if (!existsSync(src)) continue
-    try {
-      await remove(src)
-      removed.push(name)
-    } catch (err) {
-      logWarn('清理旧数据失败', { path: src, error: errorMessage(err) })
-    }
+/** 目标必须为空。校验完成再放到正式位置，所有原数据均继续留作恢复副本。 */
+function stageMigration(current: string, target: string): () => void {
+  if (!isUnlinkedPath(current, 'directory')) throw new Error('原数据目录不可用或包含目录联接')
+  if (readdirSync(target).length) throw new Error('目标目录已有文件，请选择空目录')
+  const staging = mkdtempSync(join(target, '.lingxi-migrate-'))
+  const published: string[] = []
+  const undo = (): void => {
+    for (const path of published) rmSync(path, { recursive: true, force: true })
   }
   try {
-    // 只删空目录：旧位置若还有用户自己放的文件则保留
-    rmdirSync(fromDir)
-  } catch {
-    /* 目录非空或不存在：忽略 */
+    for (const name of MIGRATION_ENTRIES) {
+      const source = join(current, name)
+      if (lstatSync(source, { throwIfNoEntry: false })) copyVerified(source, join(staging, name))
+    }
+    const db: unknown = JSON.parse(readFileSync(join(staging, 'db.json'), 'utf8'))
+    if (!db || typeof db !== 'object' || Array.isArray(db)) throw new Error('原数据库格式无效')
+    if (readdirSync(target).length !== 1) throw new Error('目标目录发生变化，请重新选择空目录')
+    for (const name of readdirSync(staging)) {
+      const destination = join(target, name)
+      if (lstatSync(destination, { throwIfNoEntry: false })) throw new Error('目标目录发生变化')
+      renameSync(join(staging, name), destination)
+      published.push(destination)
+    }
+    return undo
+  } catch (err) {
+    undo()
+    throw err
+  } finally {
+    rmSync(staging, { recursive: true, force: true })
   }
-  logInfo('已清理旧数据目录', { dir: fromDir, removed })
 }
 
 /** 注册存储位置相关 IPC：查询 / 选择目录 / 迁移切换。 */
 export function registerStorageIpc(): void {
-  ipcMain.handle(CH.appGetStorage, async (): Promise<IpcResult<StorageInfo>> => {
+  handleIpc(CH.appGetStorage, async (): Promise<IpcResult<StorageInfo>> => {
     try {
       return ok(currentStorageInfo())
     } catch (err) {
@@ -116,7 +112,7 @@ export function registerStorageIpc(): void {
     }
   })
 
-  ipcMain.handle(
+  handleIpc(
     CH.appChooseStorage,
     async (e): Promise<IpcResult<string | null>> => {
       try {
@@ -139,7 +135,7 @@ export function registerStorageIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.appSetStorage,
     async (_e, args: { dir?: string }): Promise<IpcResult<StorageInfo>> => {
       try {
@@ -155,10 +151,7 @@ export function registerStorageIpc(): void {
         }
         const dirError = validateOutputDir(target)
         if (dirError) return fail(dirError)
-        // 目标目录已经有一份数据时不切换，避免覆盖 / 混合另一份 db.json
-        if (existsSync(join(target, 'db.json'))) {
-          return fail('目标目录已有数据（db.json），请选择空目录')
-        }
+        if (readdirSync(target).length) return fail('目标目录已有文件，请选择空目录')
         // 数据目录不能与任何项目目录互相包含，避免覆盖项目文件
         for (const p of store.data.projects) {
           const root = (p.rootPath ?? '').trim()
@@ -167,51 +160,38 @@ export function registerStorageIpc(): void {
             return fail('存储位置不能与项目目录重叠')
           }
         }
-        if (isInside(current, target)) {
-          return fail('不能选择当前数据目录的子目录')
+        if (isPathInside(current, target) || isPathInside(target, current)) {
+          return fail('不能选择当前数据目录的上级或子目录')
         }
-        // 当前目录位于目标内部时同样不允许，避免数据目录嵌套后复制 / 清理关系混乱
-        if (isInside(target, current)) {
-          return fail('不能选择当前数据目录的上级目录')
-        }
+        dialogPickedStorageDir = null
 
-        // 目标目录可能还不存在，先创建；创建失败不切换指针
-        ensureDirSync(target)
-
-        // 迁移前先把旧目录内的绝对路径转成相对路径，并把防抖中的修改落盘
-        await store.relativizeStoredPaths()
+        // 其他主进程请求已由 IPC 层暂停。先完整落盘，再复制和核对。
+        store.relativizeStoredPaths()
+        store.save()
         await store.flush()
+        flushLogQueueSync()
 
-        // 先迁移数据，迁移全部成功后才切换指针
-        try {
-          await migrateData(current, target)
-        } catch (err) {
-          return fail(`迁移数据失败，存储位置未切换：${errorMessage(err)}`)
-        }
-
+        const targetError = validateOutputDir(target)
+        if (targetError) return fail(targetError)
+        const undo = stageMigration(current, target)
         setConfiguredDataDir(target)
-        // 指针写入是静默失败（不抛异常），这里回读校验，避免「提示成功但实际没切」
         if (!samePath(getConfiguredDataDir(), target)) {
-          setConfiguredDataDir(current)
-          return fail('保存存储位置配置失败，存储位置未切换')
+          undo()
+          return fail('保存存储位置配置失败，已保留原数据')
         }
         try {
-          // 从新目录重新加载 db.json
           store.reload()
+          if (store.loadWarning) throw new Error(store.loadWarning)
         } catch (err) {
-          // 新目录加载失败：回滚指针并恢复原目录，避免半切换状态
           setConfiguredDataDir(current)
-          try {
+          if (samePath(getConfiguredDataDir(), current)) {
             store.reload()
-          } catch {
-            /* 回滚也失败时保持现状，错误照常返回 */
+            undo()
           }
-          return fail(`切换存储位置失败，已保留原目录：${errorMessage(err)}`)
+          return fail(`加载新库失败，原数据仍在原目录：${errorMessage(err)}`)
         }
         initLogger()
         logInfo('存储位置已切换', { from: current, to: target })
-        // 切换成功后再清理旧位置：数据已完整复制到新目录，旧文件不再需要
-        await cleanupOldData(current)
         return ok(currentStorageInfo())
       } catch (err) {
         return fail(`切换存储位置失败：${errorMessage(err)}`)

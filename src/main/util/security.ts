@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.28.2 在文件访问入口校验具名路径与真实边界。
 import { existsSync, lstatSync, realpathSync, statSync } from 'fs'
 
 /** Windows 下 Junction 只有 realpathSync.native 才能正确展开；其它平台等价。 */
@@ -14,8 +15,7 @@ export function isUncPath(raw: string): boolean {
   const normalized = (raw ?? '').trim().replace(/\\/g, '/')
   return normalized.startsWith('//')
 }
-import type { Stats } from 'fs'
-import { dirname, extname, isAbsolute, parse, relative, resolve } from 'path'
+import { dirname, extname, isAbsolute, parse, relative, resolve, sep } from 'path'
 import { app } from 'electron'
 import { getAppRootDir, getConfiguredDataDir } from '@/config'
 
@@ -102,7 +102,7 @@ export function isValidFileId(id: unknown): id is string {
 export function isPathInside(parent: string, child: string): boolean {
   try {
     const rel = relative(resolve(parent), resolve(child))
-    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+    return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
   } catch {
     return false
   }
@@ -115,6 +115,21 @@ export function isRealPathInside(parent: string, target: string): boolean {
   } catch {
     return false
   }
+}
+
+/** 验证现有路径没有经过符号链接或目录联接，并且目标是所需类型。 */
+export function isUnlinkedPath(target: string, type: 'file' | 'directory'): boolean {
+  try {
+    const stat = lstatSync(target)
+    return (type === 'file' ? stat.isFile() : stat.isDirectory()) &&
+      !stat.isSymbolicLink() && normPath(realpathNative(target)) === normPath(target)
+  } catch {
+    return false
+  }
+}
+
+export function isProjectRegularFile(root: string, target: string): boolean {
+  return isPathInside(root, target) && isUnlinkedPath(target, 'file')
 }
 
 /** 平台相关的大小写归一化。 */
@@ -156,7 +171,7 @@ function systemDirs(): Array<{ label: string; dir: string }> {
 }
 
 /** 允许作为“项目根”的目录才有必要继续判断；这里返回错误文案，null 表示通过。 */
-export function validateProjectRoot(raw: string): string | null {
+export function validateProjectRoot(raw: string, allowNewFolder = false): string | null {
   const input = (raw ?? '').trim()
   if (!input) return '项目目录不能为空'
   if (!isAbsolute(input)) return '项目目录必须是绝对路径'
@@ -167,23 +182,13 @@ export function validateProjectRoot(raw: string): string | null {
     return '项目目录不合法'
   }
   if (abs === parse(abs).root) return '不能把磁盘根目录作为项目目录'
-  let st: Stats
   try {
-    st = statSync(abs)
-  } catch {
-    return '项目目录不存在'
-  }
-  if (!st.isDirectory()) return '项目目录不是文件夹'
-  // 目录联接 / 符号链接可能把项目指向系统目录或用户主目录：
-  // 删除项目时会顺着链接删掉链接目标，必须在入口拒绝。
-  try {
-    if (lstatSync(abs).isSymbolicLink()) {
-      return '项目目录不能是符号链接 / 目录联接，请选择真实文件夹'
+    const st = lstatSync(abs, { throwIfNoEntry: false })
+    if (!st && (!allowNewFolder || !isUnlinkedPath(dirname(abs), 'directory'))) {
+      return '项目目录不存在或上层目录不可用'
     }
-    // 路径中间任意一段是链接时，realpath 会与输入路径不同；一并拒绝，
-    // 避免用 C:\Temp\link\project 绕过系统目录 / 用户目录黑名单。
-    if (normPath(realpathNative(abs)) !== normPath(abs)) {
-      return '项目目录路径包含符号链接 / 目录联接，请选择真实文件夹'
+    if (st && !isUnlinkedPath(abs, 'directory')) {
+      return '项目目录必须是普通目录，不能包含符号链接或目录联接'
     }
   } catch {
     return '项目目录不可访问'

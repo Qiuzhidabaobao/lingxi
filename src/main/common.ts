@@ -1,4 +1,6 @@
-import { ipcMain, dialog, BrowserWindow, app, shell, nativeImage } from 'electron'
+// 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
+import { handleIpc } from '@/util/ipc'
+import { dialog, BrowserWindow, app, shell, nativeImage } from 'electron'
 import { dirname, join, resolve } from 'path'
 import { lstatSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs'
 import { ensureDirSync, removeSync } from 'fs-extra'
@@ -62,7 +64,7 @@ function errorDetail(err: unknown, fallback: string): string {
 }
 
 export function registerCommonIpc(): void {
-  ipcMain.handle(
+  handleIpc(
     CH.dialogOpenFolder,
     async (e): Promise<IpcResult<string | null>> => {
       try {
@@ -78,7 +80,7 @@ export function registerCommonIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.dialogOpenFile,
     async (e, filters?: Electron.FileFilter[]): Promise<IpcResult<string | null>> => {
       try {
@@ -95,7 +97,7 @@ export function registerCommonIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.appPaths,
     async (): Promise<IpcResult<{ userData: string; dataDir: string }>> => ({
       ok: true,
@@ -107,7 +109,7 @@ export function registerCommonIpc(): void {
   )
 
   // 设置「关于」页的运行时信息：版本号与运行环境实时读取，其余取共享常量
-  ipcMain.handle(CH.appAbout, async (): Promise<IpcResult<AppAboutInfo>> => {
+  handleIpc(CH.appAbout, async (): Promise<IpcResult<AppAboutInfo>> => {
     try {
       return {
         ok: true,
@@ -126,7 +128,7 @@ export function registerCommonIpc(): void {
     }
   })
 
-  ipcMain.handle(CH.appOpenLogs, async (): Promise<IpcResult<null>> => {
+  handleIpc(CH.appOpenLogs, async (): Promise<IpcResult<null>> => {
     try {
       // 先确保日志目录存在，避免用户首次打开时目录还不存在
       initLogger()
@@ -139,7 +141,7 @@ export function registerCommonIpc(): void {
     }
   })
 
-  ipcMain.handle(
+  handleIpc(
     CH.appOpenPath,
     async (_e, p: string): Promise<IpcResult<string>> => {
       try {
@@ -156,7 +158,7 @@ export function registerCommonIpc(): void {
 
   // 读取软件级「我的 LOGO」：固定读取 <数据目录>/branding/my-logo.png
   // 不再按 settings.myLogoPath 任意解析路径，避免被篡改的 db.json 指向其它文件
-  ipcMain.handle(
+  handleIpc(
     CH.appGetMyLogo,
     async (): Promise<IpcResult<{ dataUrl: string } | null>> => {
       try {
@@ -173,7 +175,7 @@ export function registerCommonIpc(): void {
   )
 
   // 上传软件级「我的 LOGO」：路径只能来自主进程对话框，不接受渲染进程传参
-  ipcMain.handle(
+  handleIpc(
     CH.appUploadMyLogo,
     async (e): Promise<IpcResult<{ dataUrl: string } | null>> => {
       try {
@@ -228,7 +230,7 @@ export function registerCommonIpc(): void {
   )
 
   // 清除软件级「我的 LOGO」：删除文件并清空设置
-  ipcMain.handle(CH.appClearMyLogo, async (): Promise<IpcResult<null>> => {
+  handleIpc(CH.appClearMyLogo, async (): Promise<IpcResult<null>> => {
     try {
       removeSync(myLogoAbsPath())
       store.data.settings = { ...store.data.settings, myLogoPath: undefined }

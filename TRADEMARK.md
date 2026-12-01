@@ -8,8 +8,6 @@
 
 以下内容**不随** Apache-2.0 授权，版权与商标权利仍归版权人所有：
 
-版权人 / 品牌持有人：**秋栀大宝宝（Qiuzhidabaobao）**。
-
 - 软件名称：**灵析管理 / Lingxi Manager**；
 - 项目 Logo、应用图标（含 `build/icon.ico`、`build/icon.icns` 等打包图标及 README 中的品牌图形）；
 - 与该项目来源、出处相关的品牌标识性表达。
