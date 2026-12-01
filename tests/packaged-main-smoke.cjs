@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.29.0 验证安装包内置客户对账入口。
 const assert = require('node:assert/strict')
 const { EventEmitter } = require('node:events')
 const fs = require('node:fs')
@@ -78,7 +79,9 @@ async function boot() {
   const result = await preloadAPI.invoke('app:about')
   const listing = await preloadAPI.invoke('projects:list')
   assert.equal(result.ok, true)
-  assert.equal(result.data.version, '0.28.3')
+  assert.equal(result.data.version, '0.29.0')
+  assert.deepEqual(await preloadAPI.invoke('accounting:list'),
+    { ok: true, data: { customers: [], orders: [] } })
   assert.deepEqual(listing, { ok: true, data: [] })
   assert.ok(ipc.size > 50)
   assert.equal(mainWindow.webContents.mainFrame.url.startsWith('file:'), true)

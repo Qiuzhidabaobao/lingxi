@@ -1,8 +1,5 @@
 allowBuilds:
   electron: true
-  # electron-winstaller 只服务 Squirrel 目标，本项目用 NSIS / portable，不需要执行其安装脚本。
-  # 0.28.2 这里留了占位文本，会让 pnpm 11 每次 install/run 都以 ERR_PNPM_IGNORED_BUILDS 退出。
-  electron-winstaller: false
   esbuild: true
 overrides:
   tar: ^7.5.8

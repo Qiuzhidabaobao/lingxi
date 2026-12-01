@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.29.0 增加客户对账的类型化接口。
 // 2026-12-01 · 0.28.2 补充 0.28.2 版本确认和导出信息。
 // 渲染进程的类型化 IPC 客户端。
 // 子代理的功能组件统一通过 window.api / 本文件调用主进程，不要自行拼通道字符串。
@@ -40,6 +41,11 @@ import {
   type ExternalImportResult,
   type AppAboutInfo
 } from '@shared/types'
+
+import type {
+  AccountingData, CustomerOrder, CustomerStatement, OrderLineUpdate,
+  QuoteConfirmation, ReceiptInput, StatementQuery
+} from '@shared/accounting'
 
 // IPC 边界本身是动态的，这里统一视为 any 以适配各方法声明的 IpcResult<T> 返回类型。
 const invoke = window.api.invoke as (channel: string, ...args: unknown[]) => Promise<any>
@@ -191,6 +197,17 @@ export const api = {
     export: (
       options: QuotationExportOptions
     ): Promise<IpcResult<QuotationExportResult | null>> => invoke(CH.quotationExport, options)
+  },
+  accounting: {
+    list: (): Promise<IpcResult<AccountingData>> => invoke(CH.accountingList),
+    confirm: (args: QuoteConfirmation): Promise<IpcResult<CustomerOrder>> => invoke(CH.accountingConfirm, args),
+    updateLine: (args: OrderLineUpdate): Promise<IpcResult<CustomerOrder>> => invoke(CH.accountingUpdateLine, args),
+    addReceipt: (args: ReceiptInput): Promise<IpcResult<CustomerOrder>> => invoke(CH.accountingAddReceipt, args),
+    reverseReceipt: (orderId: string, receiptId: string): Promise<IpcResult<CustomerOrder>> =>
+      invoke(CH.accountingReverseReceipt, { orderId, receiptId }),
+    statement: (args: StatementQuery): Promise<IpcResult<CustomerStatement>> => invoke(CH.accountingStatement, args),
+    exportStatement: (args: StatementQuery): Promise<IpcResult<string | null>> =>
+      invoke(CH.accountingExportStatement, args)
   },
   properties: {
     get: (projectId: string): Promise<IpcResult<ProjectProperties>> =>
