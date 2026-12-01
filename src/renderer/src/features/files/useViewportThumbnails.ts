@@ -7,10 +7,25 @@
 // - 任何扩展名都先读磁盘上已落盘的缩略图（不再判断 file.thumbnailPath 字段），
 //   读不到才重新生成一次，生成成功后落盘，下次直接命中；
 // - 同一个文件最多尝试 MAX_ATTEMPTS 次，避免坏文件无限重试。
+//
+// .ai 占位页（0.29.3）：
+// Illustrator 保存时没勾选「创建 PDF 兼容文件」会在 PDF 第 1 页写一张样板文字页，
+// pdfjs 能渲染出来，于是缩略图变成假页面。现在：
+// - 生成时先判定第一页是不是占位页，是就不用这张图；
+// - 判定结果按 mtime 落盘（file.aiPreviewCheck），旧版本存下的 .ai 缩略图一律不信任、
+//   重新判定一次，避免继续显示历史假页面；
+// - 占位页优先用文件内嵌的 XMP 缩略图（真实画面、纯 JS 解码），拿不到就显示文件类型图标。
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ProjectFile } from '@shared/types'
+import { isAiPlaceholderCheck } from '@shared/aiPlaceholder'
+import type { AiPreviewCheck } from '@shared/aiPlaceholder'
 import { api } from '@/api'
-import { isRasterPreviewable, renderRasterPreview } from '@/utils/preview'
+import {
+  detectAiPlaceholderPage,
+  isRasterPreviewable,
+  renderAiPreview,
+  renderRasterPreview
+} from '@/utils/preview'
 
 /** 缩略图 LRU 缓存条数上限：超过后淘汰最久未使用的条目。 */
 const CACHE_LIMIT = 800
@@ -51,12 +66,12 @@ function decodeDataUrlImage(dataUrl: string): Promise<HTMLImageElement> {
 }
 
 /**
- * 主进程的内嵌预览返回的是 BMP dataUrl（Chromium 能直接显示），但缩略图缓存约定是
- * `thumbs/<id>.png`。落盘前用 canvas 转成 PNG，保证缓存文件内容与扩展名 / MIME 一致；
+ * 主进程的内嵌预览只保证是「浏览器能显示的图片」（BMP / JPEG / PNG，例如 XMP 内嵌预览是 JPEG），
+ * 但缩略图缓存约定是 `thumbs/<id>.png`。落盘前统一转成 PNG，保证缓存文件内容与扩展名 / MIME 一致；
  * 转换失败则沿用原 dataUrl（不影响显示）。
  */
 async function normalizePreviewDataUrl(dataUrl: string): Promise<string> {
-  if (!dataUrl.startsWith('data:image/bmp')) return dataUrl
+  if (dataUrl.startsWith('data:image/png')) return dataUrl
   try {
     const img = await decodeDataUrlImage(dataUrl)
     const width = img.naturalWidth
@@ -112,6 +127,39 @@ interface ThumbCacheEntry {
 const sharedCache = new Map<string, ThumbCacheEntry>()
 /** 每个文件已尝试生成的次数（磁盘没有缩略图时允许重新生成一次）。 */
 const sharedAttempts = new Map<string, number>()
+/** .ai 第一页判定结果的运行时缓存（落盘副本在 file.aiPreviewCheck，这里只用于本会话加速）。 */
+const sharedAiChecks = new Map<string, AiPreviewCheck>()
+
+/** 读取文件内嵌的 XMP 缩略图并统一成 PNG dataUrl；没有 / 失败返回空串。 */
+async function loadXmpThumb(id: string): Promise<string> {
+  try {
+    const rt = await api.ai.xmpThumbnail(id)
+    if (!rt.ok || !rt.data || !rt.data.dataUrl) return ''
+    return await normalizePreviewDataUrl(rt.data.dataUrl)
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 落盘 .ai 判定结果并刷新会话缓存。
+ * 判定为 aiNoPdfCompat 时主进程会顺带删除旧版本生成的占位页缩略图（见 CH.aiSetPreviewCheck），
+ * 所以下次不会再从磁盘读到假页面。
+ */
+async function markAiCheck(
+  key: string,
+  id: string,
+  check: AiPreviewCheck,
+  mtime: number
+): Promise<AiPreviewCheck> {
+  sharedAiChecks.set(key, check)
+  try {
+    await api.ai.setPreviewCheck(id, check, mtime)
+  } catch {
+    /* 落盘失败只影响下次启动要重新判定，不影响本次显示 */
+  }
+  return check
+}
 
 function cacheKey(projectId: string | null, fileId: string): string {
   return `${projectId ?? ''}\u0000${fileId}`
@@ -135,6 +183,11 @@ export interface ViewportThumbnails {
   ensureThumb: (file: ProjectFile) => void
   /** 该文件是否已生成失败（尝试次数用尽，不再重试）。 */
   hasFailed: (fileId: string) => boolean
+  /**
+   * .ai 第一页判定结果（ok / aiNoPdfCompat / aiNoPdfCompatXmp）；
+   * 详情抽屉据此提示「保存时未勾选『创建 PDF 兼容文件』」。
+   */
+  aiCheckOf: (fileId: string) => AiPreviewCheck | undefined
   /** 丢弃单个文件的缓存与失败标记（文件内容变化后重新生成）。 */
   invalidate: (fileId: string) => void
   /** 重置观察器与失败标记；缓存保留，切回项目时直接显示已加载过的图。 */
@@ -189,6 +242,13 @@ export function useViewportThumbnails(
         sharedAttempts.delete(key)
         dropped = true
       }
+      // 文件内容变了：上次的 .ai 判定（占位页 / 可渲染）也跟着失效，需要重新判定。
+      if (
+        sharedAiChecks.has(key) &&
+        file.aiPreviewCheckMtime !== (file.mtime ?? 0)
+      ) {
+        sharedAiChecks.delete(key)
+      }
     }
     if (dropped) setCacheVersion((v) => v + 1)
   }, [files, projectId])
@@ -222,39 +282,93 @@ export function useViewportThumbnails(
     }
     inflightRef.current.add(key)
     const gen = genRef.current
+    const isAi = ext === '.ai'
+    const mtime = file.mtime ?? 0
+    // 只有判定时的 mtime 与当前一致，才认为落盘的判定仍然有效（文件重新保存过就重判）。
+    const persistedCheck =
+      isAi && file.aiPreviewCheckMtime === mtime ? file.aiPreviewCheck : undefined
     enqueueTask(async () => {
       let dataUrl = ''
+      let check: AiPreviewCheck | undefined = sharedAiChecks.get(key) ?? persistedCheck
+      // 未经验证的 .ai 磁盘缩略图先拿在手里：第一页文字判定通过后才敢沿用（避免显示历史占位页）。
+      let untrustedDiskThumb = ''
       try {
-        // 1) 磁盘上已落盘的缩略图：任何扩展名都先读，命中就直接用（不再判断 thumbnailPath 字段）。
+        // 1) 磁盘上已落盘的缩略图：命中就直接用（不再判断 thumbnailPath 字段）。
         //    图片类走主进程的 imageThumb 快速路径，它内部同样先查缓存、没有再解码原图并落盘。
+        //    .ai 例外：旧版本可能把占位页存成了缩略图，只有确认过（aiPreviewCheck=ok/占位页用内嵌预览）
+        //    的缓存才可信，否则先做一次「第一页文字」判定，验证通过再沿用。
         if (NATIVE_IMAGE_EXTENSIONS.has(ext)) {
           const rt = await api.files.imageThumb(id)
           if (rt.ok && rt.data && rt.data.dataUrl) dataUrl = rt.data.dataUrl
-        } else {
+        } else if (!isAi || check === 'ok' || check === 'aiNoPdfCompatXmp') {
           const cached = await api.files.thumbDataUrl(id)
           if (cached.ok && cached.data && cached.data.dataUrl) dataUrl = cached.data.dataUrl
+        } else {
+          const cached = await api.files.thumbDataUrl(id)
+          if (cached.ok && cached.data && cached.data.dataUrl) untrustedDiskThumb = cached.data.dataUrl
         }
-        // 2) 磁盘上没有（缓存被清理 / 手工删过）→ 重新生成一次。
+        // 2) 磁盘上没有可信缩略图（缓存被清理 / 旧版本的占位页 / 从没生成过）→ 重新生成一次。
         if (!dataUrl) {
-          const rb = await api.ai.readBytes(id)
-          if (rb.ok && rb.data) {
-            const rendered = await renderRasterPreview(ext, rb.data.bytes)
-            if (rendered && rendered.dataUrl) {
-              dataUrl = rendered.dataUrl
-              if (DOC_RENDER_EXTENSIONS.has(ext)) {
-                void api.ai.saveThumbnail(id, dataUrl).catch(() => undefined)
+          if (isAi && isAiPlaceholderCheck(check)) {
+            // 已知是占位页：绝不再解析 PDF 页面（否则又会渲染出假页面），直接用内嵌 XMP 预览。
+            dataUrl = await loadXmpThumb(id)
+            if (dataUrl) check = await markAiCheck(key, id, 'aiNoPdfCompatXmp', mtime)
+          } else if (isAi) {
+            const rb = await api.ai.readBytes(id)
+            if (rb.ok && rb.data) {
+              if (untrustedDiskThumb) {
+                // 有旧缩略图：只判定第一页文字（不渲染）。不是占位页就沿用旧图，省一次栅格化。
+                const placeholder = await detectAiPlaceholderPage(rb.data.bytes)
+                if (!placeholder) {
+                  dataUrl = untrustedDiskThumb
+                  check = await markAiCheck(key, id, 'ok', mtime)
+                } else {
+                  check = await markAiCheck(key, id, 'aiNoPdfCompat', mtime)
+                  dataUrl = await loadXmpThumb(id)
+                  if (dataUrl) check = await markAiCheck(key, id, 'aiNoPdfCompatXmp', mtime)
+                }
+              } else {
+                const rendered = await renderAiPreview(rb.data.bytes)
+                if (rendered.placeholder) {
+                  // 占位页：先落盘判定并清掉旧版本存下的假页面缩略图，再尝试 XMP 内嵌预览。
+                  check = await markAiCheck(key, id, 'aiNoPdfCompat', mtime)
+                  dataUrl = await loadXmpThumb(id)
+                  if (dataUrl) check = await markAiCheck(key, id, 'aiNoPdfCompatXmp', mtime)
+                } else if (rendered.preview) {
+                  dataUrl = rendered.preview.dataUrl
+                  check = await markAiCheck(key, id, 'ok', mtime)
+                  void api.ai.saveThumbnail(id, dataUrl).catch(() => undefined)
+                }
               }
             }
+          } else {
+            const rb = await api.ai.readBytes(id)
+            if (rb.ok && rb.data) {
+              const rendered = await renderRasterPreview(ext, rb.data.bytes)
+              if (rendered && rendered.dataUrl) {
+                dataUrl = rendered.dataUrl
+                if (DOC_RENDER_EXTENSIONS.has(ext)) {
+                  void api.ai.saveThumbnail(id, dataUrl).catch(() => undefined)
+                }
+              }
+            }
+          }
+          // 占位页拿到内嵌预览后也要落盘：下次直接命中，不用再解析文件。
+          if (dataUrl && isAi && check === 'aiNoPdfCompatXmp') {
+            void api.ai.saveThumbnail(id, dataUrl).catch(() => undefined)
           }
         }
         // 3) pdfjs 渲染不出来（非 PDF 兼容的 PostScript 版 .ai / .eps / .ps，或 DOS-EPS 二进制封装，
         //    或损坏的 .pdf）时，回退到主进程：解析内嵌位图预览，失败再尝试 Ghostscript。
-        if (!dataUrl && psFallback) {
+        //    已判定为占位页的 .ai 绝不走这里：Ghostscript 会把同一张假页面再渲染一遍。
+        if (!dataUrl && psFallback && !isAiPlaceholderCheck(check)) {
           const ps = await api.ai.previewPs(id)
           if (ps.ok && ps.data && ps.data.dataUrl) {
-            // 内嵌位图预览是 BMP；缩略图缓存是 .png，落盘前统一转成 PNG（保证 MIME 一致）
+            // 内嵌预览可能是 BMP / JPEG；缩略图缓存是 .png，落盘前统一转成 PNG（保证 MIME 一致）
             dataUrl = await normalizePreviewDataUrl(ps.data.dataUrl)
-            void api.ai.saveThumbnail(id, dataUrl).catch(() => undefined)
+            if (dataUrl) void api.ai.saveThumbnail(id, dataUrl).catch(() => undefined)
+            // 内嵌预览是真画面：记为可渲染，下次可信磁盘缓存，不必重复解析。
+            if (dataUrl && isAi && !check) check = await markAiCheck(key, id, 'ok', mtime)
           }
         }
       } catch {
@@ -291,10 +405,26 @@ export function useViewportThumbnails(
     []
   )
 
+  /**
+   * .ai 第一页判定结果：优先读本次会话的实时判定，其次读文件记录里落盘的那份
+   * （落盘判定要 mtime 一致才作数，文件被重新保存过就当作未知）。
+   */
+  const aiCheckOf = useCallback((fileId: string): AiPreviewCheck | undefined => {
+    const key = cacheKey(projectRef.current, fileId)
+    const live = sharedAiChecks.get(key)
+    if (live) return live
+    const file = filesByIdRef.current.get(fileId)
+    if (!file) return undefined
+    if ((file.ext || '').toLowerCase() !== '.ai') return undefined
+    if (file.aiPreviewCheckMtime !== (file.mtime ?? 0)) return undefined
+    return file.aiPreviewCheck
+  }, [])
+
   const invalidate = useCallback((fileId: string): void => {
     const key = cacheKey(projectRef.current, fileId)
     sharedCache.delete(key)
     sharedAttempts.delete(key)
+    sharedAiChecks.delete(key)
     inflightRef.current.delete(key)
     setCacheVersion((v) => v + 1)
   }, [])
@@ -355,6 +485,7 @@ export function useViewportThumbnails(
     thumbOf,
     ensureThumb,
     hasFailed,
+    aiCheckOf,
     invalidate,
     clear,
     observeRow,

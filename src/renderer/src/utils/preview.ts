@@ -1,6 +1,10 @@
 import { readPsd } from 'ag-psd'
 import { renderAsync } from 'docx-preview'
-import { renderThumbDataUrl } from '@/utils/thumb'
+import { detectAiPlaceholderPage, renderPdfFirstPage, renderThumbDataUrl } from '@/utils/thumb'
+
+// 占位页判定与缩略图渲染同源（都在 thumb.ts 里用 pdfjs），这里转出去给缩略图管线用，
+// 让文件库只依赖 @/utils/preview 这一层（与本文件顶部注释的约定一致）。
+export { detectAiPlaceholderPage }
 
 export interface RasterPreview {
   dataUrl: string
@@ -207,6 +211,34 @@ const MAX_DOCX_PREVIEW_BYTES = 80 * 1024 * 1024
 /** 该扩展名是否支持栅格化预览（图片 / PSD / PDF / AI / EPS）。 */
 export function isRasterPreviewable(ext: string): boolean {
   return RASTER_EXTENSIONS.has(normalizeExt(ext))
+}
+
+/** .ai 第一页渲染结果：placeholder=true 表示这页是「未创建 PDF 兼容文件」的占位页。 */
+export interface AiPreviewRender {
+  preview: RasterPreview | null
+  placeholder: boolean
+}
+
+/**
+ * .ai 预览：pdfjs 渲染第一页，但先判定是不是 Illustrator 占位页。
+ * 占位页（保存时没勾选「创建 PDF 兼容文件」）的第 1 页只是样板文字，渲染出来是假页面，
+ * 这里直接返回 { preview: null, placeholder: true }，由调用方改用文件内嵌预览或文件类型图标。
+ */
+export async function renderAiPreview(bytes: Uint8Array): Promise<AiPreviewRender> {
+  if (bytes.length > MAX_PREVIEW_BYTES) return { preview: null, placeholder: false }
+  const page = await renderPdfFirstPage(bytes, { checkAiPlaceholder: true })
+  if (page.placeholder) return { preview: null, placeholder: true }
+  if (!page.dataUrl) return { preview: null, placeholder: false }
+  try {
+    const img = await loadImage(page.dataUrl)
+    const width = img.naturalWidth
+    const height = img.naturalHeight
+    if (width <= 0 || height <= 0) return { preview: null, placeholder: false }
+    const scaled = scaleDownToDataUrl(img, width, height, MAX_PDF_PREVIEW_EDGE)
+    return { preview: scaled ?? { dataUrl: page.dataUrl, width, height }, placeholder: false }
+  } catch {
+    return { preview: null, placeholder: false }
+  }
 }
 
 /** 仅 .docx 支持预览；.doc 旧格式不支持。 */

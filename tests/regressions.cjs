@@ -96,6 +96,7 @@ esbuild.buildSync({
       export { isProjectRegularFile } from './src/main/util/security'
       export { closeAllPropertiesWatch } from './src/main/properties'
       export { registerAllFeatures } from './src/main/features'
+      export { isIllustratorPlaceholderText } from './src/shared/aiPlaceholder'
     `,
     resolveDir: project,
     loader: 'ts'
@@ -115,6 +116,8 @@ esbuild.buildSync({
 
 const app = require(bundle)
 const invoke = fixture.invoke
+// 占位页判定是纯函数：在 bundle 被清理前先取出来，供下面的独立用例使用。
+const { isIllustratorPlaceholderText } = app
 const release = () => {
   app.setIpcOwner(fixture.contents, (url) => url === 'file:///lingxi/index.html')
   app.store.init()
@@ -451,7 +454,26 @@ test('历史库、既有交付与 0.29.0 客户对账回归', async (t) => {
   })
 })
 
-test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致（0.29.2）', () => {
+test('AI 占位页判定：不写死整句，也不误杀正常作品文字（0.29.3）', () => {
+  // Illustrator 24/25 保存的 .ai（未勾选「创建 PDF 兼容文件」）PDF 第 1 页，pdfjs 提取结果
+  const placeholder =
+    'Adobe® Illustrator®PDF“ PDF ”Adobe Illustrator“Illustrator ”“ ”Adobe Illustrator'
+  assert.equal(isIllustratorPlaceholderText(placeholder.repeat(4)), true)
+  // 不同版本 / 全角字母 / 少几段引号的写法同样命中（只认词表，不认整句）
+  assert.equal(isIllustratorPlaceholderText('ＡＤＯＢＥ illustrator PDF Adobe Illustrator PDF'), true)
+  assert.equal(isIllustratorPlaceholderText('Adobe Illustrator PDF'), false) // 太短，保守放过
+  // 正常作品：l o g o 3.ai 第一页是 CMYK 色值 + LOGO 文字，必须仍然出图
+  assert.equal(
+    isIllustratorPlaceholderText('C25 M46 Y100 K0C75 M87 Y100 K21J I N R U I T E'),
+    false
+  )
+  // 空白页（纯矢量作品常见）与提到 Illustrator 的真实文案都不能误判
+  assert.equal(isIllustratorPlaceholderText(''), false)
+  assert.equal(isIllustratorPlaceholderText('Adobe Illustrator 2026 新品发布会'), false)
+  assert.equal(isIllustratorPlaceholderText('Illustrator 教程 PDF 下载'), false)
+})
+
+test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致（0.29.3）', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8'))
   // 主程序名必须是纯 ASCII：0.28.2 曾因中文文件名被二次编码成乱码，导致快捷方式指向不存在的文件。
   assert.equal(typeof pkg.build.executableName, 'string')
@@ -463,7 +485,7 @@ test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致�
   // 安装包固定 Unicode，避免依赖构建机的 ANSI 代码页。
   assert.equal(pkg.build.nsis.unicode, true)
   // 版本号与「关于」页首条更新说明一致。
-  assert.equal(pkg.version, '0.29.2')
+  assert.equal(pkg.version, '0.29.3')
   const about = fs.readFileSync(path.join(project, 'src/shared/about.ts'), 'utf8')
   assert.equal(about.includes(`version: '${pkg.version}'`), true)
 })

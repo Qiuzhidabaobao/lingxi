@@ -6,6 +6,11 @@
 // 子代理实现的每个功能模块必须严格遵守此契约，不得自行改道。
 // =====================================================================
 
+import type { AiPreviewCheck } from './aiPlaceholder'
+
+// .ai 缩略图判定结果（占位页识别）也归在共享类型里，调用方统一从 @shared/types 取。
+export type { AiPreviewCheck } from './aiPlaceholder'
+
 // ---------------- 标注 ----------------
 export type LabelKind = 'system' | 'custom'
 
@@ -136,6 +141,16 @@ export interface ProjectFile {
   mtime: number
   /** 缩略图路径：相对数据目录（正斜杠）；兼容旧数据的绝对路径。 */
   thumbnailPath?: string
+  /**
+   * .ai 缩略图判定结果（0.29.3 起落盘，避免每次滚动都重新解析）：
+   * - 缺省 = 还没用新逻辑判定过（旧数据），磁盘缩略图不可信，需要重新解析一次；
+   * - ok = 第 1 页可正常渲染；
+   * - aiNoPdfCompat / aiNoPdfCompatXmp = Illustrator 占位页（未勾选「创建 PDF 兼容文件」）。
+   * 只有 aiPreviewCheckMtime 与当前 mtime 一致时才认为判定仍有效（文件被重新保存后会重判）。
+   */
+  aiPreviewCheck?: AiPreviewCheck
+  /** 做出 aiPreviewCheck 判定时的文件 mtime（毫秒），用于文件内容变化后失效重判。 */
+  aiPreviewCheckMtime?: number
   /** 扫描时磁盘上找不到该文件：保留记录与历史版本，不自动删除快照。 */
   offline?: boolean
   /** 最近一次解析出的色彩模式；详情页 / 列表用于标注 CMYK / RGB。 */
@@ -636,6 +651,10 @@ export const CH = {
   aiReadBytes: 'ai:readBytes',
   aiSaveThumbnail: 'ai:saveThumbnail',
   aiPreviewPs: 'ai:previewPs',
+  /** 读取 .ai / .pdf 内嵌的 XMP 缩略图（base64 JPEG，纯 JS，不依赖 Ghostscript）。 */
+  aiXmpThumbnail: 'ai:xmpThumbnail',
+  /** 落盘 .ai 第一页占位页判定结果，并清掉占位页生成的旧缩略图。 */
+  aiSetPreviewCheck: 'ai:setPreviewCheck',
   // 导出
   exportRun: 'export:run',
   exportChooseDir: 'export:chooseDir',
