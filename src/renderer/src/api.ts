@@ -32,6 +32,8 @@ import {
   type StorageInfo,
   type CanvasBoard,
   type CanvasAsset,
+  type ScreenshotSource,
+  type ScreenshotResult,
   type BrandLibrary,
   type BrandAsset,
   type BrandAssetKind,
@@ -267,6 +269,20 @@ export const api = {
       invoke(CH.canvasClipboardImage),
     openAsset: (projectId: string, assetId: string): Promise<IpcResult<null>> =>
       invoke(CH.canvasOpenAsset, { projectId, assetId })
+  },
+  screenshot: {
+    /** 打开截图覆盖层；全局快捷键也走同一个主进程入口。 */
+    take: (): Promise<IpcResult<null>> => invoke(CH.screenshotTake),
+    /** 覆盖层加载后主动拉取屏幕原图，避免事件早于 React 订阅。 */
+    ready: (): Promise<IpcResult<ScreenshotSource>> => invoke(CH.screenshotReady),
+    complete: (input: ScreenshotResult): Promise<IpcResult<null>> =>
+      invoke(CH.screenshotComplete, input),
+    cancel: (): Promise<IpcResult<null>> => invoke(CH.screenshotCancel)
+  },
+  shortcuts: {
+    /** 设置页录制期间临时注销系统级截图键。 */
+    setCapture: (active: boolean): Promise<IpcResult<null>> =>
+      invoke(CH.shortcutCapture, { active })
   },
   brand: {
     list: (): Promise<IpcResult<BrandLibrary>> => invoke(CH.brandList),

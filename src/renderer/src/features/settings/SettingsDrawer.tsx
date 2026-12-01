@@ -1,4 +1,5 @@
 // 2026-12-01 · 0.28.2 保护迁移数据与历史备份。
+// 2026-12-02 · 0.30.0 新增「快捷键设置」页签（无限画布）。
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import {
@@ -44,13 +45,14 @@ import {
   APP_USAGE_STEPS
 } from '@shared/about'
 import type { AppAboutInfo, AppSettings, CacheStats, StorageInfo } from '@shared/types'
+import ShortcutSettings from './ShortcutSettings'
 
 interface SettingsDrawerProps {
   open: boolean
   onClose: () => void
 }
 
-type SettingsTab = 'appearance' | 'storage' | 'logs' | 'about'
+type SettingsTab = 'appearance' | 'shortcuts' | 'storage' | 'logs' | 'about'
 
 /** 缩略图自动清理的默认天数（与主进程 DEFAULT_SETTINGS 保持一致）。 */
 const DEFAULT_AUTO_CLEAN_DAYS = 30
@@ -85,7 +87,7 @@ function formatPlatform(platform: string | undefined): string {
   }
 }
 
-/** 右上角「设置」抽屉：外观 / 存储位置 / 日志 / 关于 四个页签。 */
+/** 右上角「设置」抽屉：外观 / 快捷键设置 / 存储位置 / 日志 / 关于 五个页签。 */
 export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): JSX.Element {
   const {
     bgImage,
@@ -234,7 +236,8 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
     if (open && activeTab === 'about') void loadAbout()
   }, [open, activeTab, loadAbout])
 
-  // 打开抽屉或切到「存储」页签时，重新加载缓存占用与自动清理设置
+  // 打开抽屉或切换页签时，重新加载缓存占用与自动清理设置；
+  // 「快捷键设置」页签也依赖这里读取 settings。
   useEffect(() => {
     if (!open) return
     void loadCacheStats()
@@ -590,6 +593,8 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
       </div>
     </Space>
   )
+
+  const shortcutsPane = <ShortcutSettings settings={settings} onSaved={setSettings} />
 
   const storagePane = (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -949,6 +954,7 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
         onChange={(key) => setActiveTab(key as SettingsTab)}
         items={[
           { key: 'appearance', label: '外观', children: appearancePane },
+          { key: 'shortcuts', label: '快捷键设置', children: shortcutsPane },
           { key: 'storage', label: '存储', children: storagePane },
           { key: 'logs', label: '日志', children: logsPane },
           {

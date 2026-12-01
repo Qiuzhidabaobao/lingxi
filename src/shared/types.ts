@@ -214,6 +214,8 @@ export interface AppSettings {
   lastAutoCleanAt?: number
   /** 软件级「我的 LOGO」相对数据目录的路径（报价单默认 LOGO）。 */
   myLogoPath?: string
+  /** 无限画布快捷键；缺省项回退到 DEFAULT_CANVAS_SHORTCUTS。 */
+  canvasShortcuts?: Partial<CanvasShortcutMap>
 }
 
 /** 缓存占用统计（字节）。 */
@@ -279,7 +281,9 @@ export interface ScanProgress {
 /** 主进程主动推送的事件通道（渲染端用 window.api.on 订阅）。 */
 export const EVT = {
   scanProgress: 'scan:progress',
-  propertiesChanged: 'properties:changed'
+  propertiesChanged: 'properties:changed',
+  /** 截图覆盖层确认后，主进程把裁剪结果推给主窗口。 */
+  screenshotResult: 'screenshot:result'
 } as const
 
 // ---------------- 导出 ----------------
@@ -434,6 +438,48 @@ export type CanvasAssetKind = 'image' | 'video' | 'audio' | 'document'
 export type CanvasNodeKind = CanvasAssetKind | 'text' | 'group'
 /** 素材落点方式：自由 / 网格吸附 / 下一次点击位置。 */
 export type CanvasPlacementMode = 'free' | 'grid' | 'click'
+
+/** 无限画布可配置的快捷键动作。 */
+export type CanvasShortcutAction =
+  | 'undo'
+  | 'redo'
+  | 'placementFree'
+  | 'placementGrid'
+  | 'placementClick'
+  | 'addText'
+  | 'importAssets'
+  | 'screenshot'
+  | 'group'
+  | 'ungroup'
+
+/** 每个动作对应一个 Electron accelerator 风格的字符串（如 Ctrl+Shift+Z / F1 / T）。 */
+export type CanvasShortcutMap = Record<CanvasShortcutAction, string>
+
+/** 设置页展示用的快捷键定义。 */
+export interface CanvasShortcutDefinition {
+  action: CanvasShortcutAction
+  label: string
+  description: string
+  defaultAccelerator: string
+  /** 是否注册为系统级全局快捷键（软件在后台时也生效）。 */
+  global: boolean
+}
+
+/** 截图覆盖层使用的屏幕原图（data URL + 实际像素尺寸 + 逻辑视口尺寸）。 */
+export interface ScreenshotSource {
+  dataUrl: string
+  width: number
+  height: number
+  viewportWidth: number
+  viewportHeight: number
+}
+
+/** 用户在截图覆盖层中确认后的裁剪结果。 */
+export interface ScreenshotResult {
+  dataUrl: string
+  width: number
+  height: number
+}
 
 export interface CanvasAsset {
   id: string
@@ -688,6 +734,13 @@ export const CH = {
   canvasCaptureScreen: 'canvas:captureScreen',
   canvasClipboardImage: 'canvas:clipboardImage',
   canvasOpenAsset: 'canvas:openAsset',
+  // 截图覆盖层
+  screenshotTake: 'screenshot:take',
+  screenshotReady: 'screenshot:ready',
+  screenshotComplete: 'screenshot:complete',
+  screenshotCancel: 'screenshot:cancel',
+  /** 设置页录制快捷键时临时注销系统级截图键，避免录制时被全局快捷键抢走。 */
+  shortcutCapture: 'shortcuts:setCapture',
   // 品牌资产库
   brandList: 'brand:list',
   brandDiscoverLogos: 'brand:discoverLogos',

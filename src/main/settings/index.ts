@@ -12,6 +12,8 @@ import type {
   IpcResult
 } from '@shared/types'
 import { DEFAULT_SETTINGS, store } from '@/store'
+import { normalizeCanvasShortcuts } from '@shared/canvasShortcuts'
+import { applyGlobalCanvasShortcuts } from '@/shortcuts'
 import { logInfo } from '@/util/logger'
 
 /** 自动清理的最小间隔：24 小时；启动与手动触发都受此节流，避免频繁全盘扫描。 */
@@ -269,6 +271,18 @@ export function registerSettingsIpc(): void {
         if (patch.lastAutoCleanAt !== undefined) {
           const at = Number(patch.lastAutoCleanAt)
           if (Number.isFinite(at)) next.lastAutoCleanAt = at
+        }
+        if (patch.canvasShortcuts !== undefined) {
+          const base = normalizeCanvasShortcuts(next.canvasShortcuts)
+          const normalized = normalizeCanvasShortcuts(
+            patch.canvasShortcuts,
+            base.error ? undefined : base.map
+          )
+          if (normalized.error) return fail(normalized.error)
+          // 先尝试注册系统级截图快捷键：失败就不保存，避免设置与实际不一致
+          const applied = applyGlobalCanvasShortcuts(normalized.map)
+          if (!applied.ok) return fail(applied.error)
+          next.canvasShortcuts = normalized.map
         }
 
         store.data.settings = next

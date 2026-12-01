@@ -32,18 +32,23 @@ import {
   LogoutOutlined,
   PushpinFilled,
   PushpinOutlined,
+  RedoOutlined,
   ReloadOutlined,
-  SnippetsOutlined,
+  UndoOutlined,
   UngroupOutlined
 } from '@ant-design/icons'
 import { api } from '@/api'
+import { formatCanvasShortcut, matchesCanvasShortcut } from '@/utils/canvasShortcuts'
+import { DEFAULT_CANVAS_SHORTCUTS } from '@shared/canvasShortcuts'
 import { CANVAS_PROTOCOL } from '@shared/types'
 import type {
   CanvasAsset,
   CanvasAssetKind,
   CanvasBoard,
   CanvasNode,
-  CanvasPlacementMode
+  CanvasPlacementMode,
+  CanvasShortcutMap,
+  ScreenshotResult
 } from '@shared/types'
 import './canvas.css'
 
@@ -59,6 +64,10 @@ const MAX_ZOOM = 4
 const SAVE_DELAY = 300
 /** 判定「拖动」而不是「点击」的像素阈值。 */
 const DRAG_THRESHOLD = 4
+/** 节点缩放下限（与 normalizeBoard 的兜底值保持一致）。 */
+const MIN_NODE_SIZE = 24
+/** 撤销历史最多保留的步数。 */
+const MAX_HISTORY = 100
 /** 对象关键点吸附的屏幕像素阈值。 */
 const OBJECT_SNAP_PX = 8
 const TEXT_WIDTH = 320
@@ -90,6 +99,23 @@ const KEY_POINT_FACTORS: ReadonlyArray<readonly [number, number]> = [
   [1, 1]
 ]
 
+/** 缩放手柄：四角 + 四边，n / s / w / e 表示拖动时贴住的那条边。 */
+type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
+
+const RESIZE_HANDLES: readonly ResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
+
+/** 手柄对应的鼠标样式：拖动过程中会整体套到画布上。 */
+const HANDLE_CURSORS: Record<ResizeHandle, string> = {
+  nw: 'nwse-resize',
+  n: 'ns-resize',
+  ne: 'nesw-resize',
+  e: 'ew-resize',
+  se: 'nwse-resize',
+  s: 'ns-resize',
+  sw: 'nesw-resize',
+  w: 'ew-resize'
+}
+
 // ---------------- 基础工具 ----------------
 
 interface Point {
@@ -102,11 +128,42 @@ interface Shift {
   dy: number
 }
 
+/** 世界坐标下的矩形（节点几何 / 选区包围盒）。 */
+interface Rect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/**
+ * 撤销快照：节点 + 素材 + 选中状态。
+ * 不包含 viewport —— 平移 / 缩放属浏览动作，撤销不应该把视口跳回去。
+ */
+interface CanvasSnapshot {
+  /** 快照所属项目：跨项目 undo 一律丢弃，避免把节点的旧画板写进新项目。 */
+  projectId: string
+  nodes: CanvasNode[]
+  assets: CanvasAsset[]
+  selectedIds: string[]
+}
+
+interface HistoryStack {
+  past: CanvasSnapshot[]
+  future: CanvasSnapshot[]
+}
+
+interface HistoryState {
+  canUndo: boolean
+  canRedo: boolean
+}
+
 /** 画布根节点的内联样式：把视口状态同步给网格背景。 */
 type CanvasRootStyle = CSSProperties & {
   '--lx-grid-x': string
   '--lx-grid-y': string
   '--lx-grid-size': string
+  '--lx-resize-cursor'?: string
 }
 
 interface PanDrag {
@@ -125,12 +182,29 @@ interface NodeDrag {
   startClientY: number
   zoom: number
   moved: boolean
+  /** 手势开始前的快照：只有真正发生位移才在松手时压入历史。 */
+  snapshot: CanvasSnapshot
   /** 被按下的节点：网格 / 对象点吸附都以它为锚点计算统一位移。 */
   anchorId: string
   start: Map<string, Point>
 }
 
-type DragState = PanDrag | NodeDrag
+interface ResizeDrag {
+  kind: 'resize'
+  handle: ResizeHandle
+  startClientX: number
+  startClientY: number
+  zoom: number
+  moved: boolean
+  /** 手势开始前的快照：与 NodeDrag 一样只在松手时压入一次。 */
+  snapshot: CanvasSnapshot
+  /** 手势开始时的选区包围盒：所有缩放比例都相对它计算。 */
+  box: Rect
+  /** 参与缩放的节点原始几何（含分组子节点）。 */
+  start: Map<string, Rect>
+}
+
+type DragState = PanDrag | NodeDrag | ResizeDrag
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
@@ -189,6 +263,14 @@ function documentIcon(ext: string): ReactNode {
 
 /** 新建素材时的默认尺寸（素材没有可用宽高时按类型取默认值）。 */
 function sizeOfAsset(asset: CanvasAsset): { width: number; height: number } {
+  // 图片有真实宽高时按比例缩到最大 720×540，避免截图 / 竖图被默认 4:3 拉变形。
+  if (asset.kind === 'image' && asset.width && asset.height) {
+    const scale = Math.min(720 / asset.width, 540 / asset.height, 1)
+    return {
+      width: Math.max(64, Math.round(asset.width * scale)),
+      height: Math.max(64, Math.round(asset.height * scale))
+    }
+  }
   return ASSET_SIZES[asset.kind]
 }
 
@@ -234,6 +316,80 @@ function findObjectSnapShift(
     }
   }
   return best
+}
+
+/** 一组节点的整体包围盒；空数组返回 null。 */
+function boundsOfNodes(nodes: CanvasNode[]): Rect | null {
+  if (!nodes.length) return null
+  let minX = Number.POSITIVE_INFINITY
+  let minY = Number.POSITIVE_INFINITY
+  let maxX = Number.NEGATIVE_INFINITY
+  let maxY = Number.NEGATIVE_INFINITY
+  for (const node of nodes) {
+    minX = Math.min(minX, node.x)
+    minY = Math.min(minY, node.y)
+    maxX = Math.max(maxX, node.x + node.width)
+    maxY = Math.max(maxY, node.y + node.height)
+  }
+  return { x: minX, y: minY, width: Math.max(0, maxX - minX), height: Math.max(0, maxY - minY) }
+}
+
+/** 保留两位小数：避免拖动时把 0.30000000000000004 这类浮点噪声写进画板。 */
+function roundGeometry(value: number): number {
+  return Math.round(value * 100) / 100
+}
+
+/**
+ * 计算一次缩放手势后的节点几何。
+ * 以手势开始时的包围盒为基准，把每个节点按同一比例映射过去（锚点是手柄对面的边 / 角），
+ * 因此多选、分组内部的相对位置与比例都能保持；单个节点缩小时以 MIN_NODE_SIZE 兜底。
+ */
+function resizeRects(
+  drag: ResizeDrag,
+  deltaX: number,
+  deltaY: number,
+  keepRatio: boolean
+): Map<string, Rect> {
+  const { box, handle } = drag
+  const west = handle.includes('w')
+  const east = handle.includes('e')
+  const north = handle.includes('n')
+  const south = handle.includes('s')
+  const boxWidth = Math.max(1, box.width)
+  const boxHeight = Math.max(1, box.height)
+  const minScaleX = MIN_NODE_SIZE / boxWidth
+  const minScaleY = MIN_NODE_SIZE / boxHeight
+
+  let scaleX = 1
+  let scaleY = 1
+  if (east) scaleX = (boxWidth + deltaX) / boxWidth
+  else if (west) scaleX = (boxWidth - deltaX) / boxWidth
+  if (south) scaleY = (boxHeight + deltaY) / boxHeight
+  else if (north) scaleY = (boxHeight - deltaY) / boxHeight
+  scaleX = Math.max(scaleX, minScaleX)
+  scaleY = Math.max(scaleY, minScaleY)
+
+  // Shift + 角手柄：锁定宽高比，取变化更大的那个方向作为统一比例。
+  if (keepRatio && (west || east) && (north || south)) {
+    const uniform = Math.abs(scaleX - 1) >= Math.abs(scaleY - 1) ? scaleX : scaleY
+    const scale = Math.max(uniform, minScaleX, minScaleY)
+    scaleX = scale
+    scaleY = scale
+  }
+
+  // 锚点：拖西 / 北边时固定对边，拖东 / 南边时固定自身。
+  const anchorX = west ? box.x + boxWidth : box.x
+  const anchorY = north ? box.y + boxHeight : box.y
+  const result = new Map<string, Rect>()
+  for (const [id, rect] of drag.start) {
+    result.set(id, {
+      x: roundGeometry(anchorX + (rect.x - anchorX) * scaleX),
+      y: roundGeometry(anchorY + (rect.y - anchorY) * scaleY),
+      width: roundGeometry(Math.max(MIN_NODE_SIZE, rect.width * scaleX)),
+      height: roundGeometry(Math.max(MIN_NODE_SIZE, rect.height * scaleY))
+    })
+  }
+  return result
 }
 
 function createAssetNode(asset: CanvasAsset, x: number, y: number): CanvasNode {
@@ -311,11 +467,13 @@ function normalizeBoard(input: CanvasBoard, projectId: string): CanvasBoard {
 function ToolButton({
   title,
   active = false,
+  disabled = false,
   onClick,
   children
 }: {
   title: string
   active?: boolean
+  disabled?: boolean
   onClick: () => void
   children: ReactNode
 }): JSX.Element {
@@ -325,6 +483,7 @@ function ToolButton({
         type="button"
         className={`lx-canvas-tool${active ? ' is-active' : ''}`}
         aria-label={title}
+        disabled={disabled}
         onClick={onClick}
       >
         {children}
@@ -342,10 +501,19 @@ function ToolButton({
  */
 export default function InfiniteCanvas({
   onExit,
-  projectId
+  projectId,
+  shortcuts = DEFAULT_CANVAS_SHORTCUTS,
+  pendingScreenshot = null,
+  onScreenshotConsumed
 }: {
   onExit: () => void
   projectId: string | null
+  /** 画布快捷键映射（设置页可改）；缺省用共享默认值，保证向后兼容。 */
+  shortcuts?: CanvasShortcutMap
+  /** 截图覆盖层确认后的裁剪结果：由 App 传入，导入完由本组件消费掉。 */
+  pendingScreenshot?: ScreenshotResult | null
+  /** 通知 App 清空 pendingScreenshot。 */
+  onScreenshotConsumed?: () => void
 }): JSX.Element {
   const [board, setBoard] = useState<CanvasBoard>(() => createEmptyBoard(projectId ?? ''))
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set<string>())
@@ -358,6 +526,13 @@ export default function InfiniteCanvas({
   const [loading, setLoading] = useState(true)
   /** 窗口是否置顶（真实状态来自主进程，本地只做偏好记忆）。 */
   const [topmost, setTopmost] = useState(false)
+  /** 撤销 / 重做按钮的可用状态（历史本体放在 ref 里，避免拖动时反复渲染）。 */
+  const [historyState, setHistoryState] = useState<HistoryState>({
+    canUndo: false,
+    canRedo: false
+  })
+  /** 正在缩放的手柄：仅用于套用正确的鼠标样式。 */
+  const [resizeHandle, setResizeHandle] = useState<ResizeHandle | null>(null)
 
   const rootRef = useRef<HTMLDivElement>(null)
   const dragRef = useRef<DragState | null>(null)
@@ -368,8 +543,15 @@ export default function InfiniteCanvas({
   const boardRef = useRef(board)
   const selectedIdsRef = useRef(selectedIds)
   const placementRef = useRef(placement)
-  const pendingAssetsRef = useRef(pendingAssets)
+  const pendingAssetsRef = useRef<CanvasAsset[]>(pendingAssets)
   const pendingTextRef = useRef(pendingText)
+  const historyRef = useRef<HistoryStack>({ past: [], future: [] })
+  const shortcutsRef = useRef<CanvasShortcutMap>(shortcuts)
+  const onScreenshotConsumedRef = useRef<(() => void) | undefined>(onScreenshotConsumed)
+  /** 正在导入中的截图：防止同一条结果并发导入两次。 */
+  const screenshotBusyRef = useRef(false)
+  /** 已经处理过的截图对象（按引用去重，同一张屏幕截两次也能区分）。 */
+  const handledScreenshotRef = useRef<WeakSet<ScreenshotResult>>(new WeakSet())
 
   // 事件回调里读取最新值，避免闭包过期。
   boardRef.current = board
@@ -379,6 +561,112 @@ export default function InfiniteCanvas({
   pendingAssetsRef.current = pendingAssets
   pendingTextRef.current = pendingText
   editingIdRef.current = editingId
+  shortcutsRef.current = shortcuts
+  onScreenshotConsumedRef.current = onScreenshotConsumed
+
+  // ---------------- 撤销 / 重做 ----------------
+
+  /** 快照当前画板 + 选中状态（节点浅拷贝，childIds 再复制一份避免被后续操作改到）。 */
+  const captureSnapshot = useCallback((): CanvasSnapshot => {
+    const current = boardRef.current
+    return {
+      projectId: current.projectId,
+      nodes: current.nodes.map((node) =>
+        node.childIds ? { ...node, childIds: [...node.childIds] } : { ...node }
+      ),
+      assets: [...current.assets],
+      selectedIds: [...selectedIdsRef.current]
+    }
+  }, [])
+
+  const syncHistoryState = useCallback((): void => {
+    setHistoryState({
+      canUndo: historyRef.current.past.length > 0,
+      canRedo: historyRef.current.future.length > 0
+    })
+  }, [])
+
+  /** 压入一条「变更前」快照；新操作会清空重做栈。 */
+  const pushSnapshot = useCallback(
+    (snapshot: CanvasSnapshot): void => {
+      const history = historyRef.current
+      history.past.push(snapshot)
+      if (history.past.length > MAX_HISTORY) {
+        history.past.splice(0, history.past.length - MAX_HISTORY)
+      }
+      history.future.length = 0
+      syncHistoryState()
+    },
+    [syncHistoryState]
+  )
+
+  /** 各写入动作在真正改数据前调用：把当前状态记成「变更前」。 */
+  const pushHistory = useCallback((): void => {
+    pushSnapshot(captureSnapshot())
+  }, [captureSnapshot, pushSnapshot])
+
+  const applySnapshot = useCallback((snapshot: CanvasSnapshot): void => {
+    if (snapshot.projectId !== projectIdRef.current) return
+    const now = Date.now()
+    const nextBoard: CanvasBoard = {
+      ...boardRef.current,
+      nodes: snapshot.nodes,
+      assets: snapshot.assets,
+      updatedAt: now
+    }
+    // 先写 ref：撤销后紧接着的其它操作也要读到恢复后的画板。
+    boardRef.current = nextBoard
+    selectedIdsRef.current = new Set(snapshot.selectedIds)
+    dragRef.current = null
+    setBoard(nextBoard)
+    setSelectedIds(new Set(snapshot.selectedIds))
+    setEditingId(null)
+    setInteracting(false)
+    setResizeHandle(null)
+  }, [])
+
+  const undo = useCallback((): void => {
+    const history = historyRef.current
+    const snapshot = history.past.pop()
+    if (!snapshot) {
+      syncHistoryState()
+      return
+    }
+    // 跨项目的旧历史直接丢弃，避免把上一个项目的节点写进当前画板。
+    if (snapshot.projectId !== projectIdRef.current) {
+      history.past.length = 0
+      history.future.length = 0
+      syncHistoryState()
+      return
+    }
+    history.future.push(captureSnapshot())
+    applySnapshot(snapshot)
+    syncHistoryState()
+  }, [applySnapshot, captureSnapshot, syncHistoryState])
+
+  const redo = useCallback((): void => {
+    const history = historyRef.current
+    const snapshot = history.future.pop()
+    if (!snapshot) {
+      syncHistoryState()
+      return
+    }
+    if (snapshot.projectId !== projectIdRef.current) {
+      history.past.length = 0
+      history.future.length = 0
+      syncHistoryState()
+      return
+    }
+    history.past.push(captureSnapshot())
+    applySnapshot(snapshot)
+    syncHistoryState()
+  }, [applySnapshot, captureSnapshot, syncHistoryState])
+
+  /** 切换项目 / 重新加载画板时清空历史。 */
+  const clearHistory = useCallback((): void => {
+    historyRef.current = { past: [], future: [] }
+    syncHistoryState()
+  }, [syncHistoryState])
 
   const assetMap = useMemo(() => {
     const map = new Map<string, CanvasAsset>()
@@ -398,16 +686,25 @@ export default function InfiniteCanvas({
     [board.nodes]
   )
 
+  /** 选区包围盒（世界坐标）：缩放基准与屏幕上的选择框共用同一份数据。 */
+  const selectionBounds = useMemo(() => {
+    if (!projectId || board.projectId !== projectId || !selectedIds.size) return null
+    return boundsOfNodes(board.nodes.filter((node) => selectedIds.has(node.id)))
+  }, [board.nodes, board.projectId, projectId, selectedIds])
+
   // 世界网格仍是 24px；缩小时按 24 的整数倍跳点，保证屏幕上的点距不小于 24px。
   const canvasStyle = useMemo<CanvasRootStyle>(() => {
     const zoom = board.viewport.zoom
     const worldStep = GRID_SIZE * Math.max(1, Math.ceil(1 / zoom))
-    return {
+    const style: CanvasRootStyle = {
       '--lx-grid-x': `${board.viewport.x}px`,
       '--lx-grid-y': `${board.viewport.y}px`,
       '--lx-grid-size': `${worldStep * zoom}px`
     }
-  }, [board.viewport.x, board.viewport.y, board.viewport.zoom])
+    // 缩放过程中把鼠标样式透传给整个画布，指针离开手柄也不会跳回 grab。
+    if (resizeHandle) style['--lx-resize-cursor'] = HANDLE_CURSORS[resizeHandle]
+    return style
+  }, [board.viewport.x, board.viewport.y, board.viewport.zoom, resizeHandle])
 
   // ---------------- 加载与保存 ----------------
 
@@ -427,6 +724,9 @@ export default function InfiniteCanvas({
     setPendingText(false)
     dragRef.current = null
     setInteracting(false)
+    setResizeHandle(null)
+    // 历史快照绑定的是旧画板，切换项目必须丢弃。
+    clearHistory()
 
     if (!projectId) {
       // 没有项目：不加载、不保存，只保留退出按钮和居中提示。
@@ -480,7 +780,7 @@ export default function InfiniteCanvas({
         loadedProjectIdRef.current = null
       }
     }
-  }, [projectId, saveBoard])
+  }, [projectId, saveBoard, clearHistory])
 
   // 300ms 防抖保存：自动保存必须同时匹配 projectId 与 board.projectId。
   useEffect(() => {
@@ -589,47 +889,58 @@ export default function InfiniteCanvas({
     })
   }, [])
 
-  const appendNodes = useCallback((newNodes: CanvasNode[]): void => {
-    if (!newNodes.length) return
-    const now = Date.now()
-    setBoard((prev) => {
-      const baseZ = prev.nodes.reduce((max, node) => Math.max(max, node.z), 0)
-      return {
-        ...prev,
-        nodes: [
-          ...prev.nodes,
-          ...newNodes.map((node, index) => ({
-            ...node,
-            z: baseZ + index + 1,
-            createdAt: node.createdAt || now,
-            updatedAt: now
-          }))
-        ],
-        updatedAt: now
-      }
-    })
-  }, [])
+  const appendNodes = useCallback(
+    (newNodes: CanvasNode[]): void => {
+      if (!newNodes.length) return
+      // 新增节点属于可撤销操作：先把变更前的画板记入历史。
+      pushHistory()
+      const now = Date.now()
+      setBoard((prev) => {
+        const baseZ = prev.nodes.reduce((max, node) => Math.max(max, node.z), 0)
+        return {
+          ...prev,
+          nodes: [
+            ...prev.nodes,
+            ...newNodes.map((node, index) => ({
+              ...node,
+              z: baseZ + index + 1,
+              createdAt: node.createdAt || now,
+              updatedAt: now
+            }))
+          ],
+          updatedAt: now
+        }
+      })
+    },
+    [pushHistory]
+  )
 
-  const deleteNodes = useCallback((ids: Set<string>): void => {
-    if (!ids.size) return
-    setBoard((prev) => {
-      const nodes = prev.nodes
-        .filter((node) => !ids.has(node.id))
-        .map((node) => {
-          if (node.kind !== 'group' || !node.childIds?.length) return node
-          const childIds = node.childIds.filter((childId) => !ids.has(childId))
-          if (childIds.length === node.childIds.length) return node
-          return { ...node, childIds, updatedAt: Date.now() }
-        })
-      return { ...prev, nodes, updatedAt: Date.now() }
-    })
-    setSelectedIds((prev) => {
-      const next = new Set(prev)
-      for (const id of ids) next.delete(id)
-      return next
-    })
-    if (editingIdRef.current && ids.has(editingIdRef.current)) setEditingId(null)
-  }, [])
+  const deleteNodes = useCallback(
+    (ids: Set<string>): void => {
+      if (!ids.size) return
+      // 只有确实删掉了节点才记历史，避免空操作把撤销栈撑大。
+      if (!boardRef.current.nodes.some((node) => ids.has(node.id))) return
+      pushHistory()
+      setBoard((prev) => {
+        const nodes = prev.nodes
+          .filter((node) => !ids.has(node.id))
+          .map((node) => {
+            if (node.kind !== 'group' || !node.childIds?.length) return node
+            const childIds = node.childIds.filter((childId) => !ids.has(childId))
+            if (childIds.length === node.childIds.length) return node
+            return { ...node, childIds, updatedAt: Date.now() }
+          })
+        return { ...prev, nodes, updatedAt: Date.now() }
+      })
+      setSelectedIds((prev) => {
+        const next = new Set(prev)
+        for (const id of ids) next.delete(id)
+        return next
+      })
+      if (editingIdRef.current && ids.has(editingIdRef.current)) setEditingId(null)
+    },
+    [pushHistory]
+  )
 
   const deleteSelected = useCallback((): void => {
     deleteNodes(selectedIdsRef.current)
@@ -730,8 +1041,8 @@ export default function InfiniteCanvas({
     [appendAssets]
   )
 
-  /** 粘贴的素材一律放在当前视窗中心（网格模式再吸附）。 */
-  const placeAssetAtCenter = useCallback(
+  /** 截图素材落在当前视窗中心（网格模式下吸附到 24px 网格）。 */
+  const placeScreenshotAsset = useCallback(
     (asset: CanvasAsset): void => {
       const center = viewportCenter()
       const size = sizeOfAsset(asset)
@@ -745,89 +1056,53 @@ export default function InfiniteCanvas({
     [appendNodes, viewportCenter]
   )
 
-  const handlePastedImage = useCallback(
-    async (dataUrl: string, name: string, targetProjectId: string): Promise<void> => {
-      if (projectIdRef.current !== targetProjectId) return
-      const asset = await importDataUrl(dataUrl, name, targetProjectId)
-      if (!asset || projectIdRef.current !== targetProjectId) return
-      placeAssetAtCenter(asset)
-    },
-    [importDataUrl, placeAssetAtCenter]
-  )
-
-  // 系统级 Ctrl+V：有图片就导入到视窗中心；文字编辑中不拦截。
-  useEffect(() => {
-    const onPaste = (event: ClipboardEvent): void => {
-      const target = event.target as HTMLElement | null
-      if (
-        target &&
-        (target.isContentEditable ||
-          target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT')
-      ) {
-        return
-      }
-      const targetProjectId = projectIdRef.current
-      if (!targetProjectId) return
-      const items = event.clipboardData?.items
-      if (!items) return
-      for (const item of Array.from(items)) {
-        if (!item.type.startsWith('image/')) continue
-        const file = item.getAsFile()
-        if (!file) continue
-        event.preventDefault()
-        void (async () => {
-          try {
-            const dataUrl = await readFileAsDataUrl(file)
-            await handlePastedImage(dataUrl, file.name || '粘贴图片.png', targetProjectId)
-          } catch (error) {
-            message.error(errorText(error, '读取剪贴板图片失败'))
-          }
-        })()
-        break
-      }
-    }
-    document.addEventListener('paste', onPaste)
-    return () => document.removeEventListener('paste', onPaste)
-  }, [handlePastedImage])
-
-  const pasteFromClipboard = useCallback(async (): Promise<void> => {
-    const targetProjectId = projectIdRef.current
-    if (!targetProjectId) {
-      message.warning('请先在顶部选择项目后再进入无限画布')
-      return
-    }
+  /** 截图按钮 / 快捷键：只负责唤起主进程的截图覆盖层，结果由 App 经 pendingScreenshot 推回。 */
+  const takeScreenshot = useCallback(async (): Promise<void> => {
     try {
-      const result = await api.canvas.clipboardImage()
-      if (projectIdRef.current !== targetProjectId) return
-      if (!result.ok) {
-        message.error(result.error || '读取剪贴板失败')
-        return
-      }
-      if (!result.data?.dataUrl) {
-        message.info('剪贴板里没有图片')
-        return
-      }
-      await handlePastedImage(result.data.dataUrl, `粘贴图片-${Date.now()}.png`, targetProjectId)
-    } catch (error) {
-      message.error(errorText(error, '读取剪贴板失败'))
-    }
-  }, [handlePastedImage])
-
-  const captureScreen = useCallback(async (): Promise<void> => {
-    try {
-      const result = await api.canvas.captureScreen()
-      if (!result.ok) {
-        message.error(result.error || '截图失败')
-        return
-      }
-      // 不自动创建节点：截图已经在剪贴板里，由用户 Ctrl+V 粘到画布中心。
-      message.success('截图已复制到剪贴板，按 Ctrl+V 粘贴到画布中心')
+      const result = await api.screenshot.take()
+      if (!result.ok) message.error(result.error || '截图失败')
     } catch (error) {
       message.error(errorText(error, '截图失败'))
     }
   }, [])
+
+  // 截图结果导入：画板已加载且项目匹配时才执行，导入成功 / 失败都要消费掉，
+  // 否则 App 里这条 pendingScreenshot 会一直挂着，下次进画布还会重复导入。
+  useEffect(() => {
+    if (!pendingScreenshot || !pendingScreenshot.dataUrl) return
+    if (!projectId || loading) return
+    if (board.projectId !== projectId) return
+    if (loadedProjectIdRef.current !== projectId) return
+    // 按对象引用去重：同一条结果在 App 清空状态前可能触发多次 effect。
+    if (screenshotBusyRef.current || handledScreenshotRef.current.has(pendingScreenshot)) return
+
+    const dataUrl = pendingScreenshot.dataUrl
+    const targetProjectId = projectId
+    const shot = pendingScreenshot
+    screenshotBusyRef.current = true
+    let consumed = false
+    const consume = (): void => {
+      if (consumed) return
+      consumed = true
+      handledScreenshotRef.current.add(shot)
+      screenshotBusyRef.current = false
+      onScreenshotConsumedRef.current?.()
+    }
+
+    const run = async (): Promise<void> => {
+      try {
+        const asset = await importDataUrl(dataUrl, `截图-${Date.now()}.png`, targetProjectId)
+        if (projectIdRef.current !== targetProjectId) return
+        if (!asset) return
+        placeScreenshotAsset(asset)
+      } catch (error) {
+        message.error(errorText(error, '截图导入到画布失败'))
+      } finally {
+        consume()
+      }
+    }
+    void run()
+  }, [pendingScreenshot, projectId, loading, board.projectId, importDataUrl, placeScreenshotAsset])
 
   const chooseFiles = useCallback(async (): Promise<void> => {
     const targetProjectId = projectIdRef.current
@@ -984,6 +1259,7 @@ export default function InfiniteCanvas({
       message.warning('请先选中要取消的分组')
       return
     }
+    pushHistory()
     const ids = new Set(groups.map((group) => group.id))
     // 建组时没有改写子节点 z，删除 group 即可恢复子节点原有层级。
     setBoard((prev) => ({
@@ -993,7 +1269,7 @@ export default function InfiniteCanvas({
     }))
     setSelectedIds(new Set())
     message.success('已取消分组')
-  }, [])
+  }, [pushHistory])
 
   const fitToView = useCallback((): void => {
     const nodes = boardRef.current.nodes
@@ -1064,21 +1340,32 @@ export default function InfiniteCanvas({
     }
   }, [])
 
-  const commitText = useCallback((nodeId: string, element: HTMLDivElement): void => {
-    const wrapper = element.closest('.lx-canvas-node')
-    const measured =
-      wrapper instanceof HTMLElement ? Math.ceil(wrapper.offsetHeight) : TEXT_HEIGHT
-    const height = Math.max(TEXT_HEIGHT, measured)
-    const text = element.innerText
-    setBoard((prev) => ({
-      ...prev,
-      nodes: prev.nodes.map((node) =>
-        node.id === nodeId ? { ...node, text, height, updatedAt: Date.now() } : node
-      ),
-      updatedAt: Date.now()
-    }))
-    setEditingId(null)
-  }, [])
+  const commitText = useCallback(
+    (nodeId: string, element: HTMLDivElement): void => {
+      const wrapper = element.closest('.lx-canvas-node')
+      const measured =
+        wrapper instanceof HTMLElement ? Math.ceil(wrapper.offsetHeight) : TEXT_HEIGHT
+      const height = Math.max(TEXT_HEIGHT, measured)
+      const text = element.innerText
+      const current = boardRef.current.nodes.find((node) => node.id === nodeId)
+      // 内容与高度都没变（只是点进点出）时不写历史，避免撤销栈被空编辑塞满。
+      if (!current || (current.text === text && Math.abs(current.height - height) < 1)) {
+        setEditingId(null)
+        return
+      }
+      pushHistory()
+      const now = Date.now()
+      setBoard((prev) => ({
+        ...prev,
+        nodes: prev.nodes.map((node) =>
+          node.id === nodeId ? { ...node, text, height, updatedAt: now } : node
+        ),
+        updatedAt: now
+      }))
+      setEditingId(null)
+    },
+    [pushHistory]
+  )
 
   const blurEditing = useCallback((): void => {
     if (!editingIdRef.current) return
@@ -1160,6 +1447,8 @@ export default function InfiniteCanvas({
         target.closest('.lx-canvas-toolbar') ||
         target.closest('.lx-canvas-topmost') ||
         target.closest('.lx-canvas-node') ||
+        // 选择框 / 缩放手柄自己处理按下，不能触发画布平移。
+        target.closest('.lx-canvas-selection') ||
         target.closest('.lx-canvas-hint')
       ) {
         return
@@ -1192,6 +1481,8 @@ export default function InfiniteCanvas({
       event.stopPropagation()
       blurEditing()
 
+      // 手势开始前先拍快照（此时选中状态还没变），松手时若真移动过才压入历史。
+      const snapshot = captureSnapshot()
       const selection = new Set(selectedIdsRef.current)
       if (event.ctrlKey || event.metaKey) {
         // Ctrl / Cmd 点击只切换选中，不启动拖动。
@@ -1225,12 +1516,64 @@ export default function InfiniteCanvas({
         startClientY: event.clientY,
         zoom: boardRef.current.viewport.zoom,
         moved: false,
+        snapshot,
         anchorId: node.id,
         start
       }
       setInteracting(true)
     },
-    [blurEditing]
+    [blurEditing, captureSnapshot]
+  )
+
+  /**
+   * 缩放手柄按下：以当前选区包围盒为基准，把「选中节点 + 分组子节点」的原始几何都拍下来，
+   * 拖动过程中按比例重算，松手时只压入一次历史。
+   */
+  const handleResizeMouseDown = useCallback(
+    (event: ReactMouseEvent<HTMLSpanElement>, handle: ResizeHandle): void => {
+      if (event.button !== 0) return
+      event.preventDefault()
+      event.stopPropagation()
+      const box = selectionBounds
+      if (!box) return
+      blurEditing()
+
+      const selectedNodes = boardRef.current.nodes.filter((node) =>
+        selectedIdsRef.current.has(node.id)
+      )
+      // 分组节点要带着 childIds 一起缩放，否则子节点会留在原地。
+      const targetIds = new Set(selectedNodes.map((node) => node.id))
+      for (const node of selectedNodes) {
+        if (node.kind === 'group' && node.childIds) {
+          for (const childId of node.childIds) targetIds.add(childId)
+        }
+      }
+      const start = new Map<string, Rect>()
+      for (const node of boardRef.current.nodes) {
+        if (!targetIds.has(node.id)) continue
+        start.set(node.id, {
+          x: node.x,
+          y: node.y,
+          width: node.width,
+          height: node.height
+        })
+      }
+      if (!start.size) return
+      dragRef.current = {
+        kind: 'resize',
+        handle,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        zoom: boardRef.current.viewport.zoom,
+        moved: false,
+        snapshot: captureSnapshot(),
+        box,
+        start
+      }
+      setResizeHandle(handle)
+      setInteracting(true)
+    },
+    [blurEditing, captureSnapshot, selectionBounds]
   )
 
   const handleNodeDoubleClick = useCallback(
@@ -1269,6 +1612,21 @@ export default function InfiniteCanvas({
             y: drag.startY + deltaY
           },
           updatedAt: Date.now()
+        }))
+        return
+      }
+      if (drag.kind === 'resize') {
+        // 缩放：按包围盒比例重算每个节点，实时写回画板（松手时才记一次历史）。
+        const next = resizeRects(drag, deltaX / drag.zoom, deltaY / drag.zoom, event.shiftKey)
+        const now = Date.now()
+        setBoard((prev) => ({
+          ...prev,
+          nodes: prev.nodes.map((node) => {
+            const rect = next.get(node.id)
+            if (!rect) return node
+            return { ...node, ...rect, updatedAt: now }
+          }),
+          updatedAt: now
         }))
         return
       }
@@ -1326,14 +1684,25 @@ export default function InfiniteCanvas({
       if (!drag) return
       dragRef.current = null
       setInteracting(false)
-      if (drag.kind === 'pan' && !drag.moved && drag.button === 0) {
-        handleCanvasClick(event.clientX, event.clientY)
+      setResizeHandle(null)
+      if (!drag.moved) {
+        // 没有真正拖动：平移手势退化为一次点击（放置 / 取消选中）。
+        if (drag.kind === 'pan' && drag.button === 0) {
+          handleCanvasClick(event.clientX, event.clientY)
+        }
+        return
       }
+      // 拖动 / 缩放只在手势结束时入栈一次，不会留下空历史。
+      if (drag.kind !== 'pan') pushSnapshot(drag.snapshot)
     }
 
     const handleWindowBlur = (): void => {
+      const drag = dragRef.current
       dragRef.current = null
       setInteracting(false)
+      setResizeHandle(null)
+      // 手势被打断但节点已经被改过：补记一次历史，避免出现无法撤销的改动。
+      if (drag && drag.kind !== 'pan' && drag.moved) pushSnapshot(drag.snapshot)
     }
 
     window.addEventListener('mousemove', handleMouseMove)
@@ -1344,7 +1713,7 @@ export default function InfiniteCanvas({
       window.removeEventListener('mouseup', handleMouseUp)
       window.removeEventListener('blur', handleWindowBlur)
     }
-  }, [handleCanvasClick])
+  }, [handleCanvasClick, pushSnapshot])
 
   // 滚轮缩放：以鼠标所在世界点为锚点。
   useEffect(() => {
@@ -1378,15 +1747,11 @@ export default function InfiniteCanvas({
     return () => root.removeEventListener('wheel', handleWheel)
   }, [])
 
-  // 快捷键：Esc 取消 / Delete 删除 / F 适应 / Ctrl(⌘)+0 重置缩放。
+  // 快捷键：可配置动作全部走 shortcuts 映射，Esc / Delete / F / Ctrl(⌘)+0 保留固定行为。
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
       const modifier = event.ctrlKey || event.metaKey
-      if (modifier && event.key === '0') {
-        event.preventDefault()
-        resetZoom()
-        return
-      }
+      // Escape 在任何情况下都要能退出编辑 / 取消放置状态，所以放在最前面。
       if (event.key === 'Escape') {
         if (editingIdRef.current) {
           const active = document.activeElement
@@ -1405,7 +1770,67 @@ export default function InfiniteCanvas({
           target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT')
+      // 输入框 / 文字编辑中的按键全部交给系统处理，Ctrl+Z 保留文本撤销。
       if (isTyping) return
+
+      const map = shortcutsRef.current
+      // 必须先判 Ctrl+Shift+Z：matchesCanvasShortcut 是精确匹配（shift 也要一致）。
+      if (matchesCanvasShortcut(event, map.redo)) {
+        event.preventDefault()
+        redo()
+        return
+      }
+      if (matchesCanvasShortcut(event, map.undo)) {
+        event.preventDefault()
+        undo()
+        return
+      }
+      if (matchesCanvasShortcut(event, map.placementFree)) {
+        event.preventDefault()
+        changePlacement('free')
+        return
+      }
+      if (matchesCanvasShortcut(event, map.placementGrid)) {
+        event.preventDefault()
+        changePlacement('grid')
+        return
+      }
+      if (matchesCanvasShortcut(event, map.placementClick)) {
+        event.preventDefault()
+        changePlacement('click')
+        return
+      }
+      if (matchesCanvasShortcut(event, map.addText)) {
+        event.preventDefault()
+        addText()
+        return
+      }
+      if (matchesCanvasShortcut(event, map.importAssets)) {
+        event.preventDefault()
+        void chooseFiles()
+        return
+      }
+      if (matchesCanvasShortcut(event, map.screenshot)) {
+        event.preventDefault()
+        void takeScreenshot()
+        return
+      }
+      if (matchesCanvasShortcut(event, map.group)) {
+        event.preventDefault()
+        groupSelected()
+        return
+      }
+      if (matchesCanvasShortcut(event, map.ungroup)) {
+        event.preventDefault()
+        ungroupSelected()
+        return
+      }
+
+      if (modifier && event.key === '0') {
+        event.preventDefault()
+        resetZoom()
+        return
+      }
       if (event.key === 'Delete' || event.key === 'Backspace') {
         // 没有选中时也要拦下 Backspace，避免 Electron 开发模式下触发页面前进 / 后退。
         event.preventDefault()
@@ -1419,7 +1844,19 @@ export default function InfiniteCanvas({
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [deleteSelected, fitToView, resetZoom])
+  }, [
+    addText,
+    changePlacement,
+    chooseFiles,
+    deleteSelected,
+    fitToView,
+    groupSelected,
+    redo,
+    resetZoom,
+    takeScreenshot,
+    undo,
+    ungroupSelected
+  ])
 
   // ---------------- 渲染 ----------------
 
@@ -1431,7 +1868,15 @@ export default function InfiniteCanvas({
       // 分组在数据里 z 最高，但视觉上要垫在子节点后面。
       zIndex: node.kind === 'group' ? node.z : zOffset + node.z
     }
-    if (node.kind !== 'text') style.height = node.height
+    if (node.kind === 'text' && editingId === node.id) {
+      // 编辑时放开高度让内容自动撑开，commitText 再按实际高度写回；
+      // 下限取当前高度，避免双击编辑把用户手动缩放的高度直接压回默认值。
+      style.height = 'auto'
+      style.minHeight = Math.max(TEXT_HEIGHT, node.height)
+    } else {
+      // 文字节点同样吃缩放后的高度（未编辑时高度以数据为准）。
+      style.height = node.height
+    }
     return style
   }
 
@@ -1548,11 +1993,24 @@ export default function InfiniteCanvas({
 
   const pendingCount = pendingAssets.length
 
+  // 选择框用屏幕坐标渲染：边框 / 手柄的粗细不随 zoom 变化。
+  const selectionScreenRect =
+    selectionBounds && !editingId && projectId && board.projectId === projectId
+      ? {
+          left: board.viewport.x + selectionBounds.x * board.viewport.zoom,
+          top: board.viewport.y + selectionBounds.y * board.viewport.zoom,
+          width: selectionBounds.width * board.viewport.zoom,
+          height: selectionBounds.height * board.viewport.zoom
+        }
+      : null
+
   // Portal 到 body：避免被 App 内容区 / Layout 的 z-index 层叠上下文困住，确保真正整页覆盖。
   return createPortal(
     <div
       ref={rootRef}
-      className={`lx-canvas${interacting ? ' is-interacting' : ''}`}
+      className={`lx-canvas${interacting ? ' is-interacting' : ''}${
+        resizeHandle ? ' is-resizing' : ''
+      }`}
       style={canvasStyle}
       onMouseDown={handleRootMouseDown}
       onDragOver={(event) => {
@@ -1573,12 +2031,50 @@ export default function InfiniteCanvas({
         {projectId && board.projectId === projectId ? orderedNodes.map(renderNode) : null}
       </div>
 
+      {selectionScreenRect && (
+        <div
+          className="lx-canvas-selection"
+          style={{
+            left: selectionScreenRect.left,
+            top: selectionScreenRect.top,
+            width: selectionScreenRect.width,
+            height: selectionScreenRect.height
+          }}
+        >
+          {RESIZE_HANDLES.map((handle) => (
+            <span
+              key={handle}
+              className={`lx-canvas-handle lx-canvas-handle--${handle}`}
+              data-handle={handle}
+              onMouseDown={(event) => handleResizeMouseDown(event, handle)}
+            />
+          ))}
+        </div>
+      )}
+
       <div
         className={`lx-canvas-toolbar${projectId ? '' : ' is-empty'}`}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <ToolButton title="退出画布" onClick={onExit}>
           <LogoutOutlined />
+        </ToolButton>
+
+        <div className="lx-canvas-tool-sep" />
+
+        <ToolButton
+          title={`撤销（${formatCanvasShortcut(shortcuts.undo)}）`}
+          disabled={!historyState.canUndo}
+          onClick={undo}
+        >
+          <UndoOutlined />
+        </ToolButton>
+        <ToolButton
+          title={`回退撤销（${formatCanvasShortcut(shortcuts.redo)}）`}
+          disabled={!historyState.canRedo}
+          onClick={redo}
+        >
+          <RedoOutlined />
         </ToolButton>
 
         <div className="lx-canvas-tool-sep" />
@@ -1624,18 +2120,10 @@ export default function InfiniteCanvas({
         <ToolButton
           title="截图"
           onClick={() => {
-            void captureScreen()
+            void takeScreenshot()
           }}
         >
           <CameraOutlined />
-        </ToolButton>
-        <ToolButton
-          title="粘贴"
-          onClick={() => {
-            void pasteFromClipboard()
-          }}
-        >
-          <SnippetsOutlined />
         </ToolButton>
 
         <div className="lx-canvas-tool-sep" />

@@ -12,6 +12,9 @@ import { runAutoCleanIfDue } from './settings'
 import { closeAllPropertiesWatch } from './properties'
 import { handleCanvasProtocol } from './canvas'
 import { handleBrandProtocol } from './brand'
+import { registerScreenshotIpc } from './screenshot'
+import { refreshGlobalCanvasShortcuts, registerShortcutIpc, unregisterGlobalCanvasShortcuts } from './shortcuts'
+import { setMainWindow } from './window/state'
 import { CANVAS_PROTOCOL, BRAND_PROTOCOL } from '@shared/types'
 import { flushLogQueueSync, initLogger, logError, logInfo } from '@/util/logger'
 import { isSafeExternalUrl } from '@/util/security'
@@ -124,6 +127,12 @@ function createWindow(): void {
   })
 
   mainWindow.on('ready-to-show', () => mainWindow?.show())
+  // 截图覆盖层 / 全局快捷键要把结果送回主窗口，统一走 window/state 的单例。
+  setMainWindow(mainWindow)
+  mainWindow.on('closed', () => {
+    setMainWindow(null)
+    mainWindow = null
+  })
 
   const webContents = mainWindow.webContents
 
@@ -209,9 +218,13 @@ if (gotSingleInstanceLock) {
     registerCommonIpc()
     registerWindowIpc()
     registerAllFeatures()
+    registerScreenshotIpc()
+    registerShortcutIpc()
     // 启动时按设置执行一次「长时间无操作项目的缩略图」自动清理（内部有 24h 节流）
     runAutoCleanIfDue()
     createWindow()
+    // 主窗口创建后再注册系统级截图键，避免启动瞬间截图结果没有窗口可投递
+    refreshGlobalCanvasShortcuts()
     showStoreWarning()
 
     app.on('activate', () => {
@@ -233,6 +246,7 @@ app.on('will-quit', (event) => {
   if (quitting) return
   event.preventDefault()
   quitting = true
+  unregisterGlobalCanvasShortcuts()
   closeAllPropertiesWatch()
   void Promise.resolve(waitForStorageMigration())
     .catch((err) => logError('退出前的数据迁移失败', err))
