@@ -1,6 +1,6 @@
 {
   "name": "design-file-manager",
-  "version": "0.29.3",
+  "version": "0.30.0",
   "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "秋栀大宝宝",
@@ -100,10 +100,10 @@
     "build": "electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
     "start": "electron-vite preview",
-    "pack": "electron-vite build && electron-builder --dir",
-    "dist": "electron-vite build && electron-builder",
-    "dist:mac": "electron-vite build && electron-builder --mac",
-    "dist:win": "electron-vite build && electron-builder --win nsis --x64",
+    "pack": "electron-vite build && electron-builder --dir --config.electronDist=node_modules/electron/dist",
+    "dist": "electron-vite build && electron-builder --config.electronDist=node_modules/electron/dist",
+    "dist:mac": "electron-vite build && electron-builder --mac --config.electronDist=node_modules/electron/dist",
+    "dist:win": "electron-vite build && electron-builder --win nsis --x64 --config.electronDist=node_modules/electron/dist",
     "test": "node --test tests/regressions.cjs",
     "dist:win:cross": "electron-vite build && node tools/build-windows-cross.cjs"
   },
@@ -142,5 +142,5 @@
   "engines": {
     "node": ">=22.12.0"
   },
-  "_changeNotice": "2026-12-01: Release 0.29.3 detects the Illustrator placeholder page and uses the embedded XMP preview instead."
+  "_changeNotice": "2026-12-02: Release 0.30.0 adds infinite-canvas resize, undo/redo, configurable shortcuts and a global screenshot overlay."
 }

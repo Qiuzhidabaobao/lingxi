@@ -136,6 +136,17 @@
   box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.45);
 }
 
+/* 撤销 / 回退撤销在无历史时禁用。 */
+.lx-canvas-tool:disabled,
+.lx-canvas-tool:disabled:hover,
+.lx-canvas-tool:disabled:active {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  color: rgba(255, 255, 255, 0.22);
+  cursor: default;
+}
+
 .lx-canvas-tool .anticon {
   font-size: 16px;
 }
@@ -235,6 +246,100 @@
 .lx-canvas-node.is-selected {
   outline-color: rgba(255, 255, 255, 0.9);
   box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55), 0 16px 40px rgba(0, 0, 0, 0.6);
+}
+
+/* ---------------- 选区与缩放手柄 ---------------- */
+
+/* 选择框用屏幕坐标渲染（不参与 world 的 scale），所以边框粗细与 zoom 无关。 */
+.lx-canvas-selection {
+  position: absolute;
+  z-index: 25;
+  box-sizing: border-box;
+  border: 1px solid rgba(120, 180, 255, 0.9);
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
+  /* 框体本身不吃事件：框内空白依然可以点击取消选中 / 拖动节点。 */
+  pointer-events: none;
+}
+
+.lx-canvas-handle {
+  position: absolute;
+  box-sizing: border-box;
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid #0a0a0a;
+  border-radius: 2px;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  pointer-events: auto;
+  transform: translate(-50%, -50%);
+}
+
+/* 边手柄做成长条，比如角手柄更好点中。 */
+.lx-canvas-handle--n,
+.lx-canvas-handle--s {
+  width: 20px;
+  height: 8px;
+}
+
+.lx-canvas-handle--e,
+.lx-canvas-handle--w {
+  width: 8px;
+  height: 20px;
+}
+
+.lx-canvas-handle--nw {
+  left: 0;
+  top: 0;
+  cursor: nwse-resize;
+}
+
+.lx-canvas-handle--n {
+  left: 50%;
+  top: 0;
+  cursor: ns-resize;
+}
+
+.lx-canvas-handle--ne {
+  left: 100%;
+  top: 0;
+  cursor: nesw-resize;
+}
+
+.lx-canvas-handle--e {
+  left: 100%;
+  top: 50%;
+  cursor: ew-resize;
+}
+
+.lx-canvas-handle--se {
+  left: 100%;
+  top: 100%;
+  cursor: nwse-resize;
+}
+
+.lx-canvas-handle--s {
+  left: 50%;
+  top: 100%;
+  cursor: ns-resize;
+}
+
+.lx-canvas-handle--sw {
+  left: 0;
+  top: 100%;
+  cursor: nesw-resize;
+}
+
+.lx-canvas-handle--w {
+  left: 0;
+  top: 50%;
+  cursor: ew-resize;
+}
+
+/* 缩放中：整个画布统一切成手柄对应的鼠标样式，指针离开手柄也不会跳回 grab。 */
+.lx-canvas.is-resizing,
+.lx-canvas.is-resizing * {
+  cursor: var(--lx-resize-cursor, nwse-resize) !important;
 }
 
 /* 右上角删除小按钮：悬停 / 选中时出现。 */
@@ -412,8 +517,9 @@
 /* ---------------- 文字 ---------------- */
 
 .lx-canvas-node--text {
-  min-height: 60px;
   padding: 12px 16px;
+  /* 高度由节点数据决定（可缩放），内容超出就裁掉；编辑时高度自动放开。 */
+  overflow: hidden;
   border-color: rgba(255, 255, 255, 0.14);
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.035);

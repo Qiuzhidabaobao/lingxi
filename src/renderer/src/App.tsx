@@ -14,6 +14,9 @@ import SettingsDrawer from './features/settings/SettingsDrawer'
 import ExternalFileDrop from './features/files/ExternalFileDrop'
 import InfiniteCanvas from './features/canvas/InfiniteCanvas'
 import { contrastTextFor, useAppearanceStore } from './appearance/store'
+import { api } from './api'
+import { DEFAULT_CANVAS_SHORTCUTS, normalizeCanvasShortcuts } from '@shared/canvasShortcuts'
+import { EVT, type ScreenshotResult } from '@shared/types'
 
 const { Sider, Content } = Layout
 
@@ -23,8 +26,15 @@ const menuModules = featureModules.filter((f) => f.key !== 'projects')
 const canvasMenuItem = { key: 'canvas', title: '无限画布', icon: DeploymentUnitOutlined }
 
 export default function App(): JSX.Element {
-  const { currentProjectId, currentProjectName, activeFeature, setProject, setFeature } =
-    useAppStore()
+  const {
+    currentProjectId,
+    currentProjectName,
+    activeFeature,
+    canvasShortcuts,
+    setCanvasShortcuts,
+    setProject,
+    setFeature
+  } = useAppStore()
   const projects = useAppStore((s) => s.projects)
   const refreshProjects = useAppStore((s) => s.refreshProjects)
   const {
@@ -36,6 +46,44 @@ export default function App(): JSX.Element {
     contentBgColor
   } = useAppearanceStore()
   const [settingsOpen, setSettingsOpen] = useState(false)
+  /** 截图覆盖层确认后的裁剪结果；进入画布后由 InfiniteCanvas 导入。 */
+  const [pendingScreenshot, setPendingScreenshot] = useState<ScreenshotResult | null>(null)
+
+  // 快捷键保存在主进程设置里：启动时读一次，设置页保存后由 appStore 同步更新。
+  useEffect(() => {
+    let alive = true
+    void api.settings
+      .get()
+      .then((res) => {
+        if (!alive || !res.ok || !res.data) return
+        const normalized = normalizeCanvasShortcuts(res.data.canvasShortcuts)
+        setCanvasShortcuts(normalized.error ? { ...DEFAULT_CANVAS_SHORTCUTS } : normalized.map)
+      })
+      .catch(() => undefined)
+    return () => {
+      alive = false
+    }
+  }, [setCanvasShortcuts])
+
+  // 全局截图快捷键 / 画布截图按钮确认后，主进程推回裁剪结果：
+  // 有项目就切到画布并交给 InfiniteCanvas 导入；没有项目时截图已在剪贴板里，提示用户先选项目。
+  useEffect(() => {
+    return window.api.on(EVT.screenshotResult, (raw) => {
+      const payload = raw as ScreenshotResult | null
+      if (!payload || typeof payload.dataUrl !== 'string') return
+      if (!useAppStore.getState().currentProjectId) {
+        message.warning('截图已复制到剪贴板；请先在顶部选择项目，再进入无限画布')
+        return
+      }
+      setPendingScreenshot(payload)
+      setFeature('canvas')
+    })
+  }, [setFeature])
+
+  // 切换项目时丢弃上一个项目未消费的截图，避免导入到错误项目。
+  useEffect(() => {
+    setPendingScreenshot(null)
+  }, [currentProjectId])
 
   // 项目列表存在全局 store 里：启动时拉一次，窗口重新获得焦点时再校准一次
   // （新建 / 改名 / 删除项目后由项目管理页直接写入 store，顶部下拉即时同步）
@@ -96,6 +144,9 @@ export default function App(): JSX.Element {
         <InfiniteCanvas
           onExit={() => setFeature('files')}
           projectId={currentProjectId}
+          shortcuts={canvasShortcuts}
+          pendingScreenshot={pendingScreenshot}
+          onScreenshotConsumed={() => setPendingScreenshot(null)}
         />
       </div>
     )
