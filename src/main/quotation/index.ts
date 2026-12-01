@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.29.0 兼容旧报价并保存工艺、议定总价与确认状态。
 // 2026-12-01 · 0.28.2 隔离报价附件并增加发布前确认。
 import { handleIpc } from '@/util/ipc'
 // 报价单模块 —— 报价单的增删查（持久化到 store）与 Excel 导出。
@@ -18,6 +19,7 @@ import {
   type QuotationRow
 } from '@shared/types'
 import { store } from '@/store'
+import { quoteAmountFen, quoteLineTotalFen } from '@shared/accounting'
 import { approvedSnapshot, hasFinalLabel } from '@/files/approvedVersion'
 import { sha256File } from '@/util/fileDigest'
 import { isPickedPath } from '@/util/pickedPaths'
@@ -390,8 +392,12 @@ async function writeQuotationXlsx(
   // 报价单没设置 logo 时，自动使用软件级「我的 LOGO」；只影响本次导出，不回写数据库
   addLogo(workbook, worksheet, header.logoDataUrl || getMyLogoDataUrl() || undefined)
 
-  // 第 2 行：列头（8 个旧列 + 新增「附件」）
+  const rows = Array.isArray(quotation.rows) ? quotation.rows : []
+  const includeProcess = rows.some((row) => row.process)
+  if (includeProcess) worksheet.getColumn(10).width = 24
+  // 工艺仅在使用时追加，原布局和附件列保持兼容。
   const columnLabels = ['编号', '项目', '材质', '尺寸', '缩略图', '单价', '数量', '总价', '附件']
+  if (includeProcess) columnLabels.push('工艺')
   const headerRow = worksheet.getRow(2)
   headerRow.height = 24
   columnLabels.forEach((label, index) => {
@@ -404,7 +410,6 @@ async function writeQuotationXlsx(
   })
 
   // 第 3 行起：数据行
-  const rows = Array.isArray(quotation.rows) ? quotation.rows : []
   // 9 列（A~I）的对齐方式；第 9 列「附件」左对齐
   const horizontal: Array<'left' | 'center' | 'right'> = [
     'center',
@@ -418,6 +423,7 @@ async function writeQuotationXlsx(
     'left'
   ]
 
+  let totalFen = 0
   rows.forEach((row, index) => {
     const rowNumber = 3 + index
     const dataRow = worksheet.getRow(rowNumber)
@@ -447,9 +453,14 @@ async function writeQuotationXlsx(
       cell.border = fullBorder()
     })
 
-    // 第 8 列「总价」写公式：改单价 / 数量后由 Excel 重算，不再写死 unitPrice * quantity
+    let lineFen: number
+    try { lineFen = quoteLineTotalFen({ ...row, unitPrice, quantity }) }
+    catch { lineFen = Math.round(unitPrice * quantity * 100) }
+    totalFen += lineFen
     const totalPriceCell = dataRow.getCell(8)
-    totalPriceCell.value = { formula: `F${rowNumber}*G${rowNumber}` }
+    totalPriceCell.value = row.totalPrice === undefined
+      ? { formula: `ROUND(F${rowNumber}*G${rowNumber},2)`, result: lineFen / 100 }
+      : lineFen / 100
     totalPriceCell.alignment = { horizontal: horizontal[7], vertical: 'middle' }
     totalPriceCell.border = fullBorder()
 
@@ -470,6 +481,12 @@ async function writeQuotationXlsx(
     linkCell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true }
     linkCell.border = fullBorder()
 
+    if (includeProcess) {
+      const cell = dataRow.getCell(10)
+      cell.value = row.process ?? ''
+      cell.border = fullBorder()
+      cell.alignment = { vertical: 'middle', wrapText: true }
+    }
     addRowThumbnail(workbook, worksheet, quotation, row, rowNumber)
   })
 
@@ -484,7 +501,7 @@ async function writeQuotationXlsx(
   // 合计行第 8 列同样是公式：对数据行的总价求和；没有数据行时写 0（避免 SUM 空区间）
   const totalValueCell = totalRow.getCell(8)
   totalValueCell.value =
-    rows.length > 0 ? { formula: `SUM(H3:H${totalRowNumber - 1})` } : 0
+    rows.length > 0 ? { formula: `SUM(H3:H${totalRowNumber - 1})`, result: totalFen / 100 } : 0
   totalValueCell.numFmt = '0.00'
 
   for (let col = 1; col <= 8; col++) {
@@ -505,9 +522,13 @@ export function registerQuotationIpc(): void {
     CH.quotationList,
     async (_e, args: { projectId: string }): Promise<IpcResult<Quotation[]>> => {
       try {
+        const confirmed = new Map(store.data.accounting.orders
+          .filter((order) => order.projectId === args?.projectId)
+          .map((order) => [order.quotationId, { orderId: order.id, confirmedOn: order.confirmedOn }]))
         const list = store.data.quotations
           .filter((q) => q.projectId === args?.projectId)
           .sort((a, b) => b.updatedAt - a.updatedAt)
+          .map((q) => ({ ...q, confirmation: confirmed.get(q.id) }))
         return { ok: true, data: list }
       } catch (err) {
         return { ok: false, error: failMessage(err, '读取报价单列表失败') }
@@ -536,6 +557,9 @@ export function registerQuotationIpc(): void {
         const id = incoming.id || nanoid()
         const index = store.data.quotations.findIndex((q) => q.id === id)
         const previous = store.data.quotations[index]
+        if (store.data.accounting.orders.some((order) => order.quotationId === id)) {
+          return { ok: false, error: '已确认的报价已锁定，可继续查看和导出' }
+        }
         if (!store.getProjectRoot(incoming.projectId) ||
             (previous && previous.projectId !== incoming.projectId)) {
           return { ok: false, error: '报价单所属项目无效' }
@@ -545,6 +569,10 @@ export function registerQuotationIpc(): void {
         const rows = Array.isArray(incoming.rows) ? incoming.rows : []
         for (const row of rows) {
           if (!row || typeof row !== 'object') return { ok: false, error: '报价明细无效' }
+          if (row.totalPrice !== undefined) quoteAmountFen(row.totalPrice)
+          if (row.process !== undefined && (typeof row.process !== 'string' || row.process.length > 500)) {
+            return { ok: false, error: '工艺内容过长或格式无效' }
+          }
           const oldRow = previous?.rows.find((item) => item.id === row.id)
           if (row.fileId && !quotationFile(incoming, row.fileId) && row.fileId !== oldRow?.fileId) {
             return { ok: false, error: '报价明细仅能关联本项目文件' }
@@ -564,8 +592,8 @@ export function registerQuotationIpc(): void {
           index >= 0 ? (store.data.quotations[index].createdAt ?? now) : now
 
         const saved: Quotation = {
-          ...incoming,
           id,
+          projectId: incoming.projectId,
           header: { ...headerOf(incoming) },
           // 保存前清洗每行的文件链接：丢弃非法项、补齐 id / label、去重；
           // 旧报价单没有 links 时保持 undefined，保证向后兼容。
@@ -577,7 +605,7 @@ export function registerQuotationIpc(): void {
                 return next
               }),
           createdAt,
-          updatedAt: now
+          updatedAt: Math.max(now, (previous?.updatedAt ?? 0) + 1)
         }
 
         if (index >= 0) store.data.quotations[index] = saved
@@ -596,6 +624,9 @@ export function registerQuotationIpc(): void {
     CH.quotationRemove,
     async (_e, args: { id: string }): Promise<IpcResult<null>> => {
       try {
+        if (store.data.accounting.orders.some((order) => order.quotationId === args?.id)) {
+          return { ok: false, error: '已确认的报价关联制作交付与收款记录，不能删除' }
+        }
         store.data.quotations = store.data.quotations.filter((q) => q.id !== args?.id)
         store.save()
         return { ok: true, data: null }

@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.29.0 在侧栏加入客户对账。
 import type { ComponentType } from 'react'
 import {
   FolderOutlined,
@@ -6,12 +7,14 @@ import {
   ExportOutlined,
   GithubOutlined,
   AccountBookOutlined,
+  BankOutlined,
   BgColorsOutlined
 } from '@ant-design/icons'
 import ProjectManager from '@/features/projects/ProjectManager'
 import FileLibrary from '@/features/files/FileLibrary'
 import CategoryManager from '@/features/categories/CategoryManager'
 import QuotationPanel from '@/features/quotation/QuotationPanel'
+import AccountingPanel from '@/features/accounting/AccountingPanel'
 import ExportPanel from '@/features/export/ExportPanel'
 import GitHubBrowser from '@/features/github/GitHubBrowser'
 import PropertyBar from '@/features/properties/PropertyBar'
@@ -37,6 +40,7 @@ export const featureModules: FeatureModule[] = [
   { key: 'brand', title: '品牌资产', icon: BgColorsOutlined, component: BrandLibrary },
   { key: 'categories', title: '分类管理', icon: AppstoreOutlined, component: CategoryManager },
   { key: 'quotation', title: '报价单', icon: AccountBookOutlined, component: QuotationPanel },
+  { key: 'accounting', title: '客户对账', icon: BankOutlined, component: AccountingPanel },
   { key: 'export', title: '一键导出', icon: ExportOutlined, component: ExportPanel },
   { key: 'github', title: 'GitHub 资源', icon: GithubOutlined, component: GitHubBrowser }
 ]

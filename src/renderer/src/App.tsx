@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.29.0 客户对账页使用跨项目布局。
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Layout, Menu, Select, Empty, message } from 'antd'
 import {
@@ -233,7 +234,7 @@ export default function App(): JSX.Element {
             }}
           >
             <div ref={contentRef} style={{ height: '100%', overflow: 'auto', padding: 16 }}>
-              {appBars.map((b) => (
+              {activeFeature !== 'accounting' && appBars.map((b) => (
                 <div key={b.key} style={{ marginBottom: 16 }}>
                   <b.component />
                 </div>

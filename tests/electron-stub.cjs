@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.29.0 升级测试环境到 0.29.0。
 const { join } = require('node:path')
 const { EventEmitter } = require('node:events')
 
@@ -16,7 +17,7 @@ const choices = {
 exports.app = Object.assign(new EventEmitter(), {
   isPackaged: false,
   getAppPath: () => join(fixture, 'app'),
-  getVersion: () => '0.28.3',
+  getVersion: () => '0.29.0',
   getPath: (name) => name === 'exe' ? join(fixture, 'app', 'lingxi.exe') : join(fixture, name)
 })
 exports.ipcMain = {

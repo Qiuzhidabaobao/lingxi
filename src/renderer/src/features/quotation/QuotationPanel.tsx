@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.29.0 增加报价确认、工艺与议定总价。
 // 报价单 —— 针对当前项目创建报价表：自动收录标注「定稿」的文件，支持在线编辑并导出 Excel。
 // 所有主进程调用都经 @/api，并按 IpcResult（ok / data / error）处理结果。
 //
@@ -26,6 +27,7 @@ import {
   Button,
   Card,
   Col,
+  ConfigProvider,
   Empty,
   Input,
   InputNumber,
@@ -55,6 +57,8 @@ import {
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
 import { useQuotationThumbs } from './useQuotationThumbs'
+import ConfirmQuoteDialog from './ConfirmQuoteDialog'
+import { quoteLineTotalFen, type CustomerOrder } from '@shared/accounting'
 import type {
   ProjectFile,
   Quotation,
@@ -102,14 +106,14 @@ function toNumber(value: number | string | null | undefined, fallback: number): 
   return Number.isFinite(n) ? n : fallback
 }
 
-/** 单行总价 = 单价 × 数量。 */
-function rowTotal(row: QuotationRow): number {
-  return Math.max(0, toNumber(row.unitPrice, 0)) * Math.max(0, toNumber(row.quantity, 0))
+function rowFen(row: QuotationRow): number {
+  try { return quoteLineTotalFen(row) }
+  catch { return 0 }
 }
 
-/** 整张报价表合计金额。 */
+/** 每行金额按分取整，再汇总到报价合计。 */
 function quotationTotal(q: Quotation): number {
-  return q.rows.reduce((sum, row) => sum + rowTotal(row), 0)
+  return q.rows.reduce((sum, row) => sum + rowFen(row), 0) / 100
 }
 
 /** 手动添加的行（无关联文件）。 */
@@ -190,7 +194,7 @@ const ThumbCell = memo(function ThumbCell({
   )
 })
 
-type EditableField = 'name' | 'material' | 'size'
+type EditableField = 'name' | 'material' | 'size' | 'process'
 
 /**
  * 可编辑文本格：memo + 原始类型 props，避免编辑任意输入框时所有行一起重渲染。
@@ -260,9 +264,16 @@ const QuantityCell = memo(function QuantityCell({
   )
 })
 
-/** 总价格：只依赖计算后的数字，单价 / 数量不变时不重渲染。 */
-const TotalCell = memo(function TotalCell({ value }: { value: number }): JSX.Element {
-  return <Text strong>{`¥ ${formatMoney(value)}`}</Text>
+/** 留空时使用自动总价。手填值随报价保存并写入 Excel。 */
+const TotalCell = memo(function TotalCell({ row, onChange }: {
+  row: QuotationRow
+  onChange: (rowId: string, patch: Partial<QuotationRow>) => void
+}): JSX.Element {
+  return (
+    <InputNumber aria-label="总价" min={0} precision={2} controls={false} style={{ width: '100%' }}
+      value={row.totalPrice ?? null} placeholder={formatMoney(rowFen(row) / 100)}
+      onChange={(value) => onChange(row.id, { totalPrice: value ?? undefined })} />
+  )
 })
 
 /** 序号格：行位置变化时需要更新（记录引用本身没变）。 */
@@ -322,6 +333,8 @@ export default function QuotationPanel(): JSX.Element {
   const currentProjectId = useAppStore((s) => s.currentProjectId)
   const currentProjectName = useAppStore((s) => s.currentProjectName)
   const { message, modal } = AntdApp.useApp()
+  const showAccountingOrder = useAppStore((s) => s.showAccountingOrder)
+  const [confirming, setConfirming] = useState<Quotation | null>(null)
 
   const [list, setList] = useState<Quotation[]>([])
   const [loading, setLoading] = useState(false)
@@ -415,6 +428,7 @@ export default function QuotationPanel(): JSX.Element {
   useEffect(() => {
     setEditorOpen(false)
     setDraft(null)
+    setConfirming(null)
     setDirty(false)
     setLastExport(null)
     setLinkRowId(null)
@@ -613,6 +627,7 @@ export default function QuotationPanel(): JSX.Element {
           name: r.name.trim(),
           material: r.material.trim(),
           size: r.size.trim(),
+          process: r.process?.trim(),
           unitPrice: Math.max(0, toNumber(r.unitPrice, 0)),
           quantity: Math.max(1, Math.round(toNumber(r.quantity, 1))),
           links: r.links ? r.links.map((link) => ({ ...link })) : undefined
@@ -639,6 +654,19 @@ export default function QuotationPanel(): JSX.Element {
     } finally {
       if (aliveRef.current) setSaving(false)
     }
+  }
+
+  const confirmDraft = async (): Promise<void> => {
+    if (!draft || draft.confirmation) return
+    const quotation = dirty ? await saveDraft() : draft
+    if (quotation) setConfirming(quotation)
+  }
+
+  const showConfirmed = (order: CustomerOrder): void => {
+    message.success('报价已确认，已生成制作与交付记录')
+    setConfirming(null)
+    closeEditor()
+    showAccountingOrder(order.id)
   }
 
   /** 导出指定报价单（Excel + 行附件）；成功后提供「打开文件」入口。 */
@@ -895,6 +923,7 @@ export default function QuotationPanel(): JSX.Element {
               </Tooltip>
             ) : null}
             <Text strong>{q.header.projectName || '未命名项目'}</Text>
+            {q.confirmation && <Tag color="success">已确认</Tag>}
           </Space>
         )
       }
@@ -943,11 +972,11 @@ export default function QuotationPanel(): JSX.Element {
     {
       title: '操作',
       key: 'actions',
-      width: 210,
+      width: 295,
       render: (_v, q) => (
         <Space size={4}>
           <Button size="small" type="link" icon={<EditOutlined />} onClick={() => openEditor(q)}>
-            编辑
+            {q.confirmation ? '查看' : '编辑'}
           </Button>
           <Button
             size="small"
@@ -958,18 +987,29 @@ export default function QuotationPanel(): JSX.Element {
           >
             导出
           </Button>
-          <Popconfirm
-            title="删除这份报价单？"
-            description="删除后无法恢复。"
-            okText="删除"
-            cancelText="取消"
-            okButtonProps={{ danger: true }}
-            onConfirm={() => void removeQuotation(q)}
-          >
-            <Button size="small" type="link" danger icon={<DeleteOutlined />}>
-              删除
+          {q.confirmation ? (
+            <Button size="small" type="link" onClick={() => showAccountingOrder(q.confirmation!.orderId)}>
+              制作交付
             </Button>
-          </Popconfirm>
+          ) : (
+            <Button size="small" type="link" disabled={!q.rows.length} onClick={() => setConfirming(q)}>
+              确认报价
+            </Button>
+          )}
+          {!q.confirmation && (
+            <Popconfirm
+              title="删除这份报价单？"
+              description="删除后无法恢复。"
+              okText="删除"
+              cancelText="取消"
+              okButtonProps={{ danger: true }}
+              onConfirm={() => void removeQuotation(q)}
+            >
+              <Button size="small" type="link" danger icon={<DeleteOutlined />}>
+                删除
+              </Button>
+            </Popconfirm>
+          )}
         </Space>
       )
     }
@@ -1021,6 +1061,16 @@ export default function QuotationPanel(): JSX.Element {
         )
       },
       {
+        title: '工艺',
+        key: 'process',
+        width: 145,
+        shouldCellUpdate: (record, prev) => record !== prev,
+        render: (_v, row) => (
+          <EditableTextCell rowId={row.id} field="process" value={row.process ?? ''} onChange={patchRow}
+            placeholder="如覆膜、烫金" />
+        )
+      },
+      {
         title: '尺寸',
         key: 'size',
         width: 130,
@@ -1065,12 +1115,12 @@ export default function QuotationPanel(): JSX.Element {
         )
       },
       {
-        title: '总价',
+        title: '总价（可手填）',
         key: 'total',
-        width: 110,
+        width: 145,
         align: 'right',
         shouldCellUpdate: (record, prev) => record !== prev,
-        render: (_v, row) => <TotalCell value={rowTotal(row)} />
+        render: (_v, row) => <TotalCell row={row} onChange={patchRow} />
       },
       {
         title: '附件',
@@ -1177,8 +1227,11 @@ export default function QuotationPanel(): JSX.Element {
       >
         导出表格
       </Button>
-      <Button type="primary" loading={saving} onClick={() => void saveDraft()}>
+      <Button loading={saving} onClick={() => void saveDraft()}>
         保存
+      </Button>
+      <Button type="primary" disabled={saving || !draft?.rows.length} onClick={() => void confirmDraft()}>
+        确认报价
       </Button>
     </div>
   ) : null
@@ -1248,6 +1301,7 @@ export default function QuotationPanel(): JSX.Element {
           columns={listColumns}
           dataSource={list}
           pagination={false}
+          scroll={{ x: 1090 }}
           locale={{
             emptyText: (
               <Empty
@@ -1260,168 +1314,181 @@ export default function QuotationPanel(): JSX.Element {
       </Card>
 
       <Modal
-        title="编辑报价表"
+        title={draft?.confirmation ? `已确认报价 · ${draft.confirmation.confirmedOn}` : '编辑报价表'}
         width={1180}
         open={editorOpen}
         onCancel={requestClose}
         maskClosable={false}
-        footer={editorFooter}
+        footer={draft?.confirmation ? (
+          <Space>
+            <Button onClick={closeEditor}>关闭</Button>
+            <Button icon={<FileExcelOutlined />} loading={Boolean(exportingId)}
+              onClick={() => void exportQuotation(draft)}>导出表格</Button>
+            <Button type="primary" onClick={() => showAccountingOrder(draft.confirmation!.orderId)}>查看制作交付</Button>
+          </Space>
+        ) : editorFooter}
         style={{ top: 24 }}
         styles={{ body: { maxHeight: 'calc(100vh - 200px)', overflowY: 'auto' } }}
       >
         {draft ? (
-          <Space direction="vertical" size={16} style={{ width: '100%' }}>
-            <Row gutter={[16, 12]}>
-              <Col xs={24} md={8}>
-                <Field label="项目名">
-                  <Input
-                    value={draft.header.projectName}
-                    placeholder="请输入项目名称"
-                    onChange={(e) => patchHeader({ projectName: e.target.value })}
-                  />
-                </Field>
-              </Col>
-              <Col xs={24} md={8}>
-                <Field label="公司">
-                  <Input
-                    value={draft.header.companyName}
-                    placeholder="请输入公司名称"
-                    onChange={(e) => patchHeader({ companyName: e.target.value })}
-                  />
-                </Field>
-              </Col>
-              <Col xs={24} md={8}>
-                <Field label="日期">
-                  <Input
-                    value={draft.header.date}
-                    placeholder="如：2025年06月01日"
-                    onChange={(e) => patchHeader({ date: e.target.value })}
-                  />
-                </Field>
-              </Col>
-              <Col span={24}>
-                <Field label="公司 Logo">
-                  <Space align="center" wrap size={12}>
-                    {draftLogoSrc ? (
-                      <img
-                        src={draftLogoSrc}
-                        alt="公司 Logo 预览"
-                        style={{
-                          maxHeight: 64,
-                          maxWidth: 180,
-                          objectFit: 'contain',
-                          padding: 4,
-                          border: usingDefaultLogo ? '1px dashed #d9d9d9' : '1px solid #f0f0f0',
-                          borderRadius: 4,
-                          background: '#fff'
-                        }}
-                      />
-                    ) : (
-                      <div
-                        style={{
-                          width: 140,
-                          height: 56,
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          border: '1px dashed #d9d9d9',
-                          borderRadius: 4,
-                          color: '#bfbfbf',
-                          background: '#fafafa',
-                          fontSize: 12
-                        }}
+          <ConfigProvider componentDisabled={!!draft.confirmation}>
+            <Space direction="vertical" size={16} style={{ width: '100%' }}>
+              <Row gutter={[16, 12]}>
+                <Col xs={24} md={8}>
+                  <Field label="项目名">
+                    <Input
+                      value={draft.header.projectName}
+                      placeholder="请输入项目名称"
+                      onChange={(e) => patchHeader({ projectName: e.target.value })}
+                    />
+                  </Field>
+                </Col>
+                <Col xs={24} md={8}>
+                  <Field label="公司">
+                    <Input
+                      value={draft.header.companyName}
+                      placeholder="请输入公司名称"
+                      onChange={(e) => patchHeader({ companyName: e.target.value })}
+                    />
+                  </Field>
+                </Col>
+                <Col xs={24} md={8}>
+                  <Field label="日期">
+                    <Input
+                      value={draft.header.date}
+                      placeholder="如：2025年06月01日"
+                      onChange={(e) => patchHeader({ date: e.target.value })}
+                    />
+                  </Field>
+                </Col>
+                <Col span={24}>
+                  <Field label="公司 Logo">
+                    <Space align="center" wrap size={12}>
+                      {draftLogoSrc ? (
+                        <img
+                          src={draftLogoSrc}
+                          alt="公司 Logo 预览"
+                          style={{
+                            maxHeight: 64,
+                            maxWidth: 180,
+                            objectFit: 'contain',
+                            padding: 4,
+                            border: usingDefaultLogo ? '1px dashed #d9d9d9' : '1px solid #f0f0f0',
+                            borderRadius: 4,
+                            background: '#fff'
+                          }}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            width: 140,
+                            height: 56,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            border: '1px dashed #d9d9d9',
+                            borderRadius: 4,
+                            color: '#bfbfbf',
+                            background: '#fafafa',
+                            fontSize: 12
+                          }}
+                        >
+                          暂无 Logo
+                        </div>
+                      )}
+                      {usingDefaultLogo ? <Tag color="blue">使用软件默认 LOGO</Tag> : null}
+                      <Button
+                        icon={<UploadOutlined />}
+                        onClick={() => logoInputRef.current?.click()}
                       >
-                        暂无 Logo
-                      </div>
-                    )}
-                    {usingDefaultLogo ? <Tag color="blue">使用软件默认 LOGO</Tag> : null}
-                    <Button
-                      icon={<UploadOutlined />}
-                      onClick={() => logoInputRef.current?.click()}
-                    >
-                      上传 Logo
-                    </Button>
-                    {draft.header.logoDataUrl ? (
-                      <Tooltip title="清除后恢复使用软件默认 LOGO">
-                        <Button onClick={() => patchHeader({ logoDataUrl: undefined })}>
-                          清除
-                        </Button>
-                      </Tooltip>
-                    ) : null}
+                        上传 Logo
+                      </Button>
+                      {draft.header.logoDataUrl ? (
+                        <Tooltip title="清除后恢复使用软件默认 LOGO">
+                          <Button onClick={() => patchHeader({ logoDataUrl: undefined })}>
+                            清除
+                          </Button>
+                        </Tooltip>
+                      ) : null}
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        默认使用项目管理中上传的 LOGO；也可为本报价单单独上传图片（仅图片，≤5MB）
+                      </Text>
+                    </Space>
+                    <input
+                      ref={logoInputRef}
+                      type="file"
+                      accept="image/*"
+                      style={{ display: 'none' }}
+                      onChange={onLogoChange}
+                    />
+                  </Field>
+                </Col>
+              </Row>
+
+              <div>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    marginBottom: 8,
+                    gap: 8,
+                    flexWrap: 'wrap'
+                  }}
+                >
+                  <Space size={8}>
+                    <Text strong>报价明细</Text>
                     <Text type="secondary" style={{ fontSize: 12 }}>
-                      默认使用项目管理中上传的 LOGO；也可为本报价单单独上传图片（仅图片，≤5MB）
+                      共 {draft.rows.length} 行（{linkedCount} 行来自定稿文件）
                     </Text>
                   </Space>
-                  <input
-                    ref={logoInputRef}
-                    type="file"
-                    accept="image/*"
-                    style={{ display: 'none' }}
-                    onChange={onLogoChange}
-                  />
-                </Field>
-              </Col>
-            </Row>
+                  <Button icon={<PlusOutlined />} onClick={addRow}>
+                    添加行
+                  </Button>
+                </div>
 
-            <div>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  marginBottom: 8,
-                  gap: 8,
-                  flexWrap: 'wrap'
-                }}
-              >
-                <Space size={8}>
-                  <Text strong>报价明细</Text>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    共 {draft.rows.length} 行（{linkedCount} 行来自定稿文件）
+                <Table<QuotationRow>
+                  rowKey="id"
+                  size="small"
+                  bordered
+                  columns={rowColumns}
+                  dataSource={draft.rows}
+                  pagination={false}
+                  scroll={{ x: 1330 }}
+                  locale={{
+                    emptyText: (
+                      <Empty
+                        image={Empty.PRESENTED_IMAGE_SIMPLE}
+                        description="暂无报价行，点击「添加行」手动补充"
+                      />
+                    )
+                  }}
+                />
+
+                <div
+                  style={{
+                    marginTop: 12,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'flex-end',
+                    gap: 8,
+                    flexWrap: 'wrap'
+                  }}
+                >
+                  <Text type="secondary">合计金额：</Text>
+                  <Text strong style={{ fontSize: 16, color: '#cf1322' }}>
+                    {`¥ ${formatMoney(draftTotal)}`}
                   </Text>
-                </Space>
-                <Button icon={<PlusOutlined />} onClick={addRow}>
-                  添加行
-                </Button>
+                </div>
               </div>
-
-              <Table<QuotationRow>
-                rowKey="id"
-                size="small"
-                bordered
-                columns={rowColumns}
-                dataSource={draft.rows}
-                pagination={false}
-                scroll={{ x: 1100 }}
-                locale={{
-                  emptyText: (
-                    <Empty
-                      image={Empty.PRESENTED_IMAGE_SIMPLE}
-                      description="暂无报价行，点击「添加行」手动补充"
-                    />
-                  )
-                }}
-              />
-
-              <div
-                style={{
-                  marginTop: 12,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'flex-end',
-                  gap: 8,
-                  flexWrap: 'wrap'
-                }}
-              >
-                <Text type="secondary">合计金额：</Text>
-                <Text strong style={{ fontSize: 16, color: '#cf1322' }}>
-                  {`¥ ${formatMoney(draftTotal)}`}
-                </Text>
-              </div>
-            </div>
-          </Space>
+            </Space>
+          </ConfigProvider>
         ) : null}
       </Modal>
+
+      {confirming && (
+        <ConfirmQuoteDialog quotation={confirming} onClose={() => setConfirming(null)} onConfirmed={showConfirmed} />
+      )}
 
       <Modal
         title={linkRowIndex >= 0 ? `第 ${linkRowIndex + 1} 行附件` : '行附件'}

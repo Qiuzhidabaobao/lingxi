@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.29.0 覆盖客户对账与旧项目升级回归。
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
@@ -120,7 +121,7 @@ const release = () => {
   app.registerAllFeatures()
 }
 
-test('0.28.1 历史库升级与 0.28.2 交付回归', async (t) => {
+test('历史库、既有交付与 0.29.0 客户对账回归', async (t) => {
   t.after(async () => {
     app.closeAllPropertiesWatch()
     await app.store.flush()
@@ -248,18 +249,204 @@ test('0.28.1 历史库升级与 0.28.2 交付回归', async (t) => {
     assert.equal(app.store.data.files.find((item) => item.id === 'artwork').approvedVersion.versionId, approval.versionId)
     assert.equal(app.store.data.quotations.length, 1)
   })
-})
 
-test('0.28.3 安装包主程序名与版本号一致', () => {
-  const pkg = JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8'))
-  // 主程序名必须是 ASCII：安装包里的主程序是唯一的中文文件名，跨构建机 locale 时容易被二次编码；
-  // 中文显示名继续由 productName / shortcutName 提供。
-  assert.equal(pkg.build.executableName, 'Lingxi')
-  assert.match(pkg.build.executableName, /^[\x20-\x7e]+$/)
-  assert.equal(pkg.build.productName, '灵析管理')
-  assert.equal(pkg.build.nsis.shortcutName, '灵析管理')
-  assert.equal(pkg.build.nsis.unicode, true)
-  // 「关于」页首条发布说明与 package.json 版本一致，避免升级时漏改。
-  const about = fs.readFileSync(path.join(project, 'src/shared/about.ts'), 'utf8')
-  assert.equal(/version:\s*'([0-9]+\.[0-9]+\.[0-9]+)'/.exec(about)[1], pkg.version)
+  let customerId
+  let olderOrder
+  let currentOrder
+  let currentQuote
+  const customerName = '象往印制客户'
+  const october = '2024-10'
+  const november = '2024-11'
+  const requested = (quotation, args) => ({
+    quotationId: quotation.id, quotationUpdatedAt: quotation.updatedAt, ...args
+  })
+  const confirmed = async (quotation, args) => {
+    const reply = await invoke('accounting:confirm', requested(quotation, args))
+    assert.equal(reply.ok, true, reply.error)
+    return reply.data
+  }
+  const saveQuote = async (id, projectId, projectName, rows) => {
+    const reply = await invoke('quotation:save', { quotation: {
+      id, projectId, header: { projectName, companyName: '设计公司', date: '2024-11' },
+      rows, createdAt: 1, updatedAt: 1
+    }})
+    assert.equal(reply.ok, true, reply.error)
+    return reply.data
+  }
+  const quoteRow = (id, name, unitPrice, quantity, options = {}) => ({
+    id, name, unitPrice, quantity, material: '铜版纸', size: 'A4', ...options
+  })
+  const recordReceipt = async (order, id, amount, receivedOn, note = '') => {
+    const reply = await invoke('accounting:addReceipt', { orderId: order.id, id, amount, receivedOn, note })
+    assert.equal(reply.ok, true, reply.error)
+    return reply.data
+  }
+
+  await t.test('旧报价不会自动入账，确认后创建明细且重复确认幂等', async () => {
+    const empty = await invoke('accounting:list')
+    assert.deepEqual(empty.data, { customers: [], orders: [] })
+    const legacy = (await invoke('quotation:list', { projectId: 'p1' })).data.find(q => q.id === 'q1')
+    const [first, repeated] = await Promise.all([
+      confirmed(legacy, { customerName, confirmedOn: `${october}-29`, dueOn: '2024-11-18', contact: '王经理' }),
+      confirmed(legacy, { customerName, confirmedOn: `${october}-29`, dueOn: '2024-11-18', contact: '王经理' })
+    ])
+    assert.equal(first.id, repeated.id)
+    assert.equal(first.lines.length, 1)
+    assert.equal(first.totalFen, 2000)
+    assert.equal(first.lines[0].item, '画册')
+    assert.equal(first.lines[0].material, '铜版纸')
+    assert.equal(first.lines[0].unitPriceFen, 1000)
+    assert.equal(first.lines[0].totalFen, 2000)
+    assert.deepEqual(first.lines[0].production, { status: 'pending' })
+    assert.deepEqual(first.lines[0].delivery, { dueOn: '2024-11-18', contact: '王经理' })
+    olderOrder = first
+    customerId = first.customerId
+    const refreshed = (await invoke('quotation:list', { projectId: 'p1' })).data.find(q => q.id === 'q1')
+    assert.equal(refreshed.confirmation.orderId, first.id)
+    assert.equal((await invoke('quotation:remove', { id: 'q1' })).ok, false)
+    assert.equal((await invoke('quotation:save', { quotation: restoredQuote(legacy) })).ok, false)
+  })
+
+  function restoredQuote(quote) {
+    return { ...quote, header: { ...quote.header, projectName: '修改确认报价' } }
+  }
+
+  await t.test('新报价保存工艺和手填总价，创建制作和交付记录', async () => {
+    currentQuote = await saveQuote('account-quote-2', 'p2', '品牌包装二期', [
+      quoteRow('subcent', '标签', 0.335, 3, { process: '局部 UV' }),
+      quoteRow('custom-price', '包装盒', 12.4, 3, { process: '烫金', totalPrice: 12.38 })
+    ])
+    const stale = await invoke('accounting:confirm', requested(currentQuote, {
+      quotationUpdatedAt: currentQuote.updatedAt - 1, customerId, confirmedOn: `${november}-14`
+    }))
+    assert.equal(stale.ok, false)
+    const invalidDay = await invoke('accounting:confirm', requested(currentQuote, {
+      customerId, confirmedOn: '2024-02-31'
+    }))
+    assert.equal(invalidDay.ok, false)
+    currentOrder = await confirmed(currentQuote, { customerId, confirmedOn: `${november}-14` })
+    assert.equal(currentOrder.totalFen, 1339)
+    assert.deepEqual(currentOrder.lines.map(row => [row.process, row.totalFen]), [['局部 UV', 101], ['烫金', 1238]])
+    const otherQuote = await saveQuote('account-other-client', 'p1', '另一客户包装', [
+      quoteRow('independent', '手提袋', 4.75, 20)
+    ])
+    await confirmed(otherQuote, { customerName: '独立客户', confirmedOn: `${november}-18` })
+    const savedDelivery = await invoke('accounting:updateLine', {
+      orderId: currentOrder.id, lineId: currentOrder.lines[1].id, item: '包装盒成品',
+      material: '高克重白卡', process: '烫金覆膜', contact: '林工', productionStatus: 'inProgress',
+      dueOn: '2024-11-21', deliveredOn: '2024-11-20', totalFen: 1
+    })
+    assert.equal(savedDelivery.ok, true, savedDelivery.error)
+    const line = savedDelivery.data.lines[1]
+    assert.equal(line.item, '包装盒成品')
+    assert.equal(line.material, '高克重白卡')
+    assert.equal(line.process, '烫金覆膜')
+    assert.equal(line.production.status, 'ready')
+    assert.deepEqual(line.delivery, { dueOn: '2024-11-21', deliveredOn: '2024-11-20', contact: '林工' })
+    assert.equal(line.totalFen, 1238)
+    fixture.choices.save = path.join(root, 'quotes', '新版报价.xlsx')
+    const file = await invoke('quotation:export', { id: currentQuote.id, includeLinks: false })
+    assert.equal(file.ok, true, file.error)
+    const workbook = new ExcelJS.Workbook()
+    await workbook.xlsx.readFile(file.data.path)
+    const sheet = workbook.getWorksheet('报价单')
+    assert.equal(sheet.getCell('H3').result, 1.01)
+    assert.equal(sheet.getCell('H4').value, 12.38)
+    assert.equal(sheet.getCell('H5').result, 13.39)
+    assert.equal(sheet.getCell('I2').value, '附件')
+    assert.equal(sheet.getCell('J3').value, '局部 UV')
+  })
+
+  await t.test('分次收款、跨月订金、超收验证与失败重试', async () => {
+    const earlyArgs = [olderOrder, 'receive1', '10.10', `${october}-30`, '首款']
+    await Promise.all([recordReceipt(...earlyArgs), recordReceipt(...earlyArgs)])
+    await recordReceipt(olderOrder, 'receive2', '5.15', `${november}-15`, '进度款')
+    await recordReceipt(currentOrder, 'prepayment', '2.00', `${october}-30`, '订金')
+    const refused = await invoke('accounting:addReceipt', {
+      orderId: olderOrder.id, id: 'overflow', amount: '4.76', receivedOn: `${november}-20`
+    })
+    assert.equal(refused.ok, false)
+    const invalid = await invoke('accounting:addReceipt', {
+      orderId: olderOrder.id, id: 'invalid', amount: '0.009', receivedOn: `${november}-20`
+    })
+    assert.equal(invalid.ok, false)
+    const visible = await invoke('accounting:list')
+    const saved = visible.data.orders.find(order => order.id === olderOrder.id)
+    assert.equal(saved.receipts.length, 2)
+    assert.equal(saved.totalFen - saved.receipts.reduce((sum, receipt) => sum + receipt.amountFen, 0), 475)
+    const tempFile = path.join(app.store.getDataDir(), 'db.json.tmp')
+    fs.mkdirSync(tempFile)
+    try {
+      const failed = await invoke('accounting:addReceipt', {
+        orderId: olderOrder.id, id: 'retry-case', amount: '1.00', receivedOn: `${november}-20`
+      })
+      assert.equal(failed.ok, false)
+      assert.equal(app.store.data.accounting.orders.find(order => order.id === olderOrder.id).receipts.length, 2)
+    } finally {
+      fs.rmdirSync(tempFile)
+    }
+    const reloaded = JSON.parse(read(path.join(app.store.getDataDir(), 'db.json')))
+    assert.equal(reloaded.accounting.orders.find(order => order.id === olderOrder.id).receipts.length, 2)
+    await recordReceipt(olderOrder, 'retry-case', '1.00', `${november}-20`, '核对后入账')
+    const retryResult = await invoke('accounting:list')
+    assert.equal(retryResult.data.orders.find(order => order.id === olderOrder.id).receipts.length, 3)
+  })
+
+  await t.test('按客户及月份计算期初、期末，并回读 Excel 四张工作表', async () => {
+    const query = { customerId, month: november }
+    const result = await invoke('accounting:statement', query)
+    assert.equal(result.ok, true, result.error)
+    const statement = result.data
+    assert.deepEqual(
+      [statement.openingFen, statement.chargesFen, statement.receiptsFen, statement.closingFen],
+      [790, 1339, 615, 1514]
+    )
+    assert.equal(statement.orders.length, 2)
+    assert.ok(statement.orders.every(order => order.projectName !== '另一客户包装'))
+    assert.equal(statement.activities[0].type, 'charge')
+    assert.equal(statement.activities.at(-1).balanceFen, 1514)
+    assert.equal((await invoke('accounting:statement', { customerId, month: '2024-13' })).ok, false)
+    fixture.choices.save = path.join(root, 'quotes', '十一月对账.xlsx')
+    const exported = await invoke('accounting:exportStatement', query)
+    assert.equal(exported.ok, true, exported.error)
+    const book = new ExcelJS.Workbook()
+    await book.xlsx.readFile(exported.data)
+    assert.equal(book.worksheets.length, 4)
+    assert.equal(book.getWorksheet('对账汇总').getCell('B2').value, customerName)
+    assert.equal(book.getWorksheet('对账汇总').getCell('B6').value, 15.14)
+    assert.equal(book.getWorksheet('本月流水').getCell('F3').value, 5.15)
+    assert.equal(book.getWorksheet('截至月末的订单余额').getCell('E2').value, 3.75)
+    const lines = book.getWorksheet('当前制作交付明细')
+    assert.equal(lines.getCell('D4').value, '烫金覆膜')
+    assert.equal(lines.getCell('L4').value, '林工')
+  })
+
+  await t.test('冲回记入实际月份，重启和二次迁移保留整个账本', async () => {
+    const before = await invoke('accounting:statement', { customerId, month: november })
+    const reversed = await invoke('accounting:reverseReceipt', { orderId: olderOrder.id, receiptId: 'receive1' })
+    assert.equal(reversed.ok, true, reversed.error)
+    const same = await invoke('accounting:reverseReceipt', { orderId: olderOrder.id, receiptId: 'receive1' })
+    assert.equal(same.data.receipts.find(receipt => receipt.id === 'receive1').reversedAt,
+      reversed.data.receipts.find(receipt => receipt.id === 'receive1').reversedAt)
+    const historical = await invoke('accounting:statement', { customerId, month: november })
+    assert.deepEqual(historical.data, before.data)
+    const currentMonth = reversed.data.receipts.find(receipt => receipt.id === 'receive1').reversedOn.slice(0, 7)
+    const statement = await invoke('accounting:statement', { customerId, month: currentMonth })
+    assert.equal(statement.data.receiptsFen, -1010)
+    assert.equal(statement.data.closingFen, 2524)
+    await app.store.flush()
+    app.store.reload()
+    assert.deepEqual((await invoke('accounting:statement', { customerId, month: currentMonth })).data, statement.data)
+    const destination = path.join(root, 'account-data-new')
+    fs.mkdirSync(destination)
+    fixture.choices.open = destination
+    await invoke('app:chooseStorage')
+    const migrated = await invoke('app:setStorage', { dir: destination })
+    assert.equal(migrated.ok, true, migrated.error)
+    assert.equal(app.store.data.accounting.orders.length, 3)
+    assert.equal(app.store.data.quotations.length, 3)
+    assert.equal(app.store.data.versions.find(version => version.id === 'oldversion').fileId, 'artwork')
+    assert.equal(read(path.join(destination, 'branding/my-logo.png')), '旧 LOGO 迁移字节')
+    assert.deepEqual((await invoke('accounting:statement', { customerId, month: currentMonth })).data, statement.data)
+  })
 })

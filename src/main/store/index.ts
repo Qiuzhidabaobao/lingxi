@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.29.0 为历史库兼容新增客户对账数据及原子记账。
 import { promises as fsp } from 'fs'
 import {
   closeSync,
@@ -23,6 +24,7 @@ import type {
   AppSettings,
   ProjectDirectory
 } from '@shared/types'
+import type { AccountingData } from '@shared/accounting'
 import { getConfiguredDataDir } from '@/config'
 import { logError, logPerf } from '@/util/logger'
 
@@ -33,6 +35,7 @@ export interface DBShape {
   files: ProjectFile[]
   versions: FileVersion[]
   quotations: Quotation[]
+  accounting: AccountingData
   /** 汇总文件夹（虚拟文件夹）：只记录文件 id，不移动磁盘文件。 */
   groups: FileGroup[]
   /** 应用设置（缩略图自动清理等）。 */
@@ -51,6 +54,7 @@ const EMPTY: DBShape = {
   files: [],
   versions: [],
   quotations: [],
+  accounting: { customers: [], orders: [] },
   groups: [],
   settings: { ...DEFAULT_SETTINGS },
   directories: []
@@ -74,6 +78,10 @@ function normalizeDb(raw: unknown): DBShape {
     files: arr<ProjectFile>(obj.files),
     versions: arr<FileVersion>(obj.versions),
     quotations: arr<Quotation>(obj.quotations),
+    accounting: {
+      customers: arr(obj.accounting?.customers),
+      orders: arr(obj.accounting?.orders)
+    },
     groups: arr<FileGroup>(obj.groups),
     settings: { ...DEFAULT_SETTINGS, ...(obj.settings ?? {}) },
     directories: arr<ProjectDirectory>(obj.directories)
@@ -331,6 +339,46 @@ class Store {
     }
   }
 
+  /** 关键记账动作返回成功前落盘。变更函数构造新状态，失败时恢复原状态。 */
+  async commitAccounting<T>(
+    change: (current: AccountingData) => { state: AccountingData; result: T }
+  ): Promise<T> {
+    await this.flush()
+    while (this.saving) await this.flush()
+    if (!this.file) throw new Error('数据存储尚未初始化')
+    const previous = this.data.accounting
+    const { state, result } = change(previous)
+    if (state === previous) return result
+    this.data.accounting = state
+    try {
+      this.writeCurrentSync()
+      this.dirty = false
+      return result
+    } catch (err) {
+      this.data.accounting = previous
+      logError('客户对账保存失败', err)
+      throw new Error('客户对账记录未保存，请检查数据目录后重试')
+    }
+  }
+
+  private writeCurrentSync(): void {
+    const tmp = `${this.file}.tmp`
+    try {
+      writeFileSync(tmp, JSON.stringify(this.data), 'utf8')
+      const fd = openSync(tmp, 'r+')
+      try {
+        fsyncSync(fd)
+      } finally {
+        closeSync(fd)
+      }
+      if (existsSync(this.file)) copyFileSync(this.file, `${this.file}.bak`)
+      renameSync(tmp, this.file)
+    } catch (err) {
+      try { unlinkSync(tmp) } catch { /* 临时文件可能不存在 */ }
+      throw err
+    }
+  }
+
   /** 退出兜底：同步落盘，避免异步队列还没执行完进程就结束。 */
   flushSync(): void {
     if (!this.file) return
@@ -340,17 +388,7 @@ class Store {
     }
     this.dirty = false
     try {
-      const tmp = `${this.file}.tmp`
-      const json = JSON.stringify(this.data)
-      writeFileSync(tmp, json, 'utf8')
-      const fd = openSync(tmp, 'r+')
-      try {
-        fsyncSync(fd)
-      } finally {
-        closeSync(fd)
-      }
-      if (existsSync(this.file)) copyFileSync(this.file, `${this.file}.bak`)
-      renameSync(tmp, this.file)
+      this.writeCurrentSync()
       logPerf('store.saveSync', 0, { files: this.data.files.length })
     } catch (err) {
       this.dirty = true

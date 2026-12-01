@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.29.0 增加客户对账渠道与报价明细字段。
 // 2026-12-01 · 0.28.2 补充 0.28.2 版本确认和导出信息。
 // =====================================================================
 // 灵析管理 —— 共享类型与 IPC 契约
@@ -328,6 +329,8 @@ export interface QuotationRow {
   fileId?: string // 关联的定稿文件（可空 = 手动行）
   name: string // 项目
   material: string // 材质
+  process?: string // 工艺
+  totalPrice?: number // 手填总价，缺省时按单价与数量计算
   size: string // 尺寸
   unitPrice: number // 单价
   quantity: number // 数量
@@ -359,6 +362,8 @@ export interface Quotation {
   projectId: string
   header: QuotationHeader
   rows: QuotationRow[]
+  /** 仅由主进程列表附加，原始报价数据无需改变。 */
+  confirmation?: { orderId: string; confirmedOn: string }
   createdAt: number
   updatedAt: number
 }
@@ -639,6 +644,13 @@ export const CH = {
   quotationSave: 'quotation:save',
   quotationRemove: 'quotation:remove',
   quotationExport: 'quotation:export',
+  accountingList: 'accounting:list',
+  accountingConfirm: 'accounting:confirm',
+  accountingUpdateLine: 'accounting:updateLine',
+  accountingAddReceipt: 'accounting:addReceipt',
+  accountingReverseReceipt: 'accounting:reverseReceipt',
+  accountingStatement: 'accounting:statement',
+  accountingExportStatement: 'accounting:exportStatement',
   // 项目属性条
   propGet: 'properties:get',
   propSave: 'properties:save',
