@@ -1,5 +1,7 @@
 # 灵析管理（Lingxi Manager）
 
+2026-12-01 更新至 0.28.2。详见 [发布说明](docs/发布说明-0.28.2.md)。
+
 > 本地优先的设计 / 品牌团队文件管理桌面应用。在你自己指定的项目目录上建立索引，管住源文件、版本、分类、标注、交付导出与报价单；不上传、不搬迁、不接管原有文件夹。
 
 ## 目录
@@ -25,7 +27,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | **0.28.1** |
+| 当前版本 | **0.28.2** |
 | 应用名 / npm 包名 | 灵析管理 / `design-file-manager` |
 | 作者 | 秋栀大宝宝 |
 | 桌面框架 | Electron 45.5.0 + electron-vite |
@@ -117,7 +119,7 @@
 
 - 对文件「另存为版本」或右键「增加节点」生成快照，保存在数据目录 `versions/<fileId>/`，不写入源目录。
 - 可查看版本历史并一键还原；也可在原位置「复制（增加版本号 / 增加分支）」继续修改。
-- 卡片与列表显示版本数；一键导出可选择包含版本快照。
+- 卡片与列表显示版本数；一键导出可选择包含历史版本。定稿时会保存一份可核验的快照，旧定稿到文件库详情的「版本」区确认一次。
 
 → [功能手册 · 文件库](docs/功能手册.md#文件库)
 
@@ -135,7 +137,7 @@
 
 - 新建报价单自动收录项目里标注「定稿」的文件，行内编辑项目、材质、尺寸、单价、数量并实时汇总。
 - 每一行都可以挂附件：从文件库选择、选择本机文件、或填写网页链接（仅 http / https）。
-- 导出 Excel 为 9 列（编号 / 项目 / 材质 / 尺寸 / 缩略图 / 单价 / 数量 / 总价 / 附件）；本地附件复制到「Excel 文件名-附件」文件夹，第 9 列可直接点开附件目录。
+- 导出 Excel 为 9 列（编号 / 项目 / 材质 / 尺寸 / 缩略图 / 单价 / 数量 / 总价 / 附件）；本地附件复制到「Excel 文件名-附件」文件夹，第 9 列可直接点开附件目录。导出前会显示附件清单，重复导出建立独立附件目录。
 - LOGO 默认使用软件级「我的 LOGO」，单张报价单也可单独上传或清除。
 
 → [功能手册 · 报价单](docs/功能手册.md#报价单)
@@ -145,7 +147,7 @@
 - 导出范围：定稿文件 / 全部文件 / 指定汇总文件夹 / 按标注 / 手动选择（可搜索、分页、全选、仅选定稿）。
 - 选项：包含链接图、包含字体、包含版本快照；可选生成清单 xlsx（定稿范围生成「定稿清单.xlsx」，其它范围生成「导出清单.xlsx」），导出目录会打包为同名 zip。
 - 默认导出到项目根目录下的导出文件夹，名称按导出范围自动生成并可修改；导出目录带 `.designfm-export` 标记，不会进入文件库索引。
-- 缺失的链接资源会列出；导出集合中只要有文件带「印刷交付」标注，导出前会逐个重新检测色彩模式，非 CMYK 直接拦截并给出清单。
+- 导出前核对实际清单。字体仅打包选中稿件的已解析引用；无法唯一识别的字体单列。缺失的链接资源会列出。导出集合中只要有文件带「印刷交付」标注，导出前会逐个重新检测色彩模式，非 CMYK 直接拦截并给出清单。
 
 导出目录结构（按勾选项生成，未勾选的目录不会创建）：
 
@@ -157,6 +159,7 @@
   其他文件/                # 勾选「包含链接图」时一并生成
   版本快照/                # 勾选「包含版本快照」时生成
   定稿清单.xlsx / 导出清单.xlsx
+  交付文件清单.txt
   .designfm-export         # 隐藏标记：重新扫描时跳过整个导出目录
 <导出文件夹>.zip           # 与导出文件夹同级
 ```
@@ -249,44 +252,32 @@
 
 ### 环境要求
 
-- Node.js 20 或更高（建议 20 / 22）。
-- Windows 10 / 11 64 位；macOS 版需在 Mac 上构建。
+- Node.js ≥22.12，验证环境使用 Node.js 24.22.3。
+- pnpm 11.25.0，以仓库锁文件为准。Windows x64，macOS 版在 Mac 上构建。
 
-### 开发
+### 开发与验证
 
 ```bash
-npm install        # 安装依赖
-npm run dev        # 开发模式（electron-vite 热更新）
-npm run typecheck  # 渲染进程 + 主进程双 tsconfig 类型检查
-npm run build      # 构建到 out/（同时注入生产 CSP）
+corepack enable
+pnpm install --frozen-lockfile
+pnpm typecheck
+pnpm test
+pnpm dev
 ```
 
-> **Electron 45 安装注意**：npm 10 / 11 默认拦截依赖的 install 脚本，`npm install` 后若 `node_modules/electron/dist` 不存在，手动执行一次安装脚本：
->
-> ```powershell
-> $env:ELECTRON_MIRROR='https://npmmirror.com/mirrors/electron/'
-> node node_modules/electron/install.js
-> ```
->
-> 仓库的 `.npmrc` 已配置 npmmirror 镜像（npm registry、Electron 与 electron-builder 二进制），如需官方源可自行删除对应行。
+首次开发启动需要官方 Electron 运行时。如果本机明确跳过了依赖安装脚本，可执行 `pnpm exec install-electron` 补装运行时。
 
 ### 打包
 
 ```bash
-npm run dist       # 构建 + electron-builder，产出 Windows 安装包与便携版
-npm run dist:mac   # 在 macOS 上产出 dmg / zip（x64 + arm64）
+pnpm dist:win        # Windows x64 NSIS 安装包
+pnpm dist            # 依目标平台打包，Windows 同时生成安装与便携版
+pnpm dist:mac        # macOS dmg / zip
 ```
 
-Windows 产物位于 `release/`：
+Windows 安装包位于 `release/灵析管理-Setup-<版本>.exe`，保留旧安装包及现有用户数据。带签名的对外发行使用 Windows 构建机和发布者证书。本次交付的 Windows x64 安装包为手动安装、未签名版。
 
-| 产物 | 说明 |
-| --- | --- |
-| `灵析管理-Setup-<版本>.exe` | NSIS 安装包：按用户安装、可自选安装目录、创建桌面与开始菜单快捷方式、带卸载程序；安装完成后会清理安装包同目录中版本更低的旧 Setup |
-| `灵析管理-<版本>-便携版.exe` | 单文件便携版：双击即可运行，Electron 运行时数据在 exe 同目录的 `灵析管理-data/`，业务数据在其下的 `数据/`，整个文件夹可拷到 U 盘 |
-
-- 安装包约 105.7 MiB。主进程与渲染进程已由 electron-vite 打包进 `out/`，`release/` 中不再重复打包 `node_modules`。
-- 未配置代码签名，exe 均未签名，首次运行可能触发 SmartScreen 提示（「更多信息 → 仍要运行」）；从网上下载的文件可在属性里勾选「解除锁定」。当前也没有自动更新通道。
-- macOS 版必须在 Mac 上构建：`npm install` → `npm run dist:mac`，产物为 `release/灵析管理-<版本>-mac-<arch>.dmg|zip`。未签名 / 未公证的 app 首次打开需右键「打开」，详细步骤见 [构建-mac](docs/构建-mac.md)。
+Linux 跨平台构建可执行 `pnpm dist:win:cross`，也可将已校验的官方 Electron win32-x64 ZIP 路径作为参数传入。该路径使用固定版本的 electron-builder NSIS 模板生成未签名的安装包及卸载程序。
 
 ### 版本号规则
 
@@ -339,7 +330,7 @@ docs/                    # 功能手册、开发指南、发布说明、安全�
 | 项目属性存档 | `<项目根>/.designfm/项目信息.txt` |
 
 - macOS 数据目录为 `~/Library/Application Support/design-file-manager/数据`；新建项目默认放在系统「文稿」目录。
-- 「设置 → 存储」可迁移数据位置：先复制 `db.json`、`thumbs/`、`versions/`、`logs/`、`canvas/`、`brand/`，切换成功后再删除旧位置的数据文件。
+- 「设置 → 存储」可迁移数据位置：复制并校验数据库、`db.json.bak`、`branding/`、缩略图、历史版本、日志、画布和品牌资产。目标需为空，切换后保留旧位置供恢复。
 - 缩略图是可再生的缓存：项目超过设定天数没有操作时自动清理，重新浏览时按需生成。
 
 ### 安全边界
@@ -361,13 +352,13 @@ docs/                    # 功能手册、开发指南、发布说明、安全�
 ## 常见问题
 
 **首次运行提示「Windows 已保护你的电脑」？**
-安装包未做代码签名。点「更多信息 → 仍要运行」即可；从网上下载的 exe 可在文件属性里勾选「解除锁定」。
+这个安装包尚未做代码签名。安装前核对文件来源及发布的 SHA-256。
 
 **旧版 PostScript 的 `.ai` / `.eps` 预览是空白？**
 PDF 兼容的 `.ai` 与 `.pdf` 由 pdfjs 渲染；纯 PostScript 文件优先读内嵌位图预览，读不到时可安装 [Ghostscript](https://ghostscript.com/) 作为可选渲染器，未安装时降级为占位图。
 
 **换电脑、或便携版怎么带走数据？**
-在「设置 → 存储」选择新位置并迁移，软件会先完整复制再删除旧位置的数据；单文件便携版的业务数据在 exe 同目录的 `灵析管理-data/数据`，把整个文件夹一起拷走即可。自定义位置记录在 `design-fm-location.json` 指针文件中。
+在「设置 → 存储」选择新位置并迁移，软件会先完整复制并校验，再切换到新位置，旧位置保留；单文件便携版的业务数据在 exe 同目录的 `灵析管理-data/数据`，把整个文件夹一起拷走即可。自定义位置记录在 `design-fm-location.json` 指针文件中。
 
 **重新扫描会不会覆盖我手动设置的分类？**
 不会。手动设置过分类（包括主动清空）的文件带手动标记，重新扫描会保留；删除分类后标记清除，下次扫描按第一级文件夹重新归类。
@@ -405,5 +396,4 @@ PDF 兼容的 `.ai` 与 `.pdf` 由 pdfjs 渲染；纯 PostScript 文件优先读
 - 软件名称「灵析管理 / Lingxi Manager」、Logo 与图标不随代码许可授权，使用规则见 [`TRADEMARK.md`](TRADEMARK.md)。
 - 界面字体随包分发 **MiSans**（Apache 2.0），授权文件路径不变：`src/renderer/src/assets/fonts/misans/LICENSE.txt`；打包后位于安装目录的 `resources/MiSans-LICENSE.txt`。
 - 原项目地址：<https://github.com/Qiuzhidabaobao/lingxi>
-- 版权归属：`Copyright © 2026 秋栀大宝宝（Qiuzhidabaobao）`。
 

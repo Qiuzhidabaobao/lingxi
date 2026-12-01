@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.28.2 补充 0.28.2 版本确认和导出信息。
 // 渲染进程的类型化 IPC 客户端。
 // 子代理的功能组件统一通过 window.api / 本文件调用主进程，不要自行拼通道字符串。
 import {
@@ -118,8 +119,8 @@ export const api = {
     get: (id: string): Promise<IpcResult<ProjectFile>> => invoke(CH.fileGet, { id }),
     update: (id: string, patch: Partial<ProjectFile>): Promise<IpcResult<ProjectFile>> =>
       invoke(CH.fileUpdate, { id, patch }),
-    setLabels: (id: string, labelIds: string[]): Promise<IpcResult<ProjectFile>> =>
-      invoke(CH.fileSetLabels, { id, labelIds }),
+    setLabels: (id: string, labelIds: string[], confirmFinal = false): Promise<IpcResult<ProjectFile>> =>
+      invoke(CH.fileSetLabels, { id, labelIds, confirmFinal }),
     setCategory: (id: string, categoryId: string | null): Promise<IpcResult<ProjectFile>> =>
       invoke(CH.fileSetCategory, { id, categoryId }),
     /** 一次设置多个分类（一个文件可属于多个分类）。 */

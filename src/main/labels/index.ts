@@ -1,4 +1,5 @@
-import { ipcMain } from 'electron'
+// 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
+import { handleIpc } from '@/util/ipc'
 import { nanoid } from 'nanoid'
 import { CH, type Label } from '@shared/types'
 import { store, DEFAULT_LABELS, FINAL_LABEL_NAME } from '@/store'
@@ -30,7 +31,7 @@ function recomputeIsFinal(): void {
 }
 
 export function registerLabelsIpc(): void {
-  ipcMain.handle(CH.labelList, async () => {
+  handleIpc(CH.labelList, async () => {
     try {
       return { ok: true, data: sortedLabels() }
     } catch (e) {
@@ -38,7 +39,7 @@ export function registerLabelsIpc(): void {
     }
   })
 
-  ipcMain.handle(
+  handleIpc(
     CH.labelCreate,
     async (_e, args: { name?: string; color?: string; description?: string }) => {
       try {
@@ -67,7 +68,7 @@ export function registerLabelsIpc(): void {
     }
   )
 
-  ipcMain.handle(
+  handleIpc(
     CH.labelUpdate,
     async (_e, args: { id?: string; patch?: Partial<Label> }) => {
       try {
@@ -109,7 +110,7 @@ export function registerLabelsIpc(): void {
     }
   )
 
-  ipcMain.handle(CH.labelRemove, async (_e, args: { id?: string }) => {
+  handleIpc(CH.labelRemove, async (_e, args: { id?: string }) => {
     try {
       const id = args?.id
       const label = store.data.labels.find((l) => l.id === id)
@@ -134,7 +135,7 @@ export function registerLabelsIpc(): void {
     }
   })
 
-  ipcMain.handle(CH.labelResetDefaults, async () => {
+  handleIpc(CH.labelResetDefaults, async () => {
     try {
       // 删除所有系统标注（保留自定义标注）
       const custom = store.data.labels.filter((l) => l.kind === 'custom')

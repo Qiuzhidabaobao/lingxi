@@ -1,7 +1,9 @@
+// 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
+import { handleIpc } from '@/util/ipc'
+import { ipcMain } from 'electron'
 import { constants } from 'fs'
 import type { Stats } from 'fs'
 import { promises as fsp } from 'fs'
-import { ipcMain } from 'electron'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path'
 import { CH } from '@shared/types'
 import type {
@@ -392,7 +394,7 @@ async function placeFile(
  */
 export function registerExternalImportIpc(): void {
   ipcMain.removeHandler(CH.fileImportExternal)
-  ipcMain.handle(
+  handleIpc(
     CH.fileImportExternal,
     async (_e, args: unknown): Promise<IpcResult<ExternalImportResult>> => {
       try {

@@ -1,3 +1,5 @@
+// 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
+import { handleIpc } from '@/util/ipc'
 // 窗口控制 —— 主窗口「始终浮于最顶层」开关（无限画布右上角）。
 // 只操作发起请求的 sender 自己的窗口：不接受渲染进程传入的窗口 id 或任意 window 对象。
 import { BrowserWindow, ipcMain } from 'electron'
@@ -52,7 +54,7 @@ export function registerWindowIpc(): void {
   ipcMain.removeHandler(CH.windowSetAlwaysOnTop)
 
   // 读取当前置顶状态
-  ipcMain.handle(
+  handleIpc(
     CH.windowGetAlwaysOnTop,
     (event): IpcResult<AlwaysOnTopState> => {
       try {
@@ -66,7 +68,7 @@ export function registerWindowIpc(): void {
   )
 
   // 设置置顶：关闭时恢复普通窗口，不改尺寸 / 焦点 / 鼠标事件
-  ipcMain.handle(
+  handleIpc(
     CH.windowSetAlwaysOnTop,
     (event, args: unknown): IpcResult<AlwaysOnTopState> => {
       try {

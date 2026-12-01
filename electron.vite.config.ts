@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.28.2 将主进程的运行期依赖封装进安装包。
 import { defineConfig } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 import { resolve } from 'path'
@@ -41,6 +42,7 @@ function injectCsp(): Plugin {
 
 export default defineConfig({
   main: {
+    build: { externalizeDeps: false },
     resolve: {
       alias: {
         '@shared': resolve('src/shared'),

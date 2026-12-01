@@ -1,3 +1,4 @@
+// 2026-12-01 · 0.28.2 补充 0.28.2 版本确认和导出信息。
 // =====================================================================
 // 灵析管理 —— 共享类型与 IPC 契约
 // 主进程(main) 与 渲染进程(renderer) 均从此文件导入类型与通道常量。
@@ -122,6 +123,14 @@ export interface ProjectFile {
   currentVersionId: string | null
   versionCount: number
   isFinal: boolean // 是否已标注「定稿」
+  /** 0.28.2 起，定稿关联不可变版本。旧标注需要在文件库确认一次。 */
+  approvedVersion?: {
+    versionId: string
+    sha256: string
+    sourceMtime: number
+    size: number
+    confirmedAt: number
+  }
   size: number
   mtime: number
   /** 缩略图路径：相对数据目录（正斜杠）；兼容旧数据的绝对路径。 */
@@ -296,6 +305,7 @@ export interface ExportBlockedFile {
 
 export interface ExportResult {
   success: boolean
+  cancelled?: boolean
   targetDir: string
   zipPath?: string
   tablePath?: string

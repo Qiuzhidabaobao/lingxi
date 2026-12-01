@@ -1,4 +1,6 @@
-import { ipcMain, BrowserWindow, dialog, shell } from 'electron'
+// 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
+import { handleIpc } from '@/util/ipc'
+import { BrowserWindow, dialog, shell, type IpcMainInvokeEvent } from 'electron'
 import { join, relative, basename, extname, parse, resolve } from 'path'
 import * as fs from 'fs'
 import type { Dirent, Stats } from 'fs'
@@ -17,15 +19,37 @@ import { getDefaultProjectBaseDir, getAppRootDir } from '@/config'
 import { store, FINAL_LABEL_NAME } from '@/store'
 import { closePropertiesWatch } from '@/properties'
 import { logError, logPerf, logWarn } from '@/util/logger'
-import { validateProjectRoot } from '@/util/security'
+import { hasReservedDeviceName, isPathInside, isUnlinkedPath, isValidFileId, validateProjectRoot } from '@/util/security'
 import { detectColorMode } from '@/ai'
 import { toPosix } from '@/util/paths'
 import { EXPORT_MARKER_NAME } from '@/export'
+import { removeThumbCache } from '@/files'
 
 // ---------- 结果包装 ----------
 const ok = <T>(data: T): { ok: true; data: T } => ({ ok: true, data })
 const fail = (error: string): { ok: false; error: string } => ({ ok: false, error })
 const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e))
+
+function overlappingProject(root: string, excludeId?: string): Project | undefined {
+  return store.data.projects.find((project) => project.id !== excludeId && project.rootPath &&
+    (isPathInside(project.rootPath, root) || isPathInside(root, project.rootPath)))
+}
+
+async function confirmProjectPath(event: IpcMainInvokeEvent, title: string, path: string): Promise<boolean> {
+  const win = BrowserWindow.fromWebContents(event.sender)
+  if (!win) return false
+  const answer = await dialog.showMessageBox(win, {
+    type: 'warning',
+    title,
+    message: title,
+    detail: path,
+    buttons: ['取消', '确认'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true
+  })
+  return answer.response === 1
+}
 
 // ---------- 工具函数 ----------
 function computeStats(projectId: string): ProjectStats {
@@ -69,6 +93,7 @@ function collectDescendantIds(catId: string): Set<string> {
 
 /** 尽力删除某个文件的版本快照目录。 */
 function removeVersionsDir(fileId: string): void {
+  if (!isValidFileId(fileId)) return
   try {
     removeSync(join(store.getVersionsDir(), fileId))
   } catch {
@@ -78,7 +103,7 @@ function removeVersionsDir(fileId: string): void {
 
 export function registerProjectsIpc(): void {
   // ---------------- 项目 ----------------
-  ipcMain.handle(CH.projectList, async () => {
+  handleIpc(CH.projectList, async () => {
     try {
       const list = [...store.data.projects].sort((a, b) => b.updatedAt - a.updatedAt)
       return ok(list)
@@ -87,7 +112,7 @@ export function registerProjectsIpc(): void {
     }
   })
 
-  ipcMain.handle(CH.projectGet, async (_e, args: { id: string }) => {
+  handleIpc(CH.projectGet, async (_e, args: { id: string }) => {
     try {
       const p = store.data.projects.find((x) => x.id === args?.id)
       if (!p) return fail('项目不存在')
@@ -97,7 +122,7 @@ export function registerProjectsIpc(): void {
     }
   })
 
-  ipcMain.handle(
+  handleIpc(
     CH.projectCreate,
     async (
       e,
@@ -108,7 +133,11 @@ export function registerProjectsIpc(): void {
         let rootPath = (args?.rootPath ?? '').trim()
         if (!name) return fail('项目名称不能为空')
         // 没填工作目录：弹窗询问创建位置，再按项目名称自动建文件夹
-        if (!rootPath) {
+        if (rootPath) {
+          const rootError = validateProjectRoot(rootPath)
+          if (rootError) return fail(rootError)
+          if (!await confirmProjectPath(e, '将此目录绑定到新项目？', rootPath)) return ok(null)
+        } else {
           const win = BrowserWindow.fromWebContents(e.sender)
           const defaultBase = getDefaultProjectBaseDir()
           const askOptions: Electron.MessageBoxOptions = {
@@ -141,11 +170,18 @@ export function registerProjectsIpc(): void {
             base = picked.filePaths[0]
           }
           // 项目名里的非法文件名字符替换为下划线，避免建目录失败
-          const safeName = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_') || '未命名项目'
+          const safeName = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/^[.\s]+|[.\s]+$/g, '') || '未命名项目'
+          if (hasReservedDeviceName(safeName)) return fail('项目名称是系统保留名称')
           rootPath = join(base, safeName)
+          const rootError = validateProjectRoot(rootPath, true)
+          if (rootError) return fail(rootError)
+          if (overlappingProject(rootPath)) return fail('项目目录已绑定或与其他项目重叠')
           try {
-            ensureDirSync(rootPath)
+            fs.mkdirSync(rootPath)
           } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+              return fail('同名目录已存在，请手动选择该目录或修改项目名称')
+            }
             return fail(`创建项目目录失败：${msg(err)}`)
           }
         }
@@ -156,6 +192,8 @@ export function registerProjectsIpc(): void {
         // 拒绝把磁盘根目录 / 系统目录 / 用户主目录 / 软件或数据目录当作项目目录
         const rootError = validateProjectRoot(rootPath)
         if (rootError) return fail(rootError)
+        if (overlappingProject(rootPath)) return fail('项目目录已绑定或与其他项目重叠')
+        rootPath = resolve(rootPath)
         // 不再调用 icacls 递归放开 Everyone/Users 完全控制：
         // 项目默认建在「文档」下，由当前用户创建，天然可读写；靠 ACL 提权掩盖路径错误
         // 会永久破坏目标目录原有的 NTFS 权限（指向桌面 / 共享目录时尤其危险）。
@@ -163,6 +201,13 @@ export function registerProjectsIpc(): void {
         // 空的「新项目」也一定有完整的目录结构。显式传 false 时仍保留兼容行为。
         if (args?.createFolders !== false) {
           try {
+            for (const folder of STANDARD_PROJECT_FOLDERS) {
+              const subdirectory = join(rootPath, folder)
+              if (fs.lstatSync(subdirectory, { throwIfNoEntry: false }) &&
+                  !isUnlinkedPath(subdirectory, 'directory')) {
+                return fail(`标准文件夹 ${folder} 包含目录联接或与现有文件重名`)
+              }
+            }
             for (const folder of STANDARD_PROJECT_FOLDERS) {
               ensureDirSync(join(rootPath, folder))
             }
@@ -187,28 +232,34 @@ export function registerProjectsIpc(): void {
     }
   )
 
-  ipcMain.handle(CH.projectUpdate, async (_e, args: { id: string; patch: Partial<Project> }) => {
+  handleIpc(CH.projectUpdate, async (e, args: { id: string; patch: Partial<Project> }) => {
     try {
       const p = store.data.projects.find((x) => x.id === args?.id)
       if (!p) return fail('项目不存在')
       const patch = args?.patch ?? {}
-      if ('name' in patch) {
-        const name = (patch.name ?? '').trim()
-        if (!name) return fail('项目名称不能为空')
-        p.name = name
-      }
+      const name = 'name' in patch ? (patch.name ?? '').trim() : p.name
+      if (!name) return fail('项目名称不能为空')
       if ('rootPath' in patch) {
         const rootPath = (patch.rootPath ?? '').trim()
         if (!rootPath) return fail('源文件目录不能为空')
-        // 目录变更同样要过安全校验（系统目录 / 用户主目录 / 软件与数据目录不允许）
-        const rootError = validateProjectRoot(rootPath)
-        if (rootError) return fail(rootError)
-        if (rootPath !== p.rootPath) {
+        if (relative(resolve(p.rootPath), resolve(rootPath)) !== '') {
+          const initialRoot = p.rootPath
+          const rootError = validateProjectRoot(rootPath)
+          if (rootError) return fail(rootError)
+          if (overlappingProject(rootPath, p.id)) return fail('项目目录已绑定或与其他项目重叠')
+          if (!await confirmProjectPath(e, '更改项目绑定目录？', rootPath)) return fail('已取消操作')
+          if (!store.data.projects.includes(p) || p.rootPath !== initialRoot) {
+            return fail('项目目录已改变，请刷新后重试')
+          }
+          const changedRootError = validateProjectRoot(rootPath)
+          if (changedRootError) return fail(changedRootError)
+          if (overlappingProject(rootPath, p.id)) return fail('项目目录已绑定或与其他项目重叠')
           // 目录换了：关掉旧目录的属性监听，下次读取属性时会在新目录重新建立
           closePropertiesWatch(p.id)
+          p.rootPath = resolve(rootPath)
         }
-        p.rootPath = rootPath
       }
+      p.name = name
       if ('description' in patch) {
         p.description = patch.description?.trim() || undefined
       }
@@ -220,14 +271,13 @@ export function registerProjectsIpc(): void {
     }
   })
 
-  ipcMain.handle(CH.projectRemove, async (_e, args: { id: string; deleteFiles?: boolean }) => {
+  handleIpc(CH.projectRemove, async (e, args: { id: string; deleteFiles?: boolean }) => {
     try {
       const id = args?.id
       const p = store.data.projects.find((x) => x.id === id)
       if (!p) return fail('项目不存在')
       // 属性文件监听（哪怕改成轮询）没有保留的意义，先关掉：
       // 旧版原生监听会持有项目目录句柄，Windows 下会让回收站操作直接失败。
-      if (id) closePropertiesWatch(id)
       // 删除磁盘文件：先做安全校验并移入回收站；失败时一条记录都不删，方便用户修正后重试
       if (args?.deleteFiles === true) {
         const rawRoot = (p.rootPath ?? '').trim()
@@ -237,10 +287,19 @@ export function registerProjectsIpc(): void {
         if (target === parse(target).root) return fail('不能删除磁盘根目录')
         // 目标是软件安装目录：删掉会把软件本身一起移走
         if (target === resolve(getAppRootDir())) return fail('不能删除软件安装目录')
+        if (overlappingProject(target, id)) return fail('该目录与其他项目重叠，请选择保留文件')
         if (existsSync(target)) {
           // 同样的安全边界：拒绝把系统目录 / 用户主目录 / 数据目录移入回收站
           const rootError = validateProjectRoot(target)
           if (rootError) return fail(rootError)
+          if (!await confirmProjectPath(e, '将整个项目目录移入回收站？', target)) return fail('已取消操作')
+          if (!store.data.projects.includes(p) || resolve(p.rootPath) !== target) {
+            return fail('项目目录已改变，请刷新后重试')
+          }
+          const confirmedRootError = validateProjectRoot(target)
+          if (confirmedRootError) return fail(confirmedRootError)
+          if (overlappingProject(target, id)) return fail('该目录与其他项目重叠，请选择保留文件')
+          closePropertiesWatch(id)
           try {
             // 移入系统回收站而非直接删除，用户可从回收站还原
             await shell.trashItem(target)
@@ -254,6 +313,7 @@ export function registerProjectsIpc(): void {
           }
         }
       }
+      if (id) closePropertiesWatch(id)
       const fileIds = new Set(store.data.files.filter((f) => f.projectId === id).map((f) => f.id))
       for (const fid of fileIds) removeVersionsDir(fid)
       store.data.versions = store.data.versions.filter((v) => !fileIds.has(v.fileId))
@@ -271,7 +331,7 @@ export function registerProjectsIpc(): void {
     }
   })
 
-  ipcMain.handle(CH.projectScan, async (e, args: { id: string }) => {
+  handleIpc(CH.projectScan, async (e, args: { id: string }) => {
     const startedAt = Date.now()
     try {
       const id = args?.id
@@ -280,8 +340,8 @@ export function registerProjectsIpc(): void {
       const rootPath = p.rootPath
       if (!existsSync(rootPath)) return fail('源文件目录不存在')
 
-      const finalLabel = store.data.labels.find((l) => l.name === FINAL_LABEL_NAME)
-      const finalLabelId = finalLabel?.id ?? null
+      const finalLabelIds = new Set(store.data.labels
+        .filter((label) => label.name === FINAL_LABEL_NAME).map((label) => label.id))
 
       // O(1) upsert：一次性按 relativePath 建索引，循环内绝不再做线性 find
       const byRel = new Map<string, ProjectFile>()
@@ -383,12 +443,8 @@ export function registerProjectsIpc(): void {
         let record: ProjectFile
         if (prev) {
           // 内容变化（mtime 变了）时清掉旧缩略图，避免磁盘缓存一直显示旧图
-          if (prev.mtime !== st.mtimeMs) {
-            try {
-              removeSync(join(store.getThumbsDir(), prev.id + '.png'))
-            } catch {
-              /* 忽略删除失败 */
-            }
+          if (prev.mtime !== st.mtimeMs || prev.size !== st.size) {
+            removeThumbCache(prev.id)
             prev.thumbnailPath = undefined
           }
           // 保留 id / labelIds / currentVersionId / versionCount / thumbnailPath
@@ -401,7 +457,7 @@ export function registerProjectsIpc(): void {
           // 文件重新出现：清除离线标记
           prev.offline = false
           if (colorMode && colorMode !== 'UNKNOWN') prev.colorMode = colorMode
-          prev.isFinal = finalLabelId ? prev.labelIds.includes(finalLabelId) : false
+          prev.isFinal = prev.labelIds.some((labelId) => finalLabelIds.has(labelId))
           // 用户手动设置过分类（含主动选择「不分类」）时完全保留，重新扫描不得覆盖。
           // 其余情况：已有分类里含自定义分类则保留并补写手动标记，否则按一级文件夹重算。
           if (prev.categoryManual !== true) {
@@ -565,7 +621,7 @@ export function registerProjectsIpc(): void {
     }
   })
 
-  ipcMain.handle(CH.projectStats, async (_e, args: { id: string }) => {
+  handleIpc(CH.projectStats, async (_e, args: { id: string }) => {
     try {
       if (!store.data.projects.some((x) => x.id === args?.id)) return fail('项目不存在')
       return ok(computeStats(args.id))
@@ -575,7 +631,7 @@ export function registerProjectsIpc(): void {
   })
 
   // ---------------- 分类 ----------------
-  ipcMain.handle(CH.categoryList, async (_e, args: { projectId: string }) => {
+  handleIpc(CH.categoryList, async (_e, args: { projectId: string }) => {
     try {
       const list = store.data.categories
         .filter((c) => c.projectId === args?.projectId)
@@ -586,7 +642,7 @@ export function registerProjectsIpc(): void {
     }
   })
 
-  ipcMain.handle(
+  handleIpc(
     CH.categoryCreate,
     async (_e, args: { projectId: string; name: string; parentId: string | null }) => {
       try {
@@ -624,7 +680,7 @@ export function registerProjectsIpc(): void {
     }
   )
 
-  ipcMain.handle(CH.categoryUpdate, async (_e, args: { id: string; patch: Partial<Category> }) => {
+  handleIpc(CH.categoryUpdate, async (_e, args: { id: string; patch: Partial<Category> }) => {
     try {
       const c = store.data.categories.find((x) => x.id === args?.id)
       if (!c) return fail('分类不存在')
@@ -656,7 +712,7 @@ export function registerProjectsIpc(): void {
     }
   })
 
-  ipcMain.handle(CH.categoryRemove, async (_e, args: { id: string }) => {
+  handleIpc(CH.categoryRemove, async (_e, args: { id: string }) => {
     try {
       const c = store.data.categories.find((x) => x.id === args?.id)
       if (!c) return fail('分类不存在')
