@@ -249,3 +249,17 @@ test('0.28.1 历史库升级与 0.28.2 交付回归', async (t) => {
     assert.equal(app.store.data.quotations.length, 1)
   })
 })
+
+test('0.28.3 安装包主程序名与版本号一致', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8'))
+  // 主程序名必须是 ASCII：安装包里的主程序是唯一的中文文件名，跨构建机 locale 时容易被二次编码；
+  // 中文显示名继续由 productName / shortcutName 提供。
+  assert.equal(pkg.build.executableName, 'Lingxi')
+  assert.match(pkg.build.executableName, /^[\x20-\x7e]+$/)
+  assert.equal(pkg.build.productName, '灵析管理')
+  assert.equal(pkg.build.nsis.shortcutName, '灵析管理')
+  assert.equal(pkg.build.nsis.unicode, true)
+  // 「关于」页首条发布说明与 package.json 版本一致，避免升级时漏改。
+  const about = fs.readFileSync(path.join(project, 'src/shared/about.ts'), 'utf8')
+  assert.equal(/version:\s*'([0-9]+\.[0-9]+\.[0-9]+)'/.exec(about)[1], pkg.version)
+})

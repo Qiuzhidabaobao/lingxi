@@ -1,4 +1,5 @@
 // 2026-12-01 · 0.28.2 补充 0.28.2 版本确认和导出信息。
+// 2026-12-01 · 0.28.3 记录主程序文件名修复。
 // 关于页使用的固定信息：版本号由主进程实时读取，其余为发布信息与仓库地址。
 export const APP_NAME = '灵析管理'
 export const APP_REPO_URL = 'https://github.com/Qiuzhidabaobao/lingxi'
@@ -13,6 +14,14 @@ export interface AboutReleaseNote {
 }
 
 export const APP_RELEASE_NOTES: readonly AboutReleaseNote[] = [
+  {
+    version: '0.28.3',
+    date: '2026-12-01',
+    items: [
+      '主程序文件名固定为 Lingxi.exe，修复个别构建机上安装后主程序名乱码、快捷方式打不开的问题。',
+      '安装、卸载与「关于」页仍显示「灵析管理」，桌面与开始菜单快捷方式名称不变。'
+    ]
+  },
   {
     version: '0.28.2',
     date: '2026-12-01',

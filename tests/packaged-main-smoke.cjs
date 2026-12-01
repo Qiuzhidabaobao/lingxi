@@ -78,7 +78,7 @@ async function boot() {
   const result = await preloadAPI.invoke('app:about')
   const listing = await preloadAPI.invoke('projects:list')
   assert.equal(result.ok, true)
-  assert.equal(result.data.version, '0.28.2')
+  assert.equal(result.data.version, '0.28.3')
   assert.deepEqual(listing, { ok: true, data: [] })
   assert.ok(ipc.size > 50)
   assert.equal(mainWindow.webContents.mainFrame.url.startsWith('file:'), true)
