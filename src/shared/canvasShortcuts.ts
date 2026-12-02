@@ -6,6 +6,14 @@ import type {
   CanvasShortcutMap
 } from './types'
 
+/** 设置页分组展示顺序与标题。 */
+export const CANVAS_SHORTCUT_GROUPS = [
+  { id: 'canvas', label: '无限画布', description: '画布内的编辑、放置与元素操作' },
+  { id: 'view', label: '画布视图', description: '缩放画布与恢复视窗' },
+  { id: 'screenshot', label: '截图', description: '截图入口与覆盖层确认' },
+  { id: 'general', label: '通用', description: '取消当前操作 / 退出编辑' }
+] as const
+
 /** 设置页按顺序展示的定义；global=true 的动作会注册到系统级。 */
 export const CANVAS_SHORTCUT_DEFINITIONS: readonly CanvasShortcutDefinition[] = [
   {
@@ -13,70 +21,128 @@ export const CANVAS_SHORTCUT_DEFINITIONS: readonly CanvasShortcutDefinition[] = 
     label: '撤销',
     description: '撤销上一步画布操作',
     defaultAccelerator: 'Ctrl+Z',
-    global: false
+    global: false,
+    group: 'canvas'
   },
   {
     action: 'redo',
     label: '回退撤销',
     description: '恢复刚刚撤销的操作',
     defaultAccelerator: 'Ctrl+Shift+Z',
-    global: false
+    global: false,
+    group: 'canvas'
   },
   {
     action: 'placementFree',
     label: '自由对齐',
     description: '元素可放在画布任意位置',
     defaultAccelerator: 'F1',
-    global: false
+    global: false,
+    group: 'canvas'
   },
   {
     action: 'placementGrid',
     label: '网格对齐',
     description: '元素按 24px 网格吸附',
     defaultAccelerator: 'F2',
-    global: false
+    global: false,
+    group: 'canvas'
   },
   {
     action: 'placementClick',
     label: '点对齐',
     description: '点击画布放置，并自动对齐对象关键点',
     defaultAccelerator: 'F3',
-    global: false
+    global: false,
+    group: 'canvas'
   },
   {
     action: 'addText',
     label: '添加文字',
     description: '在画布中添加文字',
     defaultAccelerator: 'T',
-    global: false
+    global: false,
+    group: 'canvas'
+  },
+  {
+    action: 'deleteSelection',
+    label: '删除选中',
+    description: '删除当前选中的画布元素',
+    defaultAccelerator: 'Delete',
+    global: false,
+    group: 'canvas'
+  },
+  {
+    action: 'deleteSelectionAlt',
+    label: '删除选中（备用）',
+    description: '删除选中元素的备用键，默认 Backspace',
+    defaultAccelerator: 'Backspace',
+    global: false,
+    group: 'canvas'
   },
   {
     action: 'importAssets',
     label: '导入素材',
     description: '选择并导入本地素材',
     defaultAccelerator: 'Ctrl+D',
-    global: false
-  },
-  {
-    action: 'screenshot',
-    label: '截图',
-    description: '截取屏幕区域并添加到画布；软件在后台时也生效',
-    defaultAccelerator: 'Ctrl+P',
-    global: true
+    global: false,
+    group: 'canvas'
   },
   {
     action: 'group',
     label: '建组',
     description: '把选中的多个元素建成一组',
     defaultAccelerator: 'Ctrl+G',
-    global: false
+    global: false,
+    group: 'canvas'
   },
   {
     action: 'ungroup',
     label: '取消建组',
     description: '取消选中的分组',
     defaultAccelerator: 'Ctrl+Shift+G',
-    global: false
+    global: false,
+    group: 'canvas'
+  },
+  {
+    action: 'fitView',
+    label: '适应画布',
+    description: '把所有元素缩放到视窗内',
+    defaultAccelerator: 'F',
+    global: false,
+    group: 'view'
+  },
+  {
+    action: 'resetZoom',
+    label: '重置缩放',
+    description: '恢复 100% 缩放并保持视窗中心',
+    defaultAccelerator: 'Ctrl+0',
+    global: false,
+    group: 'view'
+  },
+  {
+    action: 'screenshot',
+    label: '截图',
+    description: '截取屏幕区域并添加到画布；软件在后台时也生效',
+    defaultAccelerator: 'Ctrl+P',
+    global: true,
+    group: 'screenshot'
+  },
+  {
+    action: 'screenshotConfirm',
+    label: '完成截图',
+    description: '在截图覆盖层按此键确认并完成截图',
+    defaultAccelerator: 'Enter',
+    global: false,
+    group: 'screenshot'
+  },
+  {
+    action: 'cancel',
+    label: '取消 / 退出编辑',
+    description: '取消待放置素材、清空选中、退出文字编辑或取消截图',
+    defaultAccelerator: 'Escape',
+    global: false,
+    group: 'general'
   }
 ]
 
@@ -239,6 +305,19 @@ export function normalizeCanvasShortcuts(
       return {
         map: { ...fallback },
         error: `「${definition.label}」需要包含 Ctrl、Alt 或 Win 键，否则会占用系统普通按键`
+      }
+    }
+    // 取消键会在文字编辑中优先匹配；若允许普通字母 / 空格，会把正常输入吞掉。
+    if (definition.action === 'cancel') {
+      const safe =
+        accelerator === 'Escape' ||
+        /^F([1-9]|1[0-9]|2[0-4])$/.test(accelerator) ||
+        hasGlobalShortcutModifier(accelerator)
+      if (!safe) {
+        return {
+          map: { ...fallback },
+          error: '「取消 / 退出编辑」请使用 Escape、F1-F24 或带 Ctrl / Alt / Win 的组合键'
+        }
       }
     }
   }

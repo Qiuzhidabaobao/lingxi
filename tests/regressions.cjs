@@ -473,7 +473,7 @@ test('AI 占位页判定：不写死整句，也不误杀正常作品文字（0.
   assert.equal(isIllustratorPlaceholderText('Illustrator 教程 PDF 下载'), false)
 })
 
-test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致（0.30.0）', () => {
+test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致（0.31.0）', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8'))
   // 主程序名必须是纯 ASCII：0.28.2 曾因中文文件名被二次编码成乱码，导致快捷方式指向不存在的文件。
   assert.equal(typeof pkg.build.executableName, 'string')
@@ -485,7 +485,7 @@ test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致�
   // 安装包固定 Unicode，避免依赖构建机的 ANSI 代码页。
   assert.equal(pkg.build.nsis.unicode, true)
   // 版本号与「关于」页首条更新说明一致。
-  assert.equal(pkg.version, '0.30.0')
+  assert.equal(pkg.version, '0.31.0')
   const about = fs.readFileSync(path.join(project, 'src/shared/about.ts'), 'utf8')
   assert.equal(about.includes(`version: '${pkg.version}'`), true)
 })

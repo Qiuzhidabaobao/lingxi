@@ -17,6 +17,8 @@ import type { IpcMainInvokeEvent } from 'electron'
 import { join } from 'path'
 import { CH, EVT } from '@shared/types'
 import type { IpcResult, ScreenshotResult, ScreenshotSource } from '@shared/types'
+import { normalizeCanvasShortcuts } from '@shared/canvasShortcuts'
+import { store } from '@/store'
 import { handleIpc } from '@/util/ipc'
 import { getMainWindow } from '@/window/state'
 import { logError, logInfo, logWarn } from '@/util/logger'
@@ -182,9 +184,11 @@ function createOverlayWindow(display: Electron.Display): void {
     pendingSource = null
   })
 
-  // Escape 由主进程兜底关闭，不依赖渲染端是否已经挂上键盘监听
+  // 主进程只对默认的 Escape 做兜底关闭；用户改成其它组合时交给覆盖层渲染端匹配，
+  // 否则自定义了取消键也会被这里强行用 Esc 关掉。
   overlay.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return
+    if ((pendingSource?.shortcuts.cancel ?? 'Escape') !== 'Escape') return
     if (input.key !== 'Escape') return
     event.preventDefault()
     closeOverlay()
@@ -277,7 +281,9 @@ export async function openScreenshotOverlay(): Promise<void> {
       width: captured.value.width,
       height: captured.value.height,
       viewportWidth: display.bounds.width,
-      viewportHeight: display.bounds.height
+      viewportHeight: display.bounds.height,
+      // 覆盖层是独立窗口，不能走主窗口的快捷键设置读取逻辑；打开时把当前键位快照带过去。
+      shortcuts: normalizeCanvasShortcuts(store.data.settings?.canvasShortcuts).map
     }
     createOverlayWindow(display)
     logInfo('已打开截图覆盖层', {
