@@ -260,13 +260,20 @@ app.on('will-quit', (event) => {
   destroyTray()
   unregisterGlobalCanvasShortcuts()
   closeAllPropertiesWatch()
+  // 兜底：迁移 / 落盘异常时最多等 8 秒，随后强制退出，避免托盘退出后主进程残留。
+  const forceExitTimer = setTimeout(() => {
+    logError('退出清理超时，强制结束进程')
+    app.exit(0)
+  }, 8000)
   void Promise.resolve(waitForStorageMigration())
     .catch((err) => logError('退出前的数据迁移失败', err))
     .then(() => store.flush())
     .catch((err) => logError('退出前保存数据库失败', err))
     .finally(() => {
+      clearTimeout(forceExitTimer)
       store.flushSync()
       flushLogQueueSync()
-      app.quit()
+      // 此时数据已落盘；直接 exit，避免在 will-quit 里再次 quit 被 Electron 挂起。
+      app.exit(0)
     })
 })
