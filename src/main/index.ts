@@ -14,6 +14,7 @@ import { handleCanvasProtocol } from './canvas'
 import { handleBrandProtocol } from './brand'
 import { registerScreenshotIpc } from './screenshot'
 import { refreshGlobalCanvasShortcuts, registerShortcutIpc, unregisterGlobalCanvasShortcuts } from './shortcuts'
+import { destroyTray, isTrayActive, setupTray, showMainWindow } from './tray'
 import { setMainWindow } from './window/state'
 import { CANVAS_PROTOCOL, BRAND_PROTOCOL } from '@shared/types'
 import { flushLogQueueSync, initLogger, logError, logInfo } from '@/util/logger'
@@ -223,17 +224,27 @@ if (gotSingleInstanceLock) {
     // 启动时按设置执行一次「长时间无操作项目的缩略图」自动清理（内部有 24h 节流）
     runAutoCleanIfDue()
     createWindow()
+    // 托盘在主窗口之后初始化：关闭窗口时隐藏到托盘，进程与全局截图键继续存活
+    void setupTray()
     // 主窗口创建后再注册系统级截图键，避免启动瞬间截图结果没有窗口可投递
     refreshGlobalCanvasShortcuts()
     showStoreWarning()
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow()
+      // 已有主窗口（通常是隐藏到托盘）时只显示，没有才新建
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        showMainWindow()
+        return
+      }
+      createWindow()
+      // 新建的主窗口同样要绑定「关闭即隐藏」；托盘已存在时 setupTray 只做绑定
+      void setupTray()
     })
   })
 
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit()
+    // 托盘存在时保持后台运行，否则行为与以前一致
+    if (process.platform !== 'darwin' && !isTrayActive()) app.quit()
   })
 }
 
@@ -246,6 +257,7 @@ app.on('will-quit', (event) => {
   if (quitting) return
   event.preventDefault()
   quitting = true
+  destroyTray()
   unregisterGlobalCanvasShortcuts()
   closeAllPropertiesWatch()
   void Promise.resolve(waitForStorageMigration())
