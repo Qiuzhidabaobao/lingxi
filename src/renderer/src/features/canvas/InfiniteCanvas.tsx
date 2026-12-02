@@ -1747,12 +1747,14 @@ export default function InfiniteCanvas({
     return () => root.removeEventListener('wheel', handleWheel)
   }, [])
 
-  // 快捷键：可配置动作全部走 shortcuts 映射，Esc / Delete / F / Ctrl(⌘)+0 保留固定行为。
+  // 快捷键：全部动作走 shortcuts 映射（设置页可改），各分支顺序即同键冲突时的优先级。
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
-      const modifier = event.ctrlKey || event.metaKey
-      // Escape 在任何情况下都要能退出编辑 / 取消放置状态，所以放在最前面。
-      if (event.key === 'Escape') {
+      const map = shortcutsRef.current
+      // 取消键在任何情况下都要能退出编辑 / 取消放置状态，所以放在 isTyping 判断之前。
+      if (matchesCanvasShortcut(event, map.cancel)) {
+        // 取消键可能是 Ctrl+W 等浏览器默认组合，先阻止默认行为再清理画布状态。
+        event.preventDefault()
         if (editingIdRef.current) {
           const active = document.activeElement
           if (active instanceof HTMLElement && active.isContentEditable) active.blur()
@@ -1773,7 +1775,6 @@ export default function InfiniteCanvas({
       // 输入框 / 文字编辑中的按键全部交给系统处理，Ctrl+Z 保留文本撤销。
       if (isTyping) return
 
-      const map = shortcutsRef.current
       // 必须先判 Ctrl+Shift+Z：matchesCanvasShortcut 是精确匹配（shift 也要一致）。
       if (matchesCanvasShortcut(event, map.redo)) {
         event.preventDefault()
@@ -1826,18 +1827,23 @@ export default function InfiniteCanvas({
         return
       }
 
-      if (modifier && event.key === '0') {
+      if (matchesCanvasShortcut(event, map.resetZoom)) {
         event.preventDefault()
         resetZoom()
         return
       }
-      if (event.key === 'Delete' || event.key === 'Backspace') {
-        // 没有选中时也要拦下 Backspace，避免 Electron 开发模式下触发页面前进 / 后退。
+      // Delete 与 Backspace 是两个独立动作：用户可以把备用键改成别的键。
+      if (
+        matchesCanvasShortcut(event, map.deleteSelection) ||
+        matchesCanvasShortcut(event, map.deleteSelectionAlt)
+      ) {
+        // 没有选中时也要拦下，避免 Electron 开发模式下 Backspace 触发页面前进 / 后退。
         event.preventDefault()
         if (selectedIdsRef.current.size) deleteSelected()
         return
       }
-      if (!modifier && !event.altKey && (event.key === 'f' || event.key === 'F')) {
+      // 适应画布：无修饰键的要求由 matches 精确匹配保证，不再额外判断。
+      if (matchesCanvasShortcut(event, map.fitView)) {
         event.preventDefault()
         fitToView()
       }
@@ -1950,7 +1956,8 @@ export default function InfiniteCanvas({
             if (editing) commitText(node.id, event.currentTarget)
           }}
           onKeyDown={(event) => {
-            if (event.key === 'Escape') {
+            // 退出编辑沿用取消键映射；React 事件要取 nativeEvent 才能交给匹配函数。
+            if (matchesCanvasShortcut(event.nativeEvent, shortcutsRef.current.cancel)) {
               event.preventDefault()
               event.currentTarget.blur()
             }
@@ -2137,10 +2144,16 @@ export default function InfiniteCanvas({
 
         <div className="lx-canvas-tool-sep" />
 
-        <ToolButton title="适应画布" onClick={fitToView}>
+        <ToolButton
+          title={`适应画布（${formatCanvasShortcut(shortcuts.fitView)}）`}
+          onClick={fitToView}
+        >
           <FullscreenOutlined />
         </ToolButton>
-        <ToolButton title="重置缩放" onClick={resetZoom}>
+        <ToolButton
+          title={`重置缩放（${formatCanvasShortcut(shortcuts.resetZoom)}）`}
+          onClick={resetZoom}
+        >
           <ReloadOutlined />
         </ToolButton>
       </div>
@@ -2168,7 +2181,9 @@ export default function InfiniteCanvas({
       {projectId && (pendingCount > 0 || pendingText) && (
         <div className="lx-canvas-hint">
           {pendingText ? '点击画布放置文字' : `点击画布放置素材（剩余 ${pendingCount} 个）`}
-          <span className="lx-canvas-hint-sub">Esc 取消</span>
+          <span className="lx-canvas-hint-sub">
+            {formatCanvasShortcut(shortcuts.cancel)} 取消
+          </span>
         </div>
       )}
 

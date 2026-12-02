@@ -439,7 +439,7 @@ export type CanvasNodeKind = CanvasAssetKind | 'text' | 'group'
 /** 素材落点方式：自由 / 网格吸附 / 下一次点击位置。 */
 export type CanvasPlacementMode = 'free' | 'grid' | 'click'
 
-/** 无限画布可配置的快捷键动作。 */
+/** 无限画布 / 截图可配置的快捷键动作。 */
 export type CanvasShortcutAction =
   | 'undo'
   | 'redo'
@@ -451,6 +451,15 @@ export type CanvasShortcutAction =
   | 'screenshot'
   | 'group'
   | 'ungroup'
+  | 'fitView'
+  | 'resetZoom'
+  | 'deleteSelection'
+  | 'deleteSelectionAlt'
+  | 'cancel'
+  | 'screenshotConfirm'
+
+/** 快捷键动作分组，设置页按组展示。 */
+export type CanvasShortcutGroup = 'canvas' | 'view' | 'screenshot' | 'general'
 
 /** 每个动作对应一个 Electron accelerator 风格的字符串（如 Ctrl+Shift+Z / F1 / T）。 */
 export type CanvasShortcutMap = Record<CanvasShortcutAction, string>
@@ -463,15 +472,19 @@ export interface CanvasShortcutDefinition {
   defaultAccelerator: string
   /** 是否注册为系统级全局快捷键（软件在后台时也生效）。 */
   global: boolean
+  /** 设置页分组，见 CANVAS_SHORTCUT_GROUPS。 */
+  group: CanvasShortcutGroup
 }
 
-/** 截图覆盖层使用的屏幕原图（data URL + 实际像素尺寸 + 逻辑视口尺寸）。 */
+/** 截图覆盖层使用的屏幕原图（data URL + 实际像素尺寸 + 逻辑视口尺寸 + 当前快捷键）。 */
 export interface ScreenshotSource {
   dataUrl: string
   width: number
   height: number
   viewportWidth: number
   viewportHeight: number
+  /** 覆盖层确认 / 取消等按键；由主进程从设置读取，保证与设置页一致。 */
+  shortcuts: CanvasShortcutMap
 }
 
 /** 用户在截图覆盖层中确认后的裁剪结果。 */

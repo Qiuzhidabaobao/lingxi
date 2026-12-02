@@ -1,9 +1,11 @@
 // 全局截图覆盖层（渲染进程）：只在 ?screenshot=1 分支挂载，铺满当前显示器。
-// 交互：拖拽空白处重新框选 / 拖动选区内部移动 / 8 个手柄缩放 / Enter 完成 / Esc 取消。
+// 交互：拖拽空白处重新框选 / 拖动选区内部移动 / 8 个手柄缩放 / 快捷键完成 / 快捷键取消。
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { api } from '@/api'
-import type { ScreenshotSource } from '@shared/types'
+import { formatCanvasShortcut, matchesCanvasShortcut } from '@/utils/canvasShortcuts'
+import { DEFAULT_CANVAS_SHORTCUTS } from '@shared/canvasShortcuts'
+import type { CanvasShortcutAction, ScreenshotSource } from '@shared/types'
 import './screenshot.css'
 
 /** 选区最小边长（逻辑像素）。 */
@@ -171,12 +173,25 @@ async function cropSelection(source: ScreenshotSource, rect: Rect): Promise<Crop
   return { dataUrl: canvas.toDataURL('image/png'), width: canvas.width, height: canvas.height }
 }
 
+/**
+ * 取当前生效的快捷键：主进程已把设置快照放进 source；
+ * 旧版本主进程给的 source 可能没有 shortcuts 字段，逐项回退到共享默认值。
+ */
+function shortcutOf(source: ScreenshotSource | null, action: CanvasShortcutAction): string {
+  const value = source?.shortcuts?.[action]
+  return typeof value === 'string' && value.trim() ? value : DEFAULT_CANVAS_SHORTCUTS[action]
+}
+
 export default function ScreenshotOverlay(): JSX.Element {
   const [source, setSource] = useState<ScreenshotSource | null>(null)
   const [selection, setSelection] = useState<Rect>(() => fullViewportRect())
   const [loadError, setLoadError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+
+  // 覆盖层按键以主进程下发的设置快照为准，保证与设置页所选快捷键一致
+  const cancelKey = shortcutOf(source, 'cancel')
+  const confirmKey = shortcutOf(source, 'screenshotConfirm')
 
   const rootRef = useRef<HTMLDivElement | null>(null)
   const dragRef = useRef<DragState | null>(null)
@@ -332,22 +347,22 @@ export default function ScreenshotOverlay(): JSX.Element {
     setNotice(null)
   }, [busy])
 
-  // 键盘快捷键：Enter 完成、Esc 取消
+  // 键盘快捷键：取消键取消、完成键完成；都来自设置快照，不硬编码 Escape / Enter
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
+      if (matchesCanvasShortcut(event, cancelKey)) {
         event.preventDefault()
         void cancel()
         return
       }
-      if (event.key === 'Enter') {
+      if (matchesCanvasShortcut(event, confirmKey)) {
         event.preventDefault()
         void complete()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [cancel, complete])
+  }, [cancel, complete, cancelKey, confirmKey])
 
   /** 根节点按下：选区外重新框选，选区内移动（铺满视口时直接开始新框选）。 */
   const handlePointerDown = useCallback(
@@ -485,12 +500,19 @@ export default function ScreenshotOverlay(): JSX.Element {
         <button type="button" className="lx-shot-btn" disabled={busy} onClick={resetSelection}>
           全屏
         </button>
-        <button type="button" className="lx-shot-btn" disabled={busy} onClick={() => void cancel()}>
+        <button
+          type="button"
+          className="lx-shot-btn"
+          title={`取消（${formatCanvasShortcut(cancelKey)}）`}
+          disabled={busy}
+          onClick={() => void cancel()}
+        >
           取消
         </button>
         <button
           type="button"
           className="lx-shot-btn lx-shot-btn--primary"
+          title={`完成（${formatCanvasShortcut(confirmKey)}）`}
           disabled={busy}
           onClick={() => void complete()}
         >
