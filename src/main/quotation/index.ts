@@ -19,6 +19,7 @@ import {
   type QuotationRow
 } from '@shared/types'
 import { store } from '@/store'
+import { resolveIndustry } from '@shared/industry'
 import { quoteAmountFen, quoteLineTotalFen } from '@shared/accounting'
 import { approvedSnapshot, hasFinalLabel } from '@/files/approvedVersion'
 import { sha256File } from '@/util/fileDigest'
@@ -393,11 +394,22 @@ async function writeQuotationXlsx(
   addLogo(workbook, worksheet, header.logoDataUrl || getMyLogoDataUrl() || undefined)
 
   const rows = Array.isArray(quotation.rows) ? quotation.rows : []
+  // 摄影版报价列：套系 / 拍摄时长 / 精修张数 / 服装造型 / 出片量；品牌版保持原布局。
+  const isPhoto =
+    resolveIndustry(store.data.projects.find((project) => project.id === quotation.projectId)?.industry) ===
+    'photo'
   const includeProcess = rows.some((row) => row.process)
-  if (includeProcess) worksheet.getColumn(10).width = 24
+  if (isPhoto) {
+    worksheet.getColumn(10).width = 24
+    worksheet.getColumn(11).width = 16
+  } else if (includeProcess) {
+    worksheet.getColumn(10).width = 24
+  }
   // 工艺仅在使用时追加，原布局和附件列保持兼容。
-  const columnLabels = ['编号', '项目', '材质', '尺寸', '缩略图', '单价', '数量', '总价', '附件']
-  if (includeProcess) columnLabels.push('工艺')
+  const columnLabels = isPhoto
+    ? ['编号', '套系', '拍摄时长', '精修张数', '缩略图', '单价', '数量', '总价', '附件', '服装造型', '出片量']
+    : ['编号', '项目', '材质', '尺寸', '缩略图', '单价', '数量', '总价', '附件']
+  if (!isPhoto && includeProcess) columnLabels.push('工艺')
   const headerRow = worksheet.getRow(2)
   headerRow.height = 24
   columnLabels.forEach((label, index) => {
@@ -481,7 +493,16 @@ async function writeQuotationXlsx(
     linkCell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true }
     linkCell.border = fullBorder()
 
-    if (includeProcess) {
+    if (isPhoto) {
+      const processCell = dataRow.getCell(10)
+      processCell.value = row.process ?? ''
+      processCell.border = fullBorder()
+      processCell.alignment = { vertical: 'middle', wrapText: true }
+      const deliverableCell = dataRow.getCell(11)
+      deliverableCell.value = row.deliverable ?? ''
+      deliverableCell.border = fullBorder()
+      deliverableCell.alignment = { vertical: 'middle', wrapText: true }
+    } else if (includeProcess) {
       const cell = dataRow.getCell(10)
       cell.value = row.process ?? ''
       cell.border = fullBorder()

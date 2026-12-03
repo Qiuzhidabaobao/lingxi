@@ -26,6 +26,26 @@ export const FILE_TYPE_GROUPS: readonly FileTypeGroup[] = [
     exts: ['.psd', '.psb']
   },
   {
+    // RAW 原片单独成组：photo:analyze 只对 image / raw 做 EXIF / 质量分析，
+    // RAW 不解析 pHash 与质量分，并在扫描时标记为原片保护。
+    key: 'raw',
+    label: 'RAW 原片',
+    exts: [
+      '.cr2',
+      '.cr3',
+      '.nef',
+      '.arw',
+      '.dng',
+      '.raf',
+      '.rw2',
+      '.orf',
+      '.srw',
+      '.pef',
+      '.x3f',
+      '.raw'
+    ]
+  },
+  {
     key: 'image',
     label: '图片文件',
     exts: [

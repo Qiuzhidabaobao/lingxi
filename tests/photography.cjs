@@ -1,0 +1,168 @@
+// 2026-12-03 · 1.0.0 摄影版底座回归：行业配置、语义角色、标准文件夹、选片三方合并。
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { createRequire } = require('node:module')
+const { test } = require('node:test')
+const esbuild = createRequire(require.resolve('vite'))('esbuild')
+
+const project = path.join(__dirname, '..')
+const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'lingxi-photo-'))
+process.env.LINGXI_TEST_ROOT = root
+const bundleId = '.lingxi-photo-tests-' + path.basename(root) + '.cjs'
+const bundle = path.join(project, bundleId)
+
+esbuild.buildSync({
+  absWorkingDir: project,
+  stdin: {
+    contents: `
+      export {
+        INDUSTRY_PROFILES, resolveIndustry, standardFoldersFor, protectedLabelNames,
+        allLabelSeeds, roleLabelName, quotationColumnsFor, canvasEnabledFor
+      } from './src/shared/industry'
+      export { store } from './src/main/store'
+      export {
+        recomputeAllFinalFlags, roleLabelId, hasRoleLabel, projectIndustry
+      } from './src/main/industry/roles'
+      export { compareTracks, resolutionForStrategy } from './src/main/pick/verdict'
+      export { __pickImportInternals } from './src/main/pick/importPackage'
+    `,
+    resolveDir: project,
+    loader: 'ts'
+  },
+  alias: {
+    '@': path.join(project, 'src/main'),
+    '@shared': path.join(project, 'src/shared'),
+    electron: path.join(__dirname, 'electron-stub.cjs')
+  },
+  external: [path.join(__dirname, 'electron-stub.cjs')],
+  packages: 'external',
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  outfile: bundle
+})
+
+const app = require(bundle)
+
+test('行业配置：品牌版逐项等于旧硬编码，摄影版角色名独立', (t) => {
+  t.after(() => fs.rmSync(bundle, { force: true }))
+  const brand = app.INDUSTRY_PROFILES.brand
+  assert.deepEqual(
+    brand.labelTemplate.map((label) => label.name),
+    ['草稿', '进行中', '分支稿', '待评审', '定稿', '已废弃', '甲方审稿', '印刷交付', '内部归档']
+  )
+  assert.deepEqual(brand.standardFolders, ['链接图', '资料', '设计源文件'])
+  assert.equal(brand.roleBindings.final, '定稿')
+  assert.equal(brand.roleBindings.printDelivery, '印刷交付')
+
+  const photo = app.INDUSTRY_PROFILES.photo
+  assert.deepEqual(photo.standardFolders, ['原片', '选片', '精修', '交付', '资料'])
+  assert.equal(photo.roleBindings.final, '已交付')
+  assert.equal(photo.roleBindings.printDelivery, '待交付')
+  assert.equal(photo.roleBindings.selected, '选片中')
+  assert.equal(app.canvasEnabledFor('photo'), false)
+  assert.equal(app.canvasEnabledFor('brand'), true)
+
+  assert.equal(app.resolveIndustry(undefined), 'brand')
+  assert.equal(app.resolveIndustry('unknown'), 'brand')
+  assert.equal(app.resolveIndustry('photo'), 'photo')
+  assert.deepEqual(app.standardFoldersFor('photo'), ['原片', '选片', '精修', '交付', '资料'])
+
+  const protectedNames = app.protectedLabelNames()
+  for (const name of ['定稿', '印刷交付', '已交付', '待交付']) {
+    assert.equal(protectedNames.has(name), true, `${name} 应受保护`)
+  }
+
+  // 两套模板并集：品牌九项 + 摄影七项，且按名称去重
+  const seeds = app.allLabelSeeds()
+  assert.equal(seeds.length, 16)
+  assert.equal(new Set(seeds.map((seed) => seed.name)).size, 16)
+
+  // 摄影报价列：套系 / 时长 / 精修张数 / 造型 / 出片量
+  const columns = app.quotationColumnsFor('photo')
+  assert.deepEqual(columns.map((column) => column.label), [
+    '套系', '拍摄时长', '精修张数', '服装造型', '出片量', '单价', '数量'
+  ])
+})
+
+test('语义角色：品牌「定稿」与摄影「已交付」互不串味，切换行业立即重算', (t) => {
+  t.after(async () => {
+    await app.store.flush()
+    fs.rmSync(bundle, { force: true })
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  app.store.init()
+  const now = Date.now()
+  app.store.data.projects = [
+    { id: 'pb', name: '品牌项目', rootPath: root, createdAt: now, updatedAt: now, industry: 'brand' },
+    { id: 'pp', name: '摄影项目', rootPath: root, createdAt: now, updatedAt: now, industry: 'photo' }
+  ]
+  const labelId = (name) => {
+    const label = app.store.data.labels.find((item) => item.name === name)
+    assert.ok(label, `缺少内置标注 ${name}`)
+    return label.id
+  }
+  const base = {
+    categoryIds: [], currentVersionId: null, versionCount: 0, size: 1, mtime: 1,
+    name: 'a.jpg', ext: '.jpg', relativePath: 'a.jpg'
+  }
+  app.store.data.files = [
+    { ...base, id: 'fb-final', projectId: 'pb', labelIds: [labelId('定稿')] },
+    { ...base, id: 'fb-photo-final', projectId: 'pb', labelIds: [labelId('已交付')] },
+    { ...base, id: 'fp-final', projectId: 'pp', labelIds: [labelId('已交付')] },
+    { ...base, id: 'fp-brand-final', projectId: 'pp', labelIds: [labelId('定稿')] }
+  ]
+  app.recomputeAllFinalFlags()
+  const flags = Object.fromEntries(app.store.data.files.map((file) => [file.id, file.isFinal]))
+  assert.deepEqual(flags, {
+    'fb-final': true,
+    'fb-photo-final': false,
+    'fp-final': true,
+    'fp-brand-final': false
+  })
+
+  assert.equal(app.projectIndustry('pb'), 'brand')
+  assert.equal(app.projectIndustry('pp'), 'photo')
+  assert.equal(app.roleLabelId('final', 'photo'), labelId('已交付'))
+  assert.equal(app.hasRoleLabel(app.store.data.files[2], 'final'), true)
+
+  // 项目方向转换：只改行业标记，标注数据不动，isFinal 立即按新角色重算
+  const photoProject = app.store.data.projects.find((item) => item.id === 'pp')
+  photoProject.industry = 'brand'
+  app.recomputeAllFinalFlags()
+  const converted = Object.fromEntries(app.store.data.files.map((file) => [file.id, file.isFinal]))
+  assert.equal(converted['fp-final'], false)
+  assert.equal(converted['fp-brand-final'], true)
+})
+
+test('选片三方合并：单边改动自动采纳，双改不一致才进冲突', () => {
+  assert.equal(app.compareTracks('unmarked', 'unmarked', 'selected'), 'auto-client')
+  assert.equal(app.compareTracks('unmarked', 'selected', 'selected'), 'same')
+  assert.equal(app.compareTracks('unmarked', 'selected', 'backup'), 'conflict')
+  assert.equal(app.compareTracks('unmarked', 'selected', 'unmarked'), 'local-only')
+  assert.equal(app.compareTracks('unmarked', 'unmarked', 'unmarked'), 'same')
+
+  assert.equal(app.resolutionForStrategy('client-first'), 'client')
+  assert.equal(app.resolutionForStrategy('studio-first'), 'local')
+  assert.equal(app.resolutionForStrategy('take-high'), 'high')
+  assert.equal(app.resolutionForStrategy('manual'), 'unresolved')
+})
+
+test('选片包导入：zip-slip / 绝对路径 / 原型污染 / 版本升级都必须拒绝', () => {
+  const internals = app.__pickImportInternals
+  assert.equal(internals.safeEntryName('data/thumbs/a.jpg'), 'data/thumbs/a.jpg')
+  for (const bad of ['../x.jpg', 'data/../x.jpg', '/etc/passwd', 'C:/x.jpg', 'data\\x.jpg', 'data//x.jpg']) {
+    assert.equal(internals.safeEntryName(bad), null, `${bad} 应被拒绝`)
+  }
+
+  assert.throws(() => internals.parseJsonObject('{"__proto__":{"polluted":true}}', 'x'))
+  assert.throws(() => internals.parseJsonObject('{"constructor":{"prototype":{}}}', 'x'))
+  assert.deepEqual(internals.parseJsonObject('{"a":1}', 'x'), { a: 1 })
+
+  const manifest = internals.parseManifestScript(
+    'window.PHOTO_MANIFEST = {"formatVersion":2,"packageId":"pk_x","projectId":"p1","photos":[]}'
+  )
+  assert.throws(() => internals.normalizeManifest(manifest), /升级/)
+})

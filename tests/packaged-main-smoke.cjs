@@ -8,6 +8,7 @@ const { pathToFileURL } = require('node:url')
 const Module = require('node:module')
 const temporaryData = fs.mkdtempSync(path.join(os.tmpdir(), 'lingxi-bundle-smoke-'))
 const packagePath = process.argv[3] ? path.resolve(process.argv[3]) : path.resolve(__dirname, '../package.json')
+const expectedVersion = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version
 const outputPath = process.argv[2]
   ? path.resolve(path.dirname(process.argv[2]), '..')
   : path.resolve(__dirname, '../out')
@@ -79,7 +80,7 @@ async function boot() {
   const result = await preloadAPI.invoke('app:about')
   const listing = await preloadAPI.invoke('projects:list')
   assert.equal(result.ok, true)
-  assert.equal(result.data.version, '0.32.3')
+  assert.equal(result.data.version, expectedVersion)
   assert.deepEqual(await preloadAPI.invoke('accounting:list'),
     { ok: true, data: { customers: [], orders: [] } })
   assert.deepEqual(listing, { ok: true, data: [] })

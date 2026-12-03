@@ -81,6 +81,7 @@ import {
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
 import { isDocx, isRasterPreviewable, renderDocxPreview } from '@/utils/preview'
+import { finalLabelName } from '@/utils/industryLabels'
 import { FILE_TYPE_GROUPS, fileTypeOf } from '@shared/fileTypes'
 import { isAiPlaceholderCheck } from '@shared/aiPlaceholder'
 import { EVT } from '@shared/types'
@@ -630,7 +631,7 @@ const FileCard = memo(function FileCard({
           {extLabel(file.ext)}
         </Tag>
         <ColorModeTag mode={file.colorMode} />
-        {file.isFinal && <Tag color="success">定稿</Tag>}
+        {file.isFinal && <Tag color="success">{finalLabelName()}</Tag>}
         {file.offline && <Tag color="error">离线</Tag>}
         <LabelTags ids={file.labelIds} labelMap={labelMap} max={2} emptyText={null} />
       </Space>
@@ -749,7 +750,7 @@ const FileListRow = memo(function FileListRow({
       <Text type="secondary" style={{ fontSize: 12 }}>
         {file.versionCount ? `${file.versionCount} 版` : '—'}
       </Text>
-      <div>{file.isFinal ? <Tag color="success">定稿</Tag> : <Text type="secondary">—</Text>}</div>
+      <div>{file.isFinal ? <Tag color="success">{finalLabelName()}</Tag> : <Text type="secondary">—</Text>}</div>
       <Tooltip title="在资源管理器显示">
         <Button
           size="small"
@@ -803,7 +804,7 @@ const ListHeader = memo(function ListHeader({
       <span style={sortable} onClick={() => onToggleSort('versionCount')}>
         版本 {arrow('versionCount')}
       </span>
-      <span>定稿</span>
+      <span>{finalLabelName()}</span>
       <span>操作</span>
     </div>
   )
@@ -994,7 +995,7 @@ const FolderFileRow = memo(function FolderFileRow({
         <Space size={2} wrap>
           <ColorModeTag mode={file.colorMode} />
           <LabelTags ids={file.labelIds} labelMap={labelMap} max={3} emptyText={null} />
-          {file.isFinal && <Tag color="success">定稿</Tag>}
+          {file.isFinal && <Tag color="success">{finalLabelName()}</Tag>}
           {file.offline && <Tag color="error">离线</Tag>}
         </Space>
       </div>
@@ -2041,19 +2042,19 @@ export default function FileLibrary(): JSX.Element {
   const confirmFinalVersion = useCallback((): void => {
     if (!selected) return
     Modal.confirm({
-      title: selected.approvedVersion ? '重新确认当前工作稿？' : '确认旧定稿版本？',
-      content: '将当前文件保存为定稿快照，此后交付使用这个快照。现有历史版本仍可查看。',
-      okText: '确认定稿',
+      title: selected.approvedVersion ? '重新确认当前工作稿？' : `确认${finalLabelName()}版本？`,
+      content: `将当前文件保存为${finalLabelName()}快照，此后交付使用这个快照。现有历史版本仍可查看。`,
+      okText: `确认${finalLabelName()}`,
       cancelText: '取消',
       onOk: async () => {
         const result = await api.files.setLabels(selected.id, selected.labelIds, true)
         if (!result.ok || !result.data) {
-          message.error(result.error || '确认定稿失败')
+          message.error(result.error || `确认${finalLabelName()}失败`)
           return
         }
         patchFile(result.data)
         await reloadVersions(selected.id)
-        message.success('已确认定稿版本')
+        message.success(`已确认${finalLabelName()}版本`)
       }
     })
   }, [selected, patchFile, reloadVersions])
@@ -3234,11 +3235,11 @@ export default function FileLibrary(): JSX.Element {
                       ? selected.approvedVersion.sourceMtime !== selected.mtime ||
                           selected.approvedVersion.size !== selected.size
                         ? '工作稿已修改，交付仍使用确认快照'
-                        : '已锁定定稿快照'
-                      : '旧定稿待确认'}
+                        : `已锁定${finalLabelName()}快照`
+                      : `旧${finalLabelName()}待确认`}
                   </Tag>
                   <Button size="small" onClick={confirmFinalVersion} disabled={selected.offline}>
-                    {selected.approvedVersion ? '重新确认定稿' : '确认定稿'}
+                    {selected.approvedVersion ? `重新确认${finalLabelName()}` : `确认${finalLabelName()}`}
                   </Button>
                 </div>
               )}

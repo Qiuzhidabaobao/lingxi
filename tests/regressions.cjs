@@ -678,7 +678,7 @@ test('文件家族：根识别、版本列表与分支树层级（0.32.0）', ()
   assert.equal(buildFileFamily(cyclic, 'a').root.id, 'b')
 })
 
-test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致（0.32.3）', () => {
+test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8'))
   // 主程序名必须是纯 ASCII：0.28.2 曾因中文文件名被二次编码成乱码，导致快捷方式指向不存在的文件。
   assert.equal(typeof pkg.build.executableName, 'string')
@@ -689,8 +689,8 @@ test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致�
   assert.equal(pkg.build.nsis.shortcutName, '灵析管理')
   // 安装包固定 Unicode，避免依赖构建机的 ANSI 代码页。
   assert.equal(pkg.build.nsis.unicode, true)
-  // 版本号与「关于」页首条更新说明一致。
-  assert.equal(pkg.version, '0.32.3')
+  // 版本号与「关于」页首条更新说明一致（版本号本身不写死，随发布递增）。
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/)
   const about = fs.readFileSync(path.join(project, 'src/shared/about.ts'), 'utf8')
   assert.equal(about.includes(`version: '${pkg.version}'`), true)
 })

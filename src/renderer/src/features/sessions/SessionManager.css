@@ -1,0 +1,197 @@
+/* 2026-12-03 · 1.0.0 拍摄场次管理：统计卡片、可编辑场次表、照片缩略图网格与拍摄参数标签云。 */
+
+.session-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.session-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.session-stats {
+  flex: 1 1 520px;
+}
+
+.session-stat-card.ant-card {
+  height: 100%;
+}
+
+.session-stat-card .ant-statistic-title {
+  font-size: 12px;
+}
+
+.session-stat-card .ant-statistic-content {
+  font-size: 22px;
+}
+
+/* ---------------- 场次表 ---------------- */
+
+.session-manager .ant-table-tbody > tr {
+  cursor: pointer;
+}
+
+.session-manager .ant-table-tbody > tr > td {
+  transition: background-color 0.15s ease;
+}
+
+.session-manager .ant-table-tbody > tr:hover > td {
+  background: #f7faff !important;
+}
+
+.session-manager .ant-table-tbody > tr.session-row-active > td {
+  background: #e6f4ff !important;
+}
+
+.session-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.session-name-cell .ant-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.session-name-cell .ant-btn {
+  flex: 0 0 auto;
+}
+
+/* ---------------- 照片网格 ---------------- */
+
+.session-photo-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 8px;
+  align-content: start;
+}
+
+.session-photo {
+  min-width: 0;
+  overflow: hidden;
+  background: #ffffff;
+  border: 1px solid #edf0f5;
+  border-radius: 8px;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.session-photo:hover {
+  border-color: #a9ccff;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+}
+
+.session-photo-thumb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+  color: #c3c9d4;
+  font-size: 22px;
+  background: #f7f8fa;
+}
+
+.session-photo-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.session-photo-name {
+  padding: 5px 7px 6px;
+  overflow: hidden;
+  font-size: 11px;
+  color: #1f2329;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.session-loadmore {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 42px;
+  padding-top: 10px;
+  font-size: 12px;
+}
+
+/* ---------------- 拍摄参数标签云 ---------------- */
+
+.session-param-card {
+  height: 100%;
+  padding: 10px 12px;
+  background: #fafbfd;
+  border: 1px solid #f0f3f8;
+  border-radius: 8px;
+}
+
+.session-param-title {
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #1f2329;
+}
+
+.session-param-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.session-param-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 1px 3px 1px 8px;
+  font-size: 11px;
+  line-height: 19px;
+  color: #374151;
+  background: #ffffff;
+  border: 1px solid #e3e8ef;
+  border-radius: 999px;
+}
+
+.session-param-tag-key {
+  max-width: 160px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.session-param-tag-count {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  font-weight: 600;
+  color: #1677ff;
+  background: #eef5ff;
+  border-radius: 999px;
+}
+
+.session-param-more {
+  align-self: center;
+  font-size: 11px;
+  color: #8c8c8c;
+}
+
+@media (max-width: 720px) {
+  .session-photo-grid {
+    grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  }
+
+  .session-toolbar {
+    align-items: stretch;
+    flex-direction: column;
+  }
+}

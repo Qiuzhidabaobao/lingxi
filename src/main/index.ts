@@ -18,6 +18,7 @@ import { destroyTray, isTrayActive, setupTray, showMainWindow } from './tray'
 import { setMainWindow } from './window/state'
 import { CANVAS_PROTOCOL, BRAND_PROTOCOL } from '@shared/types'
 import { flushLogQueueSync, initLogger, logError, logInfo } from '@/util/logger'
+import { disposeEncodeWindow } from './media/encode'
 import { isSafeExternalUrl } from '@/util/security'
 import { setIpcOwner, waitForStorageMigration } from '@/util/ipc'
 
@@ -260,6 +261,8 @@ app.on('will-quit', (event) => {
   destroyTray()
   unregisterGlobalCanvasShortcuts()
   closeAllPropertiesWatch()
+  // 释放图片编码用的隐藏渲染窗口；失败不影响退出
+  void disposeEncodeWindow().catch(() => undefined)
   // 兜底：迁移 / 落盘异常时最多等 8 秒，随后强制退出，避免托盘退出后主进程残留。
   const forceExitTimer = setTimeout(() => {
     logError('退出清理超时，强制结束进程')

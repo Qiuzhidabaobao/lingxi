@@ -1,4 +1,4 @@
-// 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
+// 2026-12-03 · 1.0.0 项目级行业方向：新建可选、编辑可转换，标准文件夹跟随行业。
 import { useCallback, useEffect, useState } from 'react'
 import {
   Card,
@@ -11,7 +11,9 @@ import {
   Table,
   Tooltip,
   Typography,
-  Alert
+  Alert,
+  Select,
+  Tag
 } from 'antd'
 import {
   FolderOpenOutlined,
@@ -26,12 +28,15 @@ import type { TableColumnsType } from 'antd'
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
 import type { Project } from '@shared/types'
+import { resolveIndustry, standardFoldersFor, INDUSTRY_PROFILES, type Industry } from '@shared/industry'
+import { finalLabelName } from '@/utils/industryLabels'
 
 interface CreateFormValues {
   name: string
   /** 留空时由主进程弹窗询问创建位置，并按项目名称自动建文件夹 */
   rootPath?: string
   description?: string
+  industry?: Industry
 }
 
 export default function ProjectManager(): JSX.Element {
@@ -46,6 +51,9 @@ export default function ProjectManager(): JSX.Element {
   const [createForm] = Form.useForm<CreateFormValues>()
   const [editForm] = Form.useForm<CreateFormValues>()
   const [editing, setEditing] = useState<Project | null>(null)
+  /** 新建项目默认方向：来自设置，未设置时 brand。 */
+  const [defaultIndustry, setDefaultIndustry] = useState<Industry>('brand')
+  const createIndustry = resolveIndustry(Form.useWatch('industry', createForm) ?? defaultIndustry)
   /** 待删除的项目：非空时打开「保留文件 / 删除文件」三选一弹窗 */
   const [deleteTarget, setDeleteTarget] = useState<Project | null>(null)
   /** 删除请求进行中：禁用取消与遮罩关闭，避免重复提交 */
@@ -91,6 +99,23 @@ export default function ProjectManager(): JSX.Element {
   useEffect(() => {
     void loadProjects()
   }, [loadProjects])
+
+  // 新建项目的默认方向：读取设置并回填表单；失败时保持 brand。
+  useEffect(() => {
+    let alive = true
+    void api.settings
+      .get()
+      .then((r) => {
+        if (!alive || !r.ok || !r.data) return
+        const industry = resolveIndustry(r.data.defaultIndustry)
+        setDefaultIndustry(industry)
+        createForm.setFieldValue('industry', industry)
+      })
+      .catch(() => undefined)
+    return () => {
+      alive = false
+    }
+  }, [createForm])
 
   /** 读取软件级「我的 LOGO」：失败静默，不影响项目管理其它功能 */
   const loadMyLogo = useCallback(async (): Promise<void> => {
@@ -161,7 +186,8 @@ export default function ProjectManager(): JSX.Element {
       name: values.name,
       // 留空则交给主进程弹窗询问位置，不在渲染端兜底成某个默认路径
       rootPath: values.rootPath?.trim() || undefined,
-      description: values.description?.trim() || undefined
+      description: values.description?.trim() || undefined,
+      industry: values.industry ?? defaultIndustry
     })
     if (!r.ok) {
       message.error(r.error || '创建项目失败')
@@ -187,7 +213,7 @@ export default function ProjectManager(): JSX.Element {
       const stats = scan.data
       message.success(
         stats
-          ? `扫描完成：${stats.fileCount} 个文件，${stats.finalCount} 个定稿，${stats.categoryCount} 个分类`
+          ? `扫描完成：${stats.fileCount} 个文件，${stats.finalCount} 个${finalLabelName()}，${stats.categoryCount} 个分类`
           : '扫描完成'
       )
     } else {
@@ -198,26 +224,59 @@ export default function ProjectManager(): JSX.Element {
 
   const openEdit = (p: Project): void => {
     setEditing(p)
-    editForm.setFieldsValue({ name: p.name, rootPath: p.rootPath, description: p.description })
+    editForm.setFieldsValue({
+      name: p.name,
+      rootPath: p.rootPath,
+      description: p.description,
+      industry: resolveIndustry(p.industry)
+    })
   }
 
   const onFinishEdit = async (values: CreateFormValues): Promise<void> => {
     if (!editing) return
+    const nextIndustry = resolveIndustry(values.industry ?? editing.industry)
+    const prevIndustry = resolveIndustry(editing.industry)
+    if (nextIndustry !== prevIndustry && !(await confirmIndustryChange(editing, nextIndustry))) {
+      return
+    }
     const r = await api.projects.update(editing.id, {
       name: values.name,
       rootPath: values.rootPath,
-      description: values.description?.trim() || undefined
+      description: values.description?.trim() || undefined,
+      industry: nextIndustry
     })
     if (!r.ok || !r.data) {
       if (r.error === '已取消操作') message.info(r.error)
       else message.error(r.error || '更新项目失败')
       return
     }
-    message.success('项目已更新')
+    message.success(nextIndustry === prevIndustry ? '项目已更新' : '项目方向已转换')
     if (currentProjectId === editing.id) setProject(editing.id, r.data.name)
     setEditing(null)
     await loadProjects()
   }
+
+  /** 方向转换二次确认：明确告知哪些数据会隐藏、标注语义会变、标准文件夹不回溯。 */
+  const confirmIndustryChange = (project: Project, next: Industry): Promise<boolean> =>
+    new Promise((resolve) => {
+      const from = INDUSTRY_PROFILES[resolveIndustry(project.industry)].displayName
+      const to = INDUSTRY_PROFILES[next].displayName
+      Modal.confirm({
+        title: `把「${project.name}」从${from}转换为${to}？`,
+        width: 520,
+        content: (
+          <Space direction="vertical" size={6} style={{ fontSize: 13 }}>
+            <span>· 数据只隐藏、不删除：选片 / 品牌资产等对方模块数据保留，切回即恢复。</span>
+            <span>· 标注按角色重新解释：定稿 / 印刷交付由目标行业配置决定，不改标注数据。</span>
+            <span>· 已保存的报价单列定义快照保持原样，标准文件夹不回溯（只影响新建项目）。</span>
+          </Space>
+        ),
+        okText: '确认转换',
+        cancelText: '取消',
+        onOk: () => resolve(true),
+        onCancel: () => resolve(false)
+      })
+    })
 
   const rescan = async (p: Project): Promise<void> => {
     const r = await api.projects.scan(p.id)
@@ -226,7 +285,7 @@ export default function ProjectManager(): JSX.Element {
       return
     }
     message.success(
-      `扫描完成：共 ${r.data.fileCount} 个文件，${r.data.finalCount} 个定稿，` +
+      `扫描完成：共 ${r.data.fileCount} 个文件，${r.data.finalCount} 个${finalLabelName()}，` +
         `${r.data.versionCount} 个版本，${r.data.categoryCount} 个分类`
     )
     await loadProjects()
@@ -276,6 +335,19 @@ export default function ProjectManager(): JSX.Element {
       key: 'name',
       width: 180,
       ellipsis: true
+    },
+    {
+      title: '方向',
+      key: 'industry',
+      width: 110,
+      render: (_, p) => {
+        const industry = resolveIndustry(p.industry)
+        return (
+          <Tag color={industry === 'photo' ? 'cyan' : 'blue'}>
+            {INDUSTRY_PROFILES[industry].displayName}
+          </Tag>
+        )
+      }
     },
     {
       title: '文件地址',
@@ -417,7 +489,7 @@ export default function ProjectManager(): JSX.Element {
             <Form.Item name="rootPath" label="项目目录">
               <Input
                 placeholder="留空：点击创建后选择位置，按项目名称自动创建"
-                style={{ width: 340 }}
+                style={{ width: 320 }}
                 addonAfter={
                   <Button type="text" size="small" icon={<FolderOpenOutlined />} onClick={chooseFolder}>
                     选择
@@ -425,8 +497,17 @@ export default function ProjectManager(): JSX.Element {
                 }
               />
             </Form.Item>
+            <Form.Item name="industry" label="所属方向" initialValue={defaultIndustry}>
+              <Select
+                style={{ width: 140 }}
+                options={(['brand', 'photo'] as Industry[]).map((key) => ({
+                  value: key,
+                  label: INDUSTRY_PROFILES[key].displayName
+                }))}
+              />
+            </Form.Item>
             <Form.Item name="description" label="描述">
-              <Input.TextArea placeholder="描述（可选）" style={{ width: 260 }} rows={1} />
+              <Input.TextArea placeholder="描述（可选）" style={{ width: 220 }} rows={1} />
             </Form.Item>
             <Form.Item>
               <Button type="primary" htmlType="submit" icon={<PlusOutlined />}>
@@ -437,7 +518,7 @@ export default function ProjectManager(): JSX.Element {
           {/* 项目目录留空时的行为说明：浅色小字，说明弹窗选择 + 按项目名称建文件夹 */}
           <div style={{ fontSize: 12, color: 'rgba(0, 0, 0, 0.45)', marginTop: -8 }}>
             不填则点击「创建项目」后弹窗选择位置（默认位置），并自动创建以项目名称命名的文件夹；
-            项目文件夹会自动创建「链接图 / 资料 / 设计源文件」三个子文件夹
+            项目文件夹会自动创建「{standardFoldersFor(createIndustry).join(' / ')}」子文件夹
           </div>
         </Form>
       </Card>
@@ -482,6 +563,18 @@ export default function ProjectManager(): JSX.Element {
           </Form.Item>
           <Form.Item name="description" label="描述">
             <Input.TextArea placeholder="描述（可选）" rows={3} />
+          </Form.Item>
+          <Form.Item
+            name="industry"
+            label="所属方向"
+            extra="转换后数据只隐藏不删除；标注按角色重新解释；标准文件夹不回溯（只影响新建项目）。"
+          >
+            <Select
+              options={(['brand', 'photo'] as Industry[]).map((key) => ({
+                value: key,
+                label: INDUSTRY_PROFILES[key].displayName
+              }))}
+            />
           </Form.Item>
         </Form>
       </Modal>

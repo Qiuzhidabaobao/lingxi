@@ -6,7 +6,8 @@ import * as fs from 'fs'
 import type { Dirent, Stats } from 'fs'
 import { removeSync, existsSync, ensureDirSync } from 'fs-extra'
 import { nanoid } from 'nanoid'
-import { CH, EVT, STANDARD_PROJECT_FOLDERS } from '@shared/types'
+import { CH, EVT } from '@shared/types'
+import { resolveIndustry, standardFoldersFor, type Industry } from '@shared/industry'
 import type {
   Project,
   Category,
@@ -16,7 +17,8 @@ import type {
   ScanProgress
 } from '@shared/types'
 import { getDefaultProjectBaseDir, getAppRootDir } from '@/config'
-import { store, FINAL_LABEL_NAME } from '@/store'
+import { store } from '@/store'
+import { finalLabelIds, projectIndustry } from '@/industry/roles'
 import { closePropertiesWatch } from '@/properties'
 import { logError, logPerf, logWarn } from '@/util/logger'
 import { hasReservedDeviceName, isPathInside, isUnlinkedPath, isValidFileId, validateProjectRoot } from '@/util/security'
@@ -24,6 +26,8 @@ import { detectColorMode } from '@/ai'
 import { toPosix } from '@/util/paths'
 import { EXPORT_MARKER_NAME } from '@/export'
 import { removeThumbCache } from '@/files'
+import { analyzeProject } from '@/photo'
+import { rebuildSessions } from '@/photo/sessions'
 
 // ---------- 结果包装 ----------
 const ok = <T>(data: T): { ok: true; data: T } => ({ ok: true, data })
@@ -105,7 +109,10 @@ export function registerProjectsIpc(): void {
   // ---------------- 项目 ----------------
   handleIpc(CH.projectList, async () => {
     try {
-      const list = [...store.data.projects].sort((a, b) => b.updatedAt - a.updatedAt)
+      const list = [...store.data.projects]
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        // 只读解析行业：不回写 db，避免启动时整库落盘
+        .map((project) => ({ ...project, industry: resolveIndustry(project.industry) }))
       return ok(list)
     } catch (e) {
       return fail(`获取项目列表失败：${msg(e)}`)
@@ -116,7 +123,7 @@ export function registerProjectsIpc(): void {
     try {
       const p = store.data.projects.find((x) => x.id === args?.id)
       if (!p) return fail('项目不存在')
-      return ok(p)
+      return ok({ ...p, industry: resolveIndustry(p.industry) })
     } catch (e) {
       return fail(`获取项目失败：${msg(e)}`)
     }
@@ -126,12 +133,21 @@ export function registerProjectsIpc(): void {
     CH.projectCreate,
     async (
       e,
-      args: { name: string; rootPath?: string; description?: string; createFolders?: boolean }
+      args: {
+        name: string
+        rootPath?: string
+        description?: string
+        createFolders?: boolean
+        /** 项目所属行业；缺省取设置里的 defaultIndustry（再缺省 brand）。 */
+        industry?: Industry
+      }
     ) => {
       try {
         const name = (args?.name ?? '').trim()
         let rootPath = (args?.rootPath ?? '').trim()
         if (!name) return fail('项目名称不能为空')
+        const industry = resolveIndustry(args?.industry ?? store.data.settings.defaultIndustry)
+        const standardFolders = standardFoldersFor(industry)
         // 没填工作目录：弹窗询问创建位置，再按项目名称自动建文件夹
         if (rootPath) {
           const rootError = validateProjectRoot(rootPath)
@@ -201,14 +217,14 @@ export function registerProjectsIpc(): void {
         // 空的「新项目」也一定有完整的目录结构。显式传 false 时仍保留兼容行为。
         if (args?.createFolders !== false) {
           try {
-            for (const folder of STANDARD_PROJECT_FOLDERS) {
+            for (const folder of standardFolders) {
               const subdirectory = join(rootPath, folder)
               if (fs.lstatSync(subdirectory, { throwIfNoEntry: false }) &&
                   !isUnlinkedPath(subdirectory, 'directory')) {
                 return fail(`标准文件夹 ${folder} 包含目录联接或与现有文件重名`)
               }
             }
-            for (const folder of STANDARD_PROJECT_FOLDERS) {
+            for (const folder of standardFolders) {
               ensureDirSync(join(rootPath, folder))
             }
           } catch (e) {
@@ -221,7 +237,8 @@ export function registerProjectsIpc(): void {
           rootPath,
           description: args?.description?.trim() || undefined,
           createdAt: Date.now(),
-          updatedAt: Date.now()
+          updatedAt: Date.now(),
+          industry
         }
         store.data.projects.push(project)
         store.save()
@@ -260,6 +277,18 @@ export function registerProjectsIpc(): void {
         }
       }
       p.name = name
+      if ('industry' in patch) {
+        // 方向转换：只改行业标记，选片 / 资产等数据原样保留（切回即恢复）；
+        // 标注按角色重新解释（roleBindings 随行业走），标准文件夹不回溯。
+        p.industry = resolveIndustry(patch.industry)
+        // isFinal 依赖行业 final 角色：转换后立即重算本项目文件，避免导出范围错位。
+        const industry = p.industry
+        const ids = finalLabelIds(industry)
+        for (const f of store.data.files) {
+          if (f.projectId !== p.id) continue
+          f.isFinal = f.labelIds.some((labelId) => ids.has(labelId))
+        }
+      }
       if ('description' in patch) {
         p.description = patch.description?.trim() || undefined
       }
@@ -340,8 +369,7 @@ export function registerProjectsIpc(): void {
       const rootPath = p.rootPath
       if (!existsSync(rootPath)) return fail('源文件目录不存在')
 
-      const finalLabelIds = new Set(store.data.labels
-        .filter((label) => label.name === FINAL_LABEL_NAME).map((label) => label.id))
+      const finalIds = finalLabelIds(projectIndustry(id))
 
       // O(1) upsert：一次性按 relativePath 建索引，循环内绝不再做线性 find
       const byRel = new Map<string, ProjectFile>()
@@ -457,7 +485,7 @@ export function registerProjectsIpc(): void {
           // 文件重新出现：清除离线标记
           prev.offline = false
           if (colorMode && colorMode !== 'UNKNOWN') prev.colorMode = colorMode
-          prev.isFinal = prev.labelIds.some((labelId) => finalLabelIds.has(labelId))
+          prev.isFinal = prev.labelIds.some((labelId) => finalIds.has(labelId))
           // 用户手动设置过分类（含主动选择「不分类」）时完全保留，重新扫描不得覆盖。
           // 其余情况：已有分类里含自定义分类则保留并补写手动标记，否则按一级文件夹重算。
           if (prev.categoryManual !== true) {
@@ -607,6 +635,21 @@ export function registerProjectsIpc(): void {
       }
 
       p.updatedAt = Date.now()
+      // 摄影项目：先按现有 EXIF / mtime 归组场次，再后台解析 EXIF / pHash / 清晰度，
+      // 解析完成后重排一次场次。整个过程不阻塞扫描返回，失败只记日志。
+      if (resolveIndustry(p.industry) === 'photo') {
+        try {
+          rebuildSessions(id)
+          void analyzeProject(id)
+            .then(() => {
+              rebuildSessions(id)
+              store.save()
+            })
+            .catch((err: unknown) => logWarn('摄影元数据后台解析失败', { projectId: id, error: msg(err) }))
+        } catch (err) {
+          logWarn('摄影场次归组失败', { projectId: id, error: msg(err) })
+        }
+      }
       // 扫描过程只更新内存，全部结束后统一落盘一次
       store.save()
       logPerf('projectScan', Date.now() - startedAt, {

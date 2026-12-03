@@ -1,4 +1,4 @@
-// 2026-12-01 · 0.29.0 注册客户对账主进程入口。
+// 2026-12-03 · 1.0.0 接入摄影（场次 / 选片包）与自动更新模块。
 // 各功能模块的 IPC 注册聚合器。
 // 每个子代理在自己的目录 src/main/<module>/index.ts 中导出 registerXxxIpc()。
 // 由 lead 在模块完成后在此统一接线（见下方 import 与调用）。
@@ -17,6 +17,9 @@ import { registerStorageIpc } from './storage'
 import { registerSettingsIpc } from './settings'
 import { registerCanvasIpc } from './canvas'
 import { registerBrandIpc } from './brand'
+import { registerPhotoIpc } from './photo'
+import { registerPickIpc } from './pick'
+import { registerUpdateIpc } from './update'
 
 export function registerAllFeatures(): void {
   registerProjectsIpc()
@@ -34,4 +37,7 @@ export function registerAllFeatures(): void {
   registerSettingsIpc()
   registerCanvasIpc()
   registerBrandIpc()
+  registerPhotoIpc()
+  registerPickIpc()
+  registerUpdateIpc()
 }

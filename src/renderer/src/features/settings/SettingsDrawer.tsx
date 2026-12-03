@@ -1,5 +1,5 @@
 // 2026-12-01 · 0.28.2 保护迁移数据与历史备份。
-// 2026-12-02 · 0.30.0 新增「快捷键设置」页签（无限画布）。
+// 2026-12-03 · 1.0.0 新增「通用」页签：默认方向、首启向导、启动检查更新。
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import {
@@ -15,9 +15,11 @@ import {
   Modal,
   Popconfirm,
   Radio,
+  Select,
   Slider,
   Space,
   Spin,
+  Switch,
   Tabs,
   Tag,
   Typography,
@@ -45,14 +47,20 @@ import {
   APP_USAGE_STEPS
 } from '@shared/about'
 import type { AppAboutInfo, AppSettings, CacheStats, StorageInfo } from '@shared/types'
+import { INDUSTRY_PROFILES, resolveIndustry, type Industry } from '@shared/industry'
+import { checkForUpdatesManually } from '@/features/update/UpdateChecker'
 import ShortcutSettings from './ShortcutSettings'
 
 interface SettingsDrawerProps {
   open: boolean
   onClose: () => void
+  /** 重新查看首启向导（由 App 控制弹窗）。 */
+  onReplayOnboarding?: () => void
+  /** 设置保存成功后的通知，App 用来刷新默认方向等全局状态。 */
+  onSettingsSaved?: () => void
 }
 
-type SettingsTab = 'appearance' | 'shortcuts' | 'storage' | 'logs' | 'about'
+type SettingsTab = 'general' | 'appearance' | 'shortcuts' | 'storage' | 'logs' | 'about'
 
 /** 缩略图自动清理的默认天数（与主进程 DEFAULT_SETTINGS 保持一致）。 */
 const DEFAULT_AUTO_CLEAN_DAYS = 30
@@ -87,8 +95,13 @@ function formatPlatform(platform: string | undefined): string {
   }
 }
 
-/** 右上角「设置」抽屉：外观 / 快捷键设置 / 存储位置 / 日志 / 关于 五个页签。 */
-export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): JSX.Element {
+/** 右上角「设置」抽屉：通用 / 外观 / 快捷键设置 / 存储位置 / 日志 / 关于 六个页签。 */
+export default function SettingsDrawer({
+  open,
+  onClose,
+  onReplayOnboarding,
+  onSettingsSaved
+}: SettingsDrawerProps): JSX.Element {
   const {
     bgImage,
     bgImageOpacity,
@@ -125,6 +138,9 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
   const [cleaningCache, setCleaningCache] = useState(false)
   const [savingAutoDays, setSavingAutoDays] = useState(false)
   const [autoCleaning, setAutoCleaning] = useState(false)
+  // 「通用」页签：默认方向 / 启动检查更新
+  const [savingGeneral, setSavingGeneral] = useState(false)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
   // 「关于」页运行时信息
   const [about, setAbout] = useState<AppAboutInfo | null>(null)
   const [aboutLoading, setAboutLoading] = useState(false)
@@ -368,6 +384,36 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
     }
   }
 
+  /** 通用设置保存：方向 / 启动检查更新共用，成功后同步本地与 App。 */
+  const saveGeneral = async (patch: Partial<AppSettings>): Promise<void> => {
+    setSavingGeneral(true)
+    try {
+      const res = await api.settings.save(patch)
+      if (!aliveRef.current) return
+      if (!res.ok || !res.data) {
+        message.error(res.error || '保存设置失败')
+        return
+      }
+      setSettings(res.data)
+      onSettingsSaved?.()
+      message.success('已保存')
+    } catch (err) {
+      if (!aliveRef.current) return
+      message.error(err instanceof Error ? err.message : '保存设置失败')
+    } finally {
+      if (aliveRef.current) setSavingGeneral(false)
+    }
+  }
+
+  const handleCheckUpdate = async (): Promise<void> => {
+    setCheckingUpdate(true)
+    try {
+      await checkForUpdatesManually()
+    } finally {
+      if (aliveRef.current) setCheckingUpdate(false)
+    }
+  }
+
   const handleSaveAutoDays = async (): Promise<void> => {
     const days = Number.isFinite(autoDays)
       ? Math.min(MAX_AUTO_CLEAN_DAYS, Math.max(0, Math.round(autoDays)))
@@ -591,6 +637,55 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
           恢复默认
         </Button>
       </div>
+    </Space>
+  )
+
+  const generalPane = (
+    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <Card size="small" title="方向">
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <div>
+            <Typography.Text strong>新建项目默认方向</Typography.Text>
+            <div style={{ marginTop: 8 }}>
+              <Select
+                style={{ width: 180 }}
+                disabled={savingGeneral}
+                value={resolveIndustry(settings?.defaultIndustry)}
+                onChange={(value: Industry) => void saveGeneral({ defaultIndustry: value })}
+                options={(['brand', 'photo'] as Industry[]).map((key) => ({
+                  value: key,
+                  label: INDUSTRY_PROFILES[key].displayName
+                }))}
+              />
+            </div>
+          </div>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            只影响以后新建的项目；已有项目在「项目管理 → 编辑 → 所属方向」里转换，数据只隐藏不删除。
+          </Typography.Text>
+          <Button onClick={onReplayOnboarding} disabled={!onReplayOnboarding}>
+            重新查看首启向导
+          </Button>
+        </Space>
+      </Card>
+
+      <Card size="small" title="更新">
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Space>
+            <Switch
+              checked={settings?.autoCheckUpdates !== false}
+              disabled={savingGeneral}
+              onChange={(checked) => void saveGeneral({ autoCheckUpdates: checked })}
+            />
+            <Typography.Text>启动时自动检查 GitHub 新版本</Typography.Text>
+          </Space>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            只检查版本号并提示，不会自动下载或安装；检查失败不影响正常使用。
+          </Typography.Text>
+          <Button loading={checkingUpdate} onClick={() => void handleCheckUpdate()}>
+            立即检查更新
+          </Button>
+        </Space>
+      </Card>
     </Space>
   )
 
@@ -953,6 +1048,7 @@ export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps): 
         activeKey={activeTab}
         onChange={(key) => setActiveTab(key as SettingsTab)}
         items={[
+          { key: 'general', label: '通用', children: generalPane },
           { key: 'appearance', label: '外观', children: appearancePane },
           { key: 'shortcuts', label: '快捷键设置', children: shortcutsPane },
           { key: 'storage', label: '存储', children: storagePane },

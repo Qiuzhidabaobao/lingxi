@@ -24,7 +24,8 @@ import type {
   ProjectFile,
   ThumbResult
 } from '@shared/types'
-import { FINAL_LABEL_NAME, store } from '@/store'
+import { store } from '@/store'
+import { hasRoleLabel, projectIndustry, roleLabelId } from '@/industry/roles'
 import { toPosix } from '@/util/paths'
 import {
   hasReservedDeviceName,
@@ -63,9 +64,10 @@ function unsupported(): { ok: true; data: ThumbResult } {
   return { ok: true, data: { unsupported: true } }
 }
 
-/** 根据 labelIds 重算 isFinal（是否含「定稿」标注）。 */
+/** 根据 labelIds 重算 isFinal（是否含当前项目行业 final 角色的标注）。 */
 function setFileLabels(file: ProjectFile, labels: string[], confirmFinal = false): void {
-  const isFinal = hasFinalLabel({ labelIds: labels })
+  const industry = projectIndustry(file.projectId)
+  const isFinal = hasRoleLabel({ labelIds: labels, projectId: file.projectId }, 'final', industry)
   if (isFinal && (!hasFinalLabel(file) || confirmFinal)) {
     const root = rootOf(file)
     if (!root) throw new Error('项目目录不存在')
@@ -564,12 +566,10 @@ export function registerFilesIpc(): void {
         copySync(srcAbs, newAbs)
         const st = statSync(newAbs)
 
-        // 复制体视为「工作副本」：剔除「定稿」标注后再继承其余标注；
+        // 复制体视为「工作副本」：剔除当前行业 final 标注后再继承其余标注；
         // branch 模式额外补上内置「分支稿」标注（去重）。
-        const finalLabelIds = new Set(
-          store.data.labels.filter((l) => l.name === FINAL_LABEL_NAME).map((l) => l.id)
-        )
-        const labelIds = file.labelIds.filter((id) => !finalLabelIds.has(id))
+        const finalLabelId = roleLabelId('final', projectIndustry(file.projectId))
+        const labelIds = file.labelIds.filter((id) => id !== finalLabelId)
         if (mode === 'branch') {
           const branchLabel = store.data.labels.find((l) => l.name === BRANCH_LABEL_NAME)
           if (branchLabel && !labelIds.includes(branchLabel.id)) labelIds.push(branchLabel.id)
@@ -753,6 +753,14 @@ export function registerFilesIpc(): void {
         const file = store.data.files.find((f) => f.id === args?.id)
         if (!file) return fail('文件不存在')
         const force = args?.force === true
+        // 原片保护：RAW 或手工标记的原片删除需二次确认（渲染端收到 rawOriginal 后重试 force）
+        if (!force && file.isRawOriginal) {
+          return {
+            ok: false,
+            error: '这是原片（RAW / 已标记原片），删除后无法从软件恢复，请再次确认',
+            data: { usages: [], rawOriginal: true }
+          }
+        }
         const ext = normalizeExt(file.ext || extname(file.relativePath))
         if (!force && ext !== '.ai') {
           let usages: FileDeleteBlocked['usages']

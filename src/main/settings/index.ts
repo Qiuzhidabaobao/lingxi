@@ -12,6 +12,7 @@ import type {
   IpcResult
 } from '@shared/types'
 import { DEFAULT_SETTINGS, store } from '@/store'
+import { resolveIndustry } from '@shared/industry'
 import { normalizeCanvasShortcuts } from '@shared/canvasShortcuts'
 import { applyGlobalCanvasShortcuts } from '@/shortcuts'
 import { logInfo } from '@/util/logger'
@@ -283,6 +284,39 @@ export function registerSettingsIpc(): void {
           const applied = applyGlobalCanvasShortcuts(normalized.map)
           if (!applied.ok) return fail(applied.error)
           next.canvasShortcuts = normalized.map
+        }
+        // 1.0.0：默认方向 / 首启向导 / 自动更新 / 摄影默认值
+        if (patch.defaultIndustry !== undefined) {
+          next.defaultIndustry = resolveIndustry(patch.defaultIndustry)
+        }
+        if (patch.onboardingDone !== undefined) {
+          next.onboardingDone = patch.onboardingDone === true
+        }
+        if (patch.autoCheckUpdates !== undefined) {
+          next.autoCheckUpdates = patch.autoCheckUpdates !== false
+        }
+        if (patch.skippedUpdateVersion !== undefined) {
+          const version = String(patch.skippedUpdateVersion ?? '').trim()
+          next.skippedUpdateVersion = version || undefined
+        }
+        if (patch.photoWatermarkText !== undefined) {
+          next.photoWatermarkText = String(patch.photoWatermarkText ?? '').slice(0, 80) || undefined
+        }
+        if (patch.photoStudioName !== undefined) {
+          next.photoStudioName = String(patch.photoStudioName ?? '').slice(0, 80) || undefined
+        }
+        if (patch.photoContact !== undefined) {
+          next.photoContact = String(patch.photoContact ?? '').slice(0, 120) || undefined
+        }
+        if (patch.photoQuotaIncluded !== undefined) {
+          const value = Number(patch.photoQuotaIncluded)
+          if (!Number.isFinite(value)) return fail('套餐精修张数无效')
+          next.photoQuotaIncluded = Math.min(100000, Math.max(0, Math.round(value)))
+        }
+        if (patch.photoExtraPrice !== undefined) {
+          const value = Number(patch.photoExtraPrice)
+          if (!Number.isFinite(value)) return fail('加片单价无效')
+          next.photoExtraPrice = Math.min(100000, Math.max(0, value))
         }
 
         store.data.settings = next

@@ -7,12 +7,32 @@
 // =====================================================================
 
 import type { AiPreviewCheck } from './aiPlaceholder'
+import type { Industry, PickVerdictStrategy } from './industry'
+
+// 行业与裁决策略也归在共享契约里，调用方统一从 @shared/types 取。
+export type { Industry, PickVerdictStrategy } from './industry'
 
 // .ai 缩略图判定结果（占位页识别）也归在共享类型里，调用方统一从 @shared/types 取。
 export type { AiPreviewCheck } from './aiPlaceholder'
 
 // ---------------- 标注 ----------------
 export type LabelKind = 'system' | 'custom'
+
+/**
+ * 标注的语义角色：业务判定只认角色，不认标注名。
+ * final = 定稿（导出范围）/ printDelivery = 印刷交付（CMYK 检查）/ selected = 选片中的成片。
+ * 角色名由行业 profile.roleBindings 绑定，两行业可以不同名。
+ */
+export type LabelRole = 'final' | 'printDelivery' | 'selected'
+
+/** 报价单列定义：品牌版（材质/尺寸/工艺）与摄影版（套系/时长/精修张数）共用。 */
+export interface QuotationColumnDef {
+  /** 对应 QuotationRow 上承载值的键（name / material / size / process / deliverable / unitPrice / quantity）。 */
+  key: string
+  label: string
+  kind?: 'text' | 'number' | 'money'
+  width?: number
+}
 
 export interface Label {
   id: string
@@ -112,6 +132,8 @@ export interface ProjectLinkIndex {
 /** 删除文件被 AI 链接引用拦截时返回的数据（IpcResult 失败分支的 data）。 */
 export interface FileDeleteBlocked {
   usages: AiLinkUsage[]
+  /** true = 因「原片保护」被拦下，需要二次确认后以 force 重试。 */
+  rawOriginal?: boolean
 }
 
 /**
@@ -203,6 +225,25 @@ export interface ProjectFile {
   originFileId?: string
   /** 与母本的关系：版本副本 / 分支。 */
   relationKind?: 'version' | 'branch'
+  /** 摄影：EXIF 摘要（扫描时解析并落盘，mtime 不变直接复用）。 */
+  exif?: ExifData
+  /** 摄影：EXIF 解析时的文件 mtime（毫秒），用于失效重判。 */
+  exifMtime?: number
+  /** 摄影：64 位感知哈希（16 位十六进制），用于相似检索 / 连拍组 / 去重。 */
+  phash?: string
+  /** 摄影：质量体检分数（清晰度 / 过曝 / 欠曝）。 */
+  scores?: PhotoScores
+  /** 摄影：拍摄场次 id（按目录 + EXIF 时间自动归组，可手动调整）。 */
+  sessionId?: string
+  /**
+   * 摄影：选片三轨数据。local 为摄影端本地标记（导入永不覆盖）；
+   * client 为客户回传结果（按轮次覆盖）；effective 为裁决后的终选（报价 / 交付只认它）。
+   */
+  picks?: PickTracks
+  /** 摄影：本地修图备注（与客户备注分开保存）。 */
+  pickNote?: string
+  /** 摄影：原片保护标记（删除需二次确认；RAW 天然视为原片）。 */
+  isRawOriginal?: boolean
 }
 
 // ---------------- 外部文件导入 ----------------
@@ -233,6 +274,12 @@ export interface Project {
   description?: string
   createdAt: number
   updatedAt: number
+  /** 项目所属行业；缺省 / 非法值按 'brand' 解析，保证存量数据零迁移。 */
+  industry?: Industry
+  /** 摄影：拍摄场次（按目录 + EXIF 时间自动归组，可手动改名 / 调整）。 */
+  sessions?: PhotoSession[]
+  /** 摄影：选片与套餐额度配置（项目级，缺省取行业默认值）。 */
+  pickConfig?: PickProjectConfig
 }
 
 /**
@@ -264,6 +311,22 @@ export interface AppSettings {
   myLogoPath?: string
   /** 无限画布快捷键；缺省项回退到 DEFAULT_CANVAS_SHORTCUTS。 */
   canvasShortcuts?: Partial<CanvasShortcutMap>
+  /** 新建项目的默认行业；缺省 'brand'。 */
+  defaultIndustry?: Industry
+  /** 首启向导是否已完成（仅首次启动弹出）。 */
+  onboardingDone?: boolean
+  /** 启动时是否自动检查 GitHub 新版本；缺省 true。 */
+  autoCheckUpdates?: boolean
+  /** 用户点过「跳过此版本」的版本号；该版本不再主动提示。 */
+  skippedUpdateVersion?: string
+  /** 摄影：默认水印文字（选片包导出时预填）。 */
+  photoWatermarkText?: string
+  /** 摄影：默认工作室名 / 联系方式（选片包 manifest 预填）。 */
+  photoStudioName?: string
+  photoContact?: string
+  /** 摄影：默认套餐含精修张数与加片单价。 */
+  photoQuotaIncluded?: number
+  photoExtraPrice?: number
 }
 
 /** 缓存占用统计（字节）。 */
@@ -400,7 +463,9 @@ export interface QuotationRow {
   totalPrice?: number // 手填总价，缺省时按单价与数量计算
   size: string // 尺寸
   unitPrice: number // 单价
-  quantity: number // 数量
+  quantity: number
+  /** 摄影版：出片量（品牌版不使用，按可配置列定义承载）。 */
+  deliverable?: string // 数量
   /** 该行的文件链接：报价单导出时随 Excel 一起导出对应文件。 */
   links?: QuotationFileLink[]
 }
@@ -691,6 +756,340 @@ export interface BrandReferencesResult {
 /** 品牌资产的自定义协议：lingxi-brand://asset/<assetId>@<version>。 */
 export const BRAND_PROTOCOL = 'lingxi-brand'
 
+// ---------------- 摄影：EXIF / 质量 / 场次 ----------------
+/** EXIF 摘要：只保留筛选 / 统计 / 展示需要的字段，原始字节不落库。 */
+export interface ExifData {
+  /** 拍摄时间（毫秒时间戳）。 */
+  takenAt?: number
+  cameraMake?: string
+  cameraModel?: string
+  lens?: string
+  /** 等效焦距（mm）。 */
+  focalLength?: number
+  /** 光圈值，如 2.8。 */
+  aperture?: number
+  /** 快门字符串，如 "1/250"。 */
+  shutter?: string
+  iso?: number
+  /** 原图像素尺寸。 */
+  width?: number
+  height?: number
+  /** EXIF 方向 1–8；表现层按需旋转。 */
+  orientation?: number
+}
+
+/** 质量体检：清晰度（拉普拉斯方差）+ 过曝 / 欠曝像素占比（0–1）。 */
+export interface PhotoScores {
+  sharpness?: number
+  overexposed?: number
+  underexposed?: number
+  computedAt?: number
+}
+
+/** 拍摄场次：同一项目内按目录 + 拍摄日期自动归组，可手动改名 / 调整。 */
+export interface PhotoSession {
+  id: string
+  name: string
+  /** 场次开始 / 结束时间（毫秒），来自该组 EXIF 的最小 / 最大 takenAt。 */
+  startAt?: number
+  endAt?: number
+  /** 归组依据的相对目录（正斜杠），可为空。 */
+  folder?: string
+  /** 双机位 / 多卡来源标记（同一场次可由多个目录合并）。 */
+  sourceFolders?: string[]
+  createdAt: number
+}
+
+// ---------------- 摄影：选片三轨 ----------------
+export type PickStatus = 'selected' | 'backup' | 'rejected' | 'unmarked'
+
+/** 单条选片意见。 */
+export interface PickEntry {
+  status: PickStatus
+  note?: string
+  updatedAt: number
+  /** 客户轨：第几轮 / 哪个选片包写入。 */
+  round?: number
+  packageId?: string
+}
+
+/** 一条意见的来源（裁决记录用）。 */
+export type PickDecisionSource = 'local' | 'client' | 'take-high' | 'manual'
+
+/** 选片三轨：本地 / 客户 / 终选。 */
+export interface PickTracks {
+  local?: PickEntry
+  client?: PickEntry
+  effective?: PickEntry & {
+    source?: PickDecisionSource
+    decidedAt?: number
+  }
+}
+
+/** 项目级选片配置：套餐额度、裁决默认策略、水印与工作室信息。 */
+export interface PickProjectConfig {
+  verdictPolicy?: PickVerdictStrategy
+  /** 套餐含精修张数。 */
+  includedCount?: number
+  /** 超出后加片单价（元/张）。 */
+  extraPrice?: number
+  currency?: string
+  studioName?: string
+  contact?: string
+  /** 默认水印文字。 */
+  watermarkText?: string
+  /** 选片截止日期（YYYY-MM-DD）。 */
+  deadline?: string
+  /** 给客户的一句话。 */
+  message?: string
+}
+
+/** 选片批次记录：一次「导出 → 回传 → 导入」留痕，可撤销。 */
+export interface PickRoundRecord {
+  id: string
+  packageId: string
+  projectId: string
+  sessionId?: string
+  exportedAt: number
+  importedAt?: number
+  status: 'exported' | 'imported' | 'done'
+  /** 导入前的快照（用于撤销）。 */
+  undo?: {
+    at: number
+    /** fileId → 导入前的三轨数据。 */
+    picks: Record<string, PickTracks>
+  }
+  summary?: {
+    selected: number
+    backup: number
+    rejected: number
+    unmarked: number
+  }
+  clientName?: string
+  round: number
+}
+
+/** 选片台一次性取数结果：照片 + 场次 + 项目配置 + 批次。 */
+export interface PickerData {
+  projectId: string
+  files: ProjectFile[]
+  sessions: PhotoSession[]
+  config: PickProjectConfig
+  rounds: PickRoundRecord[]
+  /** 项目最终采用的裁决策略（config 未设置时取行业默认）。 */
+  verdictPolicy: PickVerdictStrategy
+}
+
+/** 拍摄参数统计（按焦段 / 光圈 / 机身 / 镜头）。 */
+export interface PhotoStatBucket {
+  key: string
+  count: number
+}
+
+export interface PhotoStats {
+  projectId: string
+  total: number
+  withExif: number
+  byFocal: PhotoStatBucket[]
+  byAperture: PhotoStatBucket[]
+  byCamera: PhotoStatBucket[]
+  byLens: PhotoStatBucket[]
+}
+
+// ---------------- 摄影：选片包协议（与《选片包协议规范》v0.1 对齐） ----------------
+export interface PickPackageStudio {
+  name: string
+  logoDataUrl?: string
+  contact?: string
+  deadline?: string
+  message?: string
+}
+
+export interface PickPackageQuota {
+  included: number
+  extraPrice: number
+  currency: string
+  note?: string
+}
+
+export interface PickPackageImageOptions {
+  longEdge: 800 | 1200 | 1600
+  quality: number
+  watermark: { text: string; position: 'center' | 'tile' | 'bottom-right' }
+}
+
+export interface PickPackageGroup {
+  id: string
+  name: string
+}
+
+export interface PickPackagePhoto {
+  id: string
+  seq: number
+  file: string
+  name: string
+  width: number
+  height: number
+  takenAt?: number
+  groupId?: string
+  digest: string
+  star: 0 | 1 | 2 | 3
+  pickState?: PickEntry
+}
+
+export interface PickPackageManifest {
+  formatVersion: 1
+  packageId: string
+  projectId: string
+  sessionId?: string
+  sessionName?: string
+  generatedAt: number
+  studio: PickPackageStudio
+  quota: PickPackageQuota
+  images: PickPackageImageOptions
+  groups: PickPackageGroup[]
+  photos: PickPackagePhoto[]
+}
+
+export interface PickSelectionEntry {
+  id: string
+  status: PickStatus
+  note?: string
+}
+
+export interface PickSelectionResult {
+  formatVersion: 1
+  packageId: string
+  savedAt: number
+  round: number
+  status: 'draft' | 'done'
+  client?: { name?: string; note?: string }
+  photos: PickSelectionEntry[]
+  summary?: { selected: number; backup: number; rejected: number; unmarked: number }
+}
+
+/** 选片包导出参数。 */
+export interface PickPackageExportOptions {
+  projectId: string
+  /** 场次 id；不传则导出项目内全部照片。 */
+  sessionId?: string
+  /** 仅导出这些文件 id（选片台多选导出）。 */
+  fileIds?: string[]
+  /** 预览图长边；默认 1600。 */
+  longEdge?: 800 | 1200 | 1600
+  quality?: number
+  watermarkText?: string
+  watermarkPosition?: 'center' | 'tile' | 'bottom-right'
+  includedCount?: number
+  extraPrice?: number
+  currency?: string
+  studioName?: string
+  contact?: string
+  deadline?: string
+  message?: string
+  /** 是否在客户端工具里隐藏加片金额（只显示张数）。 */
+  hideAmount?: boolean
+  /** 导出目标 zip 路径；缺省弹保存对话框。 */
+  targetPath?: string
+}
+
+export interface PickPackageExportResult {
+  zipPath: string
+  packageId: string
+  photoCount: number
+  bytes: number
+  /** 被跳过的照片（原图缺失 / 编码失败）。 */
+  skipped: { fileId: string; name: string; reason: string }[]
+}
+
+/** 单张照片的导入对账差异类型。 */
+export type PickDiffKind =
+  | 'auto-client'
+  | 'same'
+  | 'conflict'
+  | 'local-only'
+  | 'missing-in-manifest'
+  | 'missing-in-result'
+  | 'missing-file'
+  | 'digest-mismatch'
+
+export interface PickDiffItem {
+  fileId: string
+  name: string
+  kind: PickDiffKind
+  localStatus?: PickStatus
+  clientStatus?: PickStatus
+  baseStatus?: PickStatus
+  localNote?: string
+  clientNote?: string
+  message?: string
+}
+
+/** 导入预览（人工过目后调用 apply）。 */
+export interface PickImportPreview {
+  packageId: string
+  projectId: string
+  sessionId?: string
+  sessionName?: string
+  round: number
+  clientName?: string
+  clientNote?: string
+  exportedAt?: number
+  total: number
+  autoCount: number
+  conflicts: PickDiffItem[]
+  warnings: PickDiffItem[]
+  /** 预览令牌：apply 时回传，避免预览与写入之间包被替换。 */
+  token: string
+  /** 导入源（zip / lxpick / 目录）。 */
+  sourcePath: string
+  summary: { selected: number; backup: number; rejected: number; unmarked: number }
+}
+
+/** 单条冲突裁决。 */
+export interface PickVerdict {
+  fileId: string
+  /** adopt-client / keep-local / take-high / reset（都不要，重裁）。 */
+  action: 'adopt-client' | 'keep-local' | 'take-high' | 'reset'
+}
+
+export interface PickImportApplyOptions {
+  token: string
+  /** 批量默认策略；个别冲突用 verdicts 覆盖。 */
+  strategy?: PickVerdictStrategy
+  verdicts?: PickVerdict[]
+  /** 是否把批次状态标记为 done（客户点了完成）。 */
+  markDone?: boolean
+}
+
+export interface PickImportApplyResult {
+  round: PickRoundRecord
+  applied: number
+  conflictsResolved: number
+  skipped: number
+  /** 本次导入后可撤销。 */
+  undoable: boolean
+}
+
+// ---------------- 自动更新 ----------------
+export interface UpdateAsset {
+  name: string
+  url: string
+  size?: number
+}
+
+export interface UpdateInfo {
+  currentVersion: string
+  latestVersion: string
+  hasUpdate: boolean
+  releaseName?: string
+  releaseNotes?: string
+  releaseUrl: string
+  publishedAt?: string
+  assets: UpdateAsset[]
+  checkedAt: number
+}
+
 // ---------------- 统一结果包装 ----------------
 export interface IpcResult<T = unknown> {
   ok: boolean
@@ -820,6 +1219,32 @@ export const CH = {
   brandSyncReference: 'brand:syncReference',
   brandExportPdf: 'brand:exportPdf',
   brandAssetDataUrl: 'brand:assetDataUrl',
+  // 摄影：场次 / 图片分析
+  sessionList: 'sessions:list',
+  /** 按目录 + EXIF 时间重建场次（扫描后自动调用，也可手动触发）。 */
+  sessionRebuild: 'sessions:rebuild',
+  sessionUpdate: 'sessions:update',
+  /** 按需解析 EXIF / pHash / 质量分（单文件或整个项目）。 */
+  photoAnalyze: 'photo:analyze',
+  /** 拍摄参数统计：焦段 / 光圈 / 机身 / 镜头。 */
+  photoStats: 'photo:stats',
+  // 摄影：选片
+  fileSetPicks: 'files:setPicks',
+  fileBulkPicks: 'files:bulkPicks',
+  /** 选片台一次性取数：照片 + 场次 + 三轨 + 项目配置 + 批次。 */
+  pickerData: 'picker:data',
+  pickConfigSave: 'picker:saveConfig',
+  pickExportPackage: 'pick:exportPackage',
+  pickChooseExportPath: 'pick:chooseExportPath',
+  pickChooseImport: 'pick:chooseImport',
+  pickImportPreview: 'pick:importPreview',
+  pickImportApply: 'pick:importApply',
+  pickRoundList: 'pick:roundList',
+  pickUndoImport: 'pick:undoImport',
+  // 自动更新
+  updateCheck: 'update:check',
+  updateOpen: 'update:open',
+  updateSkip: 'update:skip',
   // 窗口
   windowGetAlwaysOnTop: 'window:getAlwaysOnTop',
   windowSetAlwaysOnTop: 'window:setAlwaysOnTop',
