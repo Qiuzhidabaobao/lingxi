@@ -38,6 +38,7 @@ import {
   resolveProjectFile
 } from '@/util/security'
 import { sha256File } from '@/util/fileDigest'
+import { encodeJpeg } from '@/media/encode'
 import { lookupFileLinkUsage, registerAiLinkIpc } from '@/ai/links'
 import { approvedSnapshot, hasFinalLabel, versionSnapshotPath } from './approvedVersion'
 import { registerCopyExternalIpc } from './copyExternal'
@@ -830,6 +831,34 @@ export function registerFilesIpc(): void {
       return { ok: true, data: { dataUrl: '' } }
     } catch (e) {
       return catchError(e, '读取缩略图失败')
+    }
+  })
+
+  // 选片台全屏预览：按长边 2000 转成 JPEG（canvas 重绘，天然剥离 EXIF/GPS）。
+  // 不写缓存：单张按需生成，避免为整项目预生成大图占用数据目录。
+  handleIpc(CH.filePreview, async (_e, args: { id?: string }) => {
+    try {
+      const fileId = typeof args?.id === 'string' ? args.id : ''
+      if (!isValidFileId(fileId)) return fail('文件 id 无效')
+      const file = store.data.files.find((f) => f.id === fileId)
+      if (!file) return fail('文件不存在或已被删除')
+      if (file.offline) return fail('文件当前离线，无法预览')
+      const root = rootOf(file)
+      if (!root) return fail('项目目录不存在')
+      const abs = absOf(root, file)
+      if (!existsSync(abs)) return fail('源文件不存在')
+      if (!isProjectRegularFile(root, abs)) return fail('源文件不是项目内的普通文件')
+      const image = await encodeJpeg({ srcPath: abs, longEdge: 2000, quality: 80 })
+      return {
+        ok: true as const,
+        data: {
+          dataUrl: `data:image/jpeg;base64,${image.buffer.toString('base64')}`,
+          width: image.width,
+          height: image.height
+        }
+      }
+    } catch (e) {
+      return catchError(e, '生成预览图失败')
     }
   })
 

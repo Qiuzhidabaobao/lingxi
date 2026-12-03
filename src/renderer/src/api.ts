@@ -21,6 +21,7 @@ import {
   type GitHubFileEntry,
   type GitHubSearchResult,
   type ThumbResult,
+  type PhotoPreviewResult,
   type FileCopyMode,
   type Quotation,
   type QuotationExportOptions,
@@ -200,6 +201,9 @@ export const api = {
     /** 小尺寸缩略图（默认 120px 宽）：供报价单等密集图片列表使用，dataUrl 很小。 */
     thumbSmall: (id: string, size?: number): Promise<IpcResult<{ dataUrl: string }>> =>
       invoke(CH.fileThumbSmall, { id, size }),
+    /** 选片台全屏预览：长边 2000 的 JPEG，支持 RAW 内嵌预览并剥离 EXIF。 */
+    preview: (id: string): Promise<IpcResult<PhotoPreviewResult>> =>
+      invoke(CH.filePreview, { id }),
     imageThumb: (id: string): Promise<IpcResult<ThumbResult>> => invoke(CH.imageThumb, { id })
   },
   ai: {

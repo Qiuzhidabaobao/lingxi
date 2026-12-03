@@ -1,5 +1,6 @@
 // 2026-12-03 · 1.0.0 摄影版选片台：分场次 / 分状态浏览，键盘四态打标、批量操作、并排对比与大图预览，并接入选片包导出 / 回传。
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   Alert,
   Button,
@@ -147,6 +148,14 @@ const KEY_STATUS: Record<string, PickStatus> = {
   '0': 'unmarked'
 }
 
+/** 四态在底部快捷键栏里对应的按键提示（与 KEY_STATUS 保持一致）。 */
+const KEY_HINT: Record<PickStatus, string> = {
+  selected: '1',
+  backup: '2',
+  rejected: '3',
+  unmarked: '0'
+}
+
 // ---------------------------------------------------------------------
 // 缩略图卡片（memo：缩略图逐张到达时只重绘拿到图的那张）
 // ---------------------------------------------------------------------
@@ -289,6 +298,7 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
     setVisibleCount(PAGE_STEP)
     setCheckedIds(new Set())
     setActiveId(null)
+    setZoomOpen(false)
     setNoteDraft('')
     setThumbs({})
     setBigImages({})
@@ -392,10 +402,18 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
       return next
     })
     try {
-      const result = await api.files.thumbDataUrl(fileId)
+      // 全屏预览优先按长边 2000 现生成（支持 RAW 内嵌预览 / 剥离 EXIF）；
+      // 失败时回落到文件库已有缩略图缓存，至少能看到画面。
+      let url = ''
+      const preview = await api.files.preview(fileId)
+      if (preview.ok && preview.data?.dataUrl) {
+        url = preview.data.dataUrl
+      } else {
+        const result = await api.files.thumbDataUrl(fileId)
+        if (result.ok && result.data && result.data.dataUrl) url = result.data.dataUrl
+      }
       if (!aliveRef.current) return
-      if (result.ok && result.data && result.data.dataUrl) {
-        const url = result.data.dataUrl
+      if (url) {
         bigCacheRef.current.set(fileId, url)
         setBigImages((previous) => ({ ...previous, [fileId]: url }))
       } else {
@@ -463,6 +481,11 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
   )
   const activeFileId = activeFile?.id ?? null
 
+  // 当前照片被筛选 / 删除后自动退出全屏，避免停在一张空白大图上。
+  useEffect(() => {
+    if (zoomOpen && !activeFile) setZoomOpen(false)
+  }, [zoomOpen, activeFile])
+
   const quota = useMemo(() => {
     const selected = files.filter((file) => statusOf(file) === 'selected').length
     const included = data?.config?.includedCount ?? 0
@@ -500,6 +523,16 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
     setNoteDraft(localNoteOf(activeFile))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFileId])
+
+  // 全屏期间锁住背后的页面滚动，退出时恢复原样。
+  useEffect(() => {
+    if (!zoomOpen) return
+    const previous = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = previous
+    }
+  }, [zoomOpen])
 
   // 可见批次变化才请求缩略图：首次 60 张，滚到底再追加 60 张。
   useEffect(() => {
@@ -545,16 +578,17 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
       const target = event.target as HTMLElement | null
       if (target) {
         const tagName = target.tagName.toLowerCase()
+        // 输入类控件永远不抢键；按钮 / 链接只在非全屏时跳过，
+        // 否则点过底部快捷键按钮后 1/2/3/0 会失效。
         if (
           tagName === 'input' ||
           tagName === 'textarea' ||
           tagName === 'select' ||
-          tagName === 'button' ||
-          tagName === 'a' ||
           target.isContentEditable
         ) {
           return
         }
+        if (!zoomOpen && (tagName === 'button' || tagName === 'a')) return
         if (target.closest('.ant-select, .ant-picker, .ant-modal, .ant-drawer')) return
       }
       if (event.key === 'Escape') {
@@ -573,7 +607,8 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
       if (!data) return
       if (event.key === ' ' || event.code === 'Space') {
         event.preventDefault()
-        setPreviewOpen((previous) => !previous)
+        // 全屏选片时不响应空格：避免把背后的右侧预览悄悄收起。
+        if (!zoomOpen) setPreviewOpen((previous) => !previous)
         return
       }
       if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
@@ -801,6 +836,7 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
     ? activeFile.picks?.local?.status ?? statusOf(activeFile)
     : 'unmarked'
   const activeExif = activeFile ? exifItems(activeFile) : []
+  const activeIndex = activeId ? filtered.findIndex((file) => file.id === activeId) : -1
   const activeBig = activeFile ? bigImages[activeFile.id] : undefined
   const activeBigPending = activeFile ? Boolean(bigPending[activeFile.id]) : false
   const activeBigError = activeFile ? Boolean(bigErrors[activeFile.id]) : false
@@ -1132,37 +1168,146 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
         </div>
       )}
 
-      <Modal
-        open={zoomOpen}
-        title={activeFile?.name ?? '大图预览'}
-        width="min(1200px, 94vw)"
-        footer={null}
-        onCancel={() => setZoomOpen(false)}
-        destroyOnHidden
-      >
-        <div className="picker-zoom-body">
-          {activeBig ? (
-            <img className="picker-zoom-img" src={activeBig} alt={activeFile?.name ?? ''} />
-          ) : activeBigError ? (
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="大图加载失败" />
-          ) : (
-            <Spin tip="正在加载大图…">
-              <span className="picker-zoom-placeholder" />
-            </Spin>
-          )}
+      {zoomOpen && activeFile && createPortal((
+        <div className="picker-fs" role="dialog" aria-modal="true" aria-label="全屏选片">
+          <div className="picker-fs-top">
+            <div className="picker-fs-title">
+              <Text strong ellipsis={{ tooltip: activeFile.name }}>
+                {activeFile.name}
+              </Text>
+              <Text type="secondary" className="picker-fs-path">
+                {activeFile.relativePath}
+              </Text>
+            </div>
+            <div className="picker-fs-top-actions">
+              <span
+                className="picker-fs-status"
+                style={{ background: STATUS_META[statusOf(activeFile)].color }}
+              >
+                终选 · {STATUS_META[statusOf(activeFile)].label}
+              </span>
+              <Text className="picker-fs-count">
+                {activeIndex >= 0 ? `${activeIndex + 1} / ${filtered.length}` : ''}
+              </Text>
+              <Button
+                className="picker-fs-exit"
+                type="text"
+                icon={<CloseOutlined />}
+                onClick={() => setZoomOpen(false)}
+              >
+                退出全屏
+              </Button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            className="picker-fs-nav is-prev"
+            aria-label="上一张"
+            title="上一张（←）"
+            disabled={activeIndex <= 0}
+            onClick={() => stepActive(-1)}
+          >
+            <LeftOutlined />
+          </button>
+
+          <div className="picker-fs-stage" onDoubleClick={() => setZoomOpen(false)}>
+            {activeBig ? (
+              <img
+                className="picker-fs-img"
+                src={activeBig}
+                alt={activeFile.name}
+                draggable={false}
+              />
+            ) : activeBigError ? (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description="大图加载失败，请检查源文件是否仍在项目目录"
+              />
+            ) : (
+              <Spin spinning={activeBigPending} tip="正在加载大图…">
+                <span className="picker-fs-placeholder" />
+              </Spin>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="picker-fs-nav is-next"
+            aria-label="下一张"
+            title="下一张（→）"
+            disabled={activeIndex < 0 || activeIndex >= filtered.length - 1}
+            onClick={() => stepActive(1)}
+          >
+            <RightOutlined />
+          </button>
+
+          <div className="picker-fs-bottom">
+            <div className="picker-fs-exif">
+              {activeExif.map((item) => (
+                <span key={item.label} title={`${item.label}：${item.value}`}>
+                  {item.label} {item.value}
+                </span>
+              ))}
+              {localNoteOf(activeFile) && (
+                <span className="picker-fs-note" title={localNoteOf(activeFile)}>
+                  备注：{localNoteOf(activeFile)}
+                </span>
+              )}
+            </div>
+
+            <div className="picker-fs-keys" role="group" aria-label="快捷标注">
+              {STATUS_ORDER.map((status) => {
+                const meta = STATUS_META[status]
+                const current = localStatus === status
+                return (
+                  <button
+                    key={status}
+                    type="button"
+                    className={`picker-fs-key${current ? ' is-active' : ''}`}
+                    style={{
+                      color: current ? '#ffffff' : meta.color,
+                      borderColor: current ? meta.color : undefined,
+                      background: current ? meta.color : undefined
+                    }}
+                    onClick={() => markStatus(status)}
+                    title={`${meta.label}（按 ${KEY_HINT[status]}）`}
+                  >
+                    <kbd>{KEY_HINT[status]}</kbd>
+                    <span>{meta.label}</span>
+                  </button>
+                )
+              })}
+              <span className="picker-fs-divider" />
+              <button
+                type="button"
+                className="picker-fs-key"
+                onClick={() => stepActive(-1)}
+                disabled={activeIndex <= 0}
+              >
+                <kbd>←</kbd>
+                <span>上一张</span>
+              </button>
+              <button
+                type="button"
+                className="picker-fs-key"
+                onClick={() => stepActive(1)}
+                disabled={activeIndex < 0 || activeIndex >= filtered.length - 1}
+              >
+                <kbd>→</kbd>
+                <span>下一张</span>
+              </button>
+              <button type="button" className="picker-fs-key" onClick={() => setZoomOpen(false)}>
+                <kbd>Esc</kbd>
+                <span>退出</span>
+              </button>
+            </div>
+            <div className="picker-fs-tip">
+              按 1 / 2 / 3 / 0 标注，← / → 翻页；双击图片也可退出全屏
+            </div>
+          </div>
         </div>
-        <div className="picker-zoom-actions">
-          <Button icon={<LeftOutlined />} onClick={() => stepActive(-1)}>
-            上一张
-          </Button>
-          <Text type="secondary">
-            {activeFile ? `${activeFile.name} · ${STATUS_META[statusOf(activeFile)].label}` : ''}
-          </Text>
-          <Button icon={<RightOutlined />} onClick={() => stepActive(1)}>
-            下一张
-          </Button>
-        </div>
-      </Modal>
+      ), document.body)}
 
       <Modal
         open={compareIds !== null}
