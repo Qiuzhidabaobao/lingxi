@@ -16,7 +16,14 @@ import {
   writeFileSync
 } from 'fs-extra'
 import { CH } from '@shared/types'
-import type { FileCopyMode, FileVersion, ProjectFile, ThumbResult } from '@shared/types'
+import type {
+  FileCopyMode,
+  FileDeleteBlocked,
+  FileVersion,
+  IpcResult,
+  ProjectFile,
+  ThumbResult
+} from '@shared/types'
 import { FINAL_LABEL_NAME, store } from '@/store'
 import { toPosix } from '@/util/paths'
 import {
@@ -30,7 +37,9 @@ import {
   resolveProjectFile
 } from '@/util/security'
 import { sha256File } from '@/util/fileDigest'
+import { lookupFileLinkUsage, registerAiLinkIpc } from '@/ai/links'
 import { approvedSnapshot, hasFinalLabel, versionSnapshotPath } from './approvedVersion'
+import { registerCopyExternalIpc } from './copyExternal'
 
 /** 内置「分支稿」标注的名称：branch 模式复制时自动打上该标注。 */
 const BRANCH_LABEL_NAME = '分支稿'
@@ -250,6 +259,11 @@ function createSnapshotVersion(
 }
 
 export function registerFilesIpc(): void {
+  // 链接图索引与「项目外链接 → 链接图」两个新通道一并从这里注册：
+  // 删除保护也在本模块里查同一份索引，避免两处各建一套缓存。
+  registerAiLinkIpc()
+  registerCopyExternalIpc()
+
   handleIpc(
     CH.fileList,
     async (
@@ -577,7 +591,10 @@ export function registerFilesIpc(): void {
           currentVersionId: null,
           isFinal: false,
           size: st.size,
-          mtime: st.mtimeMs
+          mtime: st.mtimeMs,
+          // 记录母本与关系：文件库详情据此展示版本副本 / 分支家族（无需额外 IPC）。
+          originFileId: file.id,
+          relationKind: mode
         }
 
         // 缩略图是可选缓存：存在就顺手复制，失败不影响复制结果
@@ -724,36 +741,65 @@ export function registerFilesIpc(): void {
 
   // 删除：磁盘文件移入系统回收站（可从回收站还原），同时清理索引、版本快照、
   // 缩略图缓存和汇总文件夹里的引用。
-  handleIpc(CH.fileDelete, async (_e, args: { id: string }) => {
-    try {
-      const file = store.data.files.find((f) => f.id === args?.id)
-      if (!file) return fail('文件不存在')
-
-      const root = rootOf(file)
-      const abs = root ? absOf(root, file) : ''
-      if (abs && existsSync(abs)) {
-        try {
-          await shell.trashItem(abs)
-        } catch (e) {
-          return fail(`移入回收站失败：${e instanceof Error ? e.message : String(e)}`)
+  // 删除保护：被任何 .ai 链接引用时默认拒绝，只返回使用方；force=true 才真正删除。
+  // .ai 自身不是「被引用方」，不做链接检查（避免 .ai 之间互相引用时无法清理）。
+  handleIpc(
+    CH.fileDelete,
+    async (
+      _e,
+      args: { id: string; force?: boolean }
+    ): Promise<IpcResult<FileDeleteBlocked | null>> => {
+      try {
+        const file = store.data.files.find((f) => f.id === args?.id)
+        if (!file) return fail('文件不存在')
+        const force = args?.force === true
+        const ext = normalizeExt(file.ext || extname(file.relativePath))
+        if (!force && ext !== '.ai') {
+          let usages: FileDeleteBlocked['usages']
+          try {
+            // 复用链接索引：命中内存 / 单文件缓存时只做 stat，不会重新解析全部 .ai
+            usages = await lookupFileLinkUsage(file.projectId, file.id)
+          } catch (e) {
+            // 校验失败时宁可不删：避免把仍被引用的素材移入回收站
+            return fail(
+              `无法校验 AI 链接引用，已取消删除：${e instanceof Error ? e.message : String(e)}`
+            )
+          }
+          if (usages.length > 0) {
+            return {
+              ok: false,
+              error: `该文件仍被 ${usages.length} 个 AI 文件使用`,
+              data: { usages }
+            }
+          }
         }
-      }
 
-      removeVersionSnapshots(file.id)
-      removeThumbCache(file.id)
-      store.data.files = store.data.files.filter((f) => f.id !== file.id)
-      store.data.versions = store.data.versions.filter((v) => v.fileId !== file.id)
-      store.data.groups = store.data.groups.map((g) =>
-        g.fileIds.includes(file.id)
-          ? { ...g, fileIds: g.fileIds.filter((id) => id !== file.id) }
-          : g
-      )
-      store.save()
-      return { ok: true, data: null }
-    } catch (e) {
-      return catchError(e, '删除文件失败')
+        const root = rootOf(file)
+        const abs = root ? absOf(root, file) : ''
+        if (abs && existsSync(abs)) {
+          try {
+            await shell.trashItem(abs)
+          } catch (e) {
+            return fail(`移入回收站失败：${e instanceof Error ? e.message : String(e)}`)
+          }
+        }
+
+        removeVersionSnapshots(file.id)
+        removeThumbCache(file.id)
+        store.data.files = store.data.files.filter((f) => f.id !== file.id)
+        store.data.versions = store.data.versions.filter((v) => v.fileId !== file.id)
+        store.data.groups = store.data.groups.map((g) =>
+          g.fileIds.includes(file.id)
+            ? { ...g, fileIds: g.fileIds.filter((id) => id !== file.id) }
+            : g
+        )
+        store.save()
+        return { ok: true, data: null }
+      } catch (e) {
+        return catchError(e, '删除文件失败')
+      }
     }
-  })
+  )
 
   // 读取已落盘的缩略图：优先 file.thumbnailPath，其次约定命名 thumbs/<id>.png。
   // 两者都没有则返回空 dataUrl，让渲染端决定是否现渲染。

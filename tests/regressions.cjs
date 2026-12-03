@@ -1,3 +1,4 @@
+// 2026-12-03 · 0.32.0 覆盖链接图索引 / 删除保护 / 项目外链接复制。
 // 2026-12-01 · 0.29.0 覆盖客户对账与旧项目升级回归。
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
@@ -42,6 +43,37 @@ const eps = [
   '%%EOF'
 ].join('\n')
 
+/** 造一份最小的 PDF 兼容 .ai：只在 XMP Ingredients 里记录链接路径，供链接图索引用例使用。 */
+function aiWithLinks(paths) {
+  const items = paths
+    .map((p) => `               <rdf:li rdf:parseType="Resource"><stRef:filePath>${p}</stRef:filePath></rdf:li>`)
+    .join('\n')
+  return [
+    '%PDF-1.4',
+    '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>',
+    '<x:xmpmeta xmlns:x="adobe:ns:meta/">',
+    '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+    '<rdf:Description xmlns:stRef="http://ns.adobe.com/xap/1.0/sType/ResourceRef#" xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/">',
+    '<xmpMM:Ingredients><rdf:Bag>',
+    items,
+    '</rdf:Bag></xmpMM:Ingredients>',
+    '</rdf:Description></rdf:RDF></x:xmpmeta>',
+    '<?xpacket end="w"?>',
+    '%%EOF'
+  ].join('\n')
+}
+
+const linkedImageName = '主图.png'
+const linkedAiName = '引用图.ai'
+const linkedAi2Name = '引用图2.ai'
+const linkedImageAbs = path.join(legacyProject, '链接图', linkedImageName)
+const linkedAiAbs = path.join(legacyProject, '设计源文件', linkedAiName)
+const linkedAi2Abs = path.join(legacyProject, '设计源文件', linkedAi2Name)
+const externalLinkAbs = path.join(otherProject, '外部素材.png')
+const looseAssetAbs = path.join(root, 'loose', '散图.png')
+const missingExternalAbs = path.join(root, '不存在的素材', '缺图.png')
+const missingInsidePath = '链接图/缺失素材.png'
+
 const file = {
   id: 'artwork', projectId: 'p1', name, relativePath: name, ext: '.eps',
   categoryIds: ['custom-cat'], categoryManual: true, labelIds: ['label-5'],
@@ -63,6 +95,17 @@ write(path.join(legacyProject, '项目参考', '内部备注.txt'), '内部工�
 write(path.join(legacyProject, 'BrandSans.otf'), 'font fixture')
 write(path.join(legacyProject, 'Unrelated.otf'), 'another font fixture')
 write(path.join(otherProject, 'Reference.txt'), '其他项目文档')
+// 链接图 / 项目外链接夹具：用于 ai:linkIndex、删除保护与 files:copyExternal 用例
+write(linkedImageAbs, 'linked image bytes')
+write(externalLinkAbs, 'external image bytes')
+write(looseAssetAbs, 'loose asset bytes')
+write(linkedAiAbs, aiWithLinks([
+  '链接图/主图.png',
+  externalLinkAbs,
+  missingExternalAbs,
+  missingInsidePath
+]))
+write(linkedAi2Abs, aiWithLinks(['链接图/主图.png', externalLinkAbs]))
 writeJson(path.join(legacyProject, '.designfm', 'project.properties.json'), {
   name: '旧项目名', client: '历史客户', leader: '设计负责人', custom: { 订单: 'A01' }
 })
@@ -97,6 +140,9 @@ esbuild.buildSync({
       export { closeAllPropertiesWatch } from './src/main/properties'
       export { registerAllFeatures } from './src/main/features'
       export { isIllustratorPlaceholderText } from './src/shared/aiPlaceholder'
+      export { classifyLinkedPath } from './src/main/ai/links'
+      export { withConflictSuffix } from './src/main/files/copyExternal'
+      export { buildFileFamily } from './src/renderer/src/features/files/fileFamily'
     `,
     resolveDir: project,
     loader: 'ts'
@@ -116,8 +162,8 @@ esbuild.buildSync({
 
 const app = require(bundle)
 const invoke = fixture.invoke
-// 占位页判定是纯函数：在 bundle 被清理前先取出来，供下面的独立用例使用。
-const { isIllustratorPlaceholderText } = app
+// 纯函数：在 bundle 被清理前先取出来，供下面的独立用例使用。
+const { isIllustratorPlaceholderText, classifyLinkedPath, withConflictSuffix, buildFileFamily } = app
 const release = () => {
   app.setIpcOwner(fixture.contents, (url) => url === 'file:///lingxi/index.html')
   app.store.init()
@@ -138,6 +184,108 @@ test('历史库、既有交付与 0.29.0 客户对账回归', async (t) => {
     projectId: 'p1', scope: 'final', includeFonts: true, includeLinkedImages: true,
     includeVersions: true, includeTable: true
   }
+
+  // 0.32.0：项目链接图索引 / 删除保护 / 项目外链接复制
+  await t.test('链接图索引按项目内外聚合，删除被引用文件返回使用方', async () => {
+    const addFile = (id, fileName, relativePath, ext) => {
+      const st = fs.statSync(path.join(legacyProject, relativePath))
+      app.store.data.files.push({
+        id, projectId: 'p1', name: fileName, relativePath, ext,
+        categoryIds: [], labelIds: [], currentVersionId: null, versionCount: 0,
+        isFinal: false, size: st.size, mtime: st.mtimeMs
+      })
+    }
+    addFile('linkedimage', linkedImageName, `链接图/${linkedImageName}`, '.png')
+    addFile('linkedai1', linkedAiName, `设计源文件/${linkedAiName}`, '.ai')
+    addFile('linkedai2', linkedAi2Name, `设计源文件/${linkedAi2Name}`, '.ai')
+
+    // 纯函数：项目内 / 项目外 / 项目内缺失 三种路径分类
+    const inside = classifyLinkedPath(`链接图/${linkedImageName}`, linkedAiAbs, legacyProject)
+    assert.deepEqual([inside.insideProject, inside.outsideProject, inside.exists], [true, false, true])
+    const outside = classifyLinkedPath(externalLinkAbs, linkedAiAbs, legacyProject)
+    assert.deepEqual([outside.insideProject, outside.outsideProject, outside.exists], [false, true, true])
+    const missingInner = classifyLinkedPath(missingInsidePath, linkedAiAbs, legacyProject)
+    assert.deepEqual(
+      [missingInner.insideProject, missingInner.outsideProject, missingInner.exists],
+      [true, false, false]
+    )
+
+    // 冷启动（还没有整表索引）：删除保护只增量补算「字节里出现文件名」的 .ai
+    const blockedCold = await invoke('files:delete', { id: 'linkedimage' })
+    assert.equal(blockedCold.ok, false)
+    assert.match(blockedCold.error, /2 个 AI 文件使用/)
+    assert.equal(blockedCold.data.usages.length, 2)
+    assert.equal(app.store.data.files.some((item) => item.id === 'linkedimage'), true)
+    assert.ok(app.store.data.files.find((item) => item.id === 'linkedai1').linkedPaths.length > 0)
+    assert.ok(app.store.data.files.find((item) => item.id === 'linkedai2').linkedPaths.length > 0)
+
+    const index = await invoke('ai:linkIndex', { projectId: 'p1' })
+    assert.equal(index.ok, true, index.error)
+    const usage = index.data.usages.linkedimage
+    assert.equal(usage.length, 2)
+    assert.deepEqual(usage.map((item) => item.fileName).sort(), [linkedAiName, linkedAi2Name].sort())
+    assert.ok(usage.every((item) => item.count === 1))
+    const external = index.data.external.find((item) => item.fileName === '外部素材.png')
+    assert.ok(external, '项目外链接应单独列出')
+    assert.equal(external.outsideProject, true)
+    assert.equal(external.exists, true)
+    assert.equal(external.usage.length, 2)
+    const missingOutside = index.data.external.find((item) => item.fileName === '缺图.png')
+    assert.ok(missingOutside, '项目外缺失文件也要列出')
+    assert.equal(missingOutside.outsideProject, true)
+    assert.equal(missingOutside.exists, false)
+    const missingProject = index.data.external.find((item) => item.fileName === '缺失素材.png')
+    assert.ok(missingProject, '项目内缺失文件按 project 外条目返回，但 outsideProject=false')
+    assert.equal(missingProject.outsideProject, false)
+    assert.equal(missingProject.exists, false)
+    // 单份 .ai 的链接路径已落盘缓存（mtime + 原始路径）
+    const cachedAi = app.store.data.files.find((item) => item.id === 'linkedai1')
+    assert.equal(cachedAi.linkedPathsMtime, fs.statSync(linkedAiAbs).mtimeMs)
+    assert.equal(cachedAi.linkedPaths.length, 4)
+
+    // 内存整表缓存：签名不变时 scannedAt 不变；refresh 强制重新聚合
+    const again = await invoke('ai:linkIndex', { projectId: 'p1' })
+    assert.equal(again.data.scannedAt, index.data.scannedAt)
+    const refreshed = await invoke('ai:linkIndex', { projectId: 'p1', refresh: true })
+    assert.equal(refreshed.ok, true, refreshed.error)
+
+    // 删除保护：被 2 个 .ai 使用 → 拒绝并带回使用方；force=true 才真正删除
+    const blocked = await invoke('files:delete', { id: 'linkedimage' })
+    assert.equal(blocked.ok, false)
+    assert.match(blocked.error, /2 个 AI 文件使用/)
+    assert.equal(blocked.data.usages.length, 2)
+    assert.equal(app.store.data.files.some((item) => item.id === 'linkedimage'), true)
+    const forced = await invoke('files:delete', { id: 'linkedimage', force: true })
+    assert.equal(forced.ok, true, forced.error)
+    assert.equal(app.store.data.files.some((item) => item.id === 'linkedimage'), false)
+    // .ai 自身不是「被引用方」：不带 force 也允许删除
+    const deleteAi = await invoke('files:delete', { id: 'linkedai2' })
+    assert.equal(deleteAi.ok, true, deleteAi.error)
+    assert.equal(app.store.data.files.some((item) => item.id === 'linkedai2'), false)
+
+    // 项目外链接 → 复制到「链接图」，同名自动加 (2)；源文件保留
+    const first = await invoke('files:copyExternal', { projectId: 'p1', path: externalLinkAbs })
+    assert.equal(first.ok, true, first.error)
+    assert.equal(first.data.relativePath, '链接图/外部素材.png')
+    assert.equal(read(path.join(legacyProject, '链接图', '外部素材.png')), 'external image bytes')
+    assert.equal(read(externalLinkAbs), 'external image bytes')
+    const second = await invoke('files:copyExternal', { projectId: 'p1', path: externalLinkAbs })
+    assert.equal(second.ok, true, second.error)
+    assert.equal(second.data.relativePath, '链接图/外部素材 (2).png')
+    assert.equal(withConflictSuffix('素材.png', 2), '素材 (2).png')
+    assert.equal(withConflictSuffix('无扩展名', 3), '无扩展名 (3)')
+    // 项目里没有「链接图」时自动创建；复制体落在 <项目根>/链接图 下
+    const created = await invoke('files:copyExternal', { projectId: 'p2', path: looseAssetAbs })
+    assert.equal(created.ok, true, created.error)
+    assert.equal(created.data.relativePath, '链接图/散图.png')
+    assert.equal(read(path.join(otherProject, '链接图', '散图.png')), 'loose asset bytes')
+    assert.equal(read(looseAssetAbs), 'loose asset bytes')
+    // 项目内文件 / 相对路径 / 目录一律拒绝
+    assert.equal((await invoke('files:copyExternal', { projectId: 'p1', path: linkedImageAbs })).ok, false)
+    assert.equal((await invoke('files:copyExternal', { projectId: 'p1', path: '相对路径.png' })).ok, false)
+    assert.equal((await invoke('files:copyExternal', { projectId: 'p1', path: path.join(legacyProject, '链接图') })).ok, false)
+    assert.equal((await invoke('files:copyExternal', { projectId: 'missing-project', path: externalLinkAbs })).ok, false)
+  })
 
   await t.test('保留旧库，旧定稿经确认后绑定历史快照', async () => {
     const records = await invoke('files:listVersions', { id: 'artwork' })
@@ -473,7 +621,64 @@ test('AI 占位页判定：不写死整句，也不误杀正常作品文字（0.
   assert.equal(isIllustratorPlaceholderText('Illustrator 教程 PDF 下载'), false)
 })
 
-test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致（0.31.3）', () => {
+test('文件家族：根识别、版本列表与分支树层级（0.32.0）', () => {
+  const makeFile = (id, fileName, originFileId, relationKind) => ({
+    id,
+    projectId: 'p1',
+    name: fileName,
+    relativePath: fileName,
+    ext: '.ai',
+    categoryIds: [],
+    labelIds: [],
+    currentVersionId: null,
+    versionCount: 0,
+    isFinal: false,
+    size: 1,
+    mtime: 1,
+    ...(originFileId ? { originFileId } : {}),
+    ...(relationKind ? { relationKind } : {})
+  })
+  const files = [
+    makeFile('root', '主稿.ai'),
+    makeFile('v2', '主稿_v2.ai', 'root', 'version'),
+    makeFile('v3', '主稿_v3.ai', 'v2', 'version'),
+    makeFile('b1', '主稿_分支1.ai', 'root', 'branch'),
+    makeFile('b2', '主稿_分支2.ai', 'v2', 'branch'),
+    makeFile('b3', '主稿_分支3.ai', 'b1', 'branch')
+  ]
+
+  // 从分支末端向上识别家族根
+  const family = buildFileFamily(files, 'b3')
+  assert.equal(family.root.id, 'root')
+  // 版本副本按列表顺序，来源是各自的直接母本
+  assert.deepEqual(family.versions.map((item) => item.file.id), ['v2', 'v3'])
+  assert.deepEqual(family.versions.map((item) => item.sourceName), ['主稿.ai', '主稿_v2.ai'])
+  // 分支树：根 → b1 → b3；b2 的母本是版本节点 v2，上提到根
+  assert.equal(family.branches.file.id, 'root')
+  assert.deepEqual(family.branches.children.map((node) => node.file.id), ['b1', 'b2'])
+  const b1 = family.branches.children.find((node) => node.file.id === 'b1')
+  assert.ok(b1)
+  assert.deepEqual(b1.children.map((node) => node.file.id), ['b3'])
+  // 当前是版本节点时，版本列表只列「其它」版本副本，不包含自己
+  assert.deepEqual(
+    buildFileFamily(files, 'v2').versions.map((item) => item.file.id),
+    ['v3']
+  )
+  // 没有关联文件：版本与分支都为空，详情页不渲染这两个区块
+  const solo = makeFile('solo', '独立.ai')
+  const lone = buildFileFamily([solo], 'solo')
+  assert.equal(lone.versions.length, 0)
+  assert.equal(lone.branches.children.length, 0)
+  // 当前文件不在列表里返回 null；环形 originFileId 也不能死循环
+  assert.equal(buildFileFamily(files, 'missing'), null)
+  const cyclic = [
+    makeFile('a', 'a.ai', 'b', 'version'),
+    makeFile('b', 'b.ai', 'a', 'version')
+  ]
+  assert.equal(buildFileFamily(cyclic, 'a').root.id, 'b')
+})
+
+test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致（0.32.0）', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(project, 'package.json'), 'utf8'))
   // 主程序名必须是纯 ASCII：0.28.2 曾因中文文件名被二次编码成乱码，导致快捷方式指向不存在的文件。
   assert.equal(typeof pkg.build.executableName, 'string')
@@ -485,7 +690,7 @@ test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致�
   // 安装包固定 Unicode，避免依赖构建机的 ANSI 代码页。
   assert.equal(pkg.build.nsis.unicode, true)
   // 版本号与「关于」页首条更新说明一致。
-  assert.equal(pkg.version, '0.31.3')
+  assert.equal(pkg.version, '0.32.0')
   const about = fs.readFileSync(path.join(project, 'src/shared/about.ts'), 'utf8')
   assert.equal(about.includes(`version: '${pkg.version}'`), true)
 })

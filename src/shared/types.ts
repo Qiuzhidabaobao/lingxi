@@ -77,6 +77,43 @@ export interface AiParseResult {
   colors?: DetectedColor[]
 }
 
+/** 某个被链接文件被一份 .ai 使用的记录（按「.ai 文件」聚合，count = 该 .ai 里引用它的次数）。 */
+export interface AiLinkUsage {
+  fileId: string
+  fileName: string
+  relativePath: string
+  count: number
+}
+
+/** 项目链接索引里的「项目外 / 无法映射到 fileId」链接。 */
+export interface ExternalLinkedFile {
+  /** AI 里记录的原始路径。 */
+  path: string
+  fileName: string
+  /** 能定位时的绝对路径（正斜杠）。 */
+  resolvedPath?: string
+  exists: boolean
+  /** 是否在项目根目录之外。 */
+  outsideProject: boolean
+  usage: AiLinkUsage[]
+}
+
+/** 项目级「链接图使用索引」：一次算出项目里所有 .ai 引用了哪些文件。 */
+export interface ProjectLinkIndex {
+  /** key = 被链接文件的 fileId（项目内）。 */
+  usages: Record<string, AiLinkUsage[]>
+  /** 项目外 / 无法定位的链接。 */
+  external: ExternalLinkedFile[]
+  scannedAt: number
+  /** 解析失败 / 超限 / 文件缺失而被跳过的 .ai 数量。 */
+  skipped: number
+}
+
+/** 删除文件被 AI 链接引用拦截时返回的数据（IpcResult 失败分支的 data）。 */
+export interface FileDeleteBlocked {
+  usages: AiLinkUsage[]
+}
+
 /**
  * 主进程缩略图生成结果。
  * 图片类由主进程用 nativeImage 缩放生成（dataUrl 很小），避免把原图整块传进渲染进程；
@@ -155,6 +192,17 @@ export interface ProjectFile {
   offline?: boolean
   /** 最近一次解析出的色彩模式；详情页 / 列表用于标注 CMYK / RGB。 */
   colorMode?: ColorMode
+  /**
+   * .ai 文件里记录的原始链接路径（按字符串去重）。
+   * 链接图索引的落盘缓存：mtime 不变时直接复用，避免每次打开都重新解析几十 MB 的 .ai。
+   */
+  linkedPaths?: string[]
+  /** 解析 linkedPaths 时的文件 mtime（毫秒）；与当前 mtime 不一致时重新解析。 */
+  linkedPathsMtime?: number
+  /** 母本文件 id：本文件是由哪个文件「复制（增加版本号）/ 复制（增加分支）」产生的。 */
+  originFileId?: string
+  /** 与母本的关系：版本副本 / 分支。 */
+  relationKind?: 'version' | 'branch'
 }
 
 // ---------------- 外部文件导入 ----------------
@@ -696,6 +744,8 @@ export const CH = {
   fileRename: 'files:rename',
   fileMove: 'files:move',
   fileDelete: 'files:delete',
+  /** 把项目外链接的源文件复制到 <项目根>/链接图（只复制，不改 .ai 链接）。 */
+  filesCopyExternal: 'files:copyExternal',
   /** 读取项目的目录索引（含空文件夹）。 */
   fileDirs: 'files:dirs',
   /** 在资源管理器中打开项目根目录。 */
@@ -714,6 +764,8 @@ export const CH = {
   aiXmpThumbnail: 'ai:xmpThumbnail',
   /** 落盘 .ai 第一页占位页判定结果，并清掉占位页生成的旧缩略图。 */
   aiSetPreviewCheck: 'ai:setPreviewCheck',
+  /** 项目级链接图使用索引：所有 .ai 引用了哪些文件（含项目外链接）。 */
+  aiLinkIndex: 'ai:linkIndex',
   // 导出
   exportRun: 'export:run',
   exportChooseDir: 'export:chooseDir',
