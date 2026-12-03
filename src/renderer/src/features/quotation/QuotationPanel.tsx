@@ -56,6 +56,8 @@ import {
 } from '@ant-design/icons'
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
+import { resolveIndustry } from '@shared/industry'
+import { finalLabelName } from '@/utils/industryLabels'
 import { useQuotationThumbs } from './useQuotationThumbs'
 import ConfirmQuoteDialog from './ConfirmQuoteDialog'
 import { quoteLineTotalFen, type CustomerOrder } from '@shared/accounting'
@@ -194,7 +196,7 @@ const ThumbCell = memo(function ThumbCell({
   )
 })
 
-type EditableField = 'name' | 'material' | 'size' | 'process'
+type EditableField = 'name' | 'material' | 'size' | 'process' | 'deliverable'
 
 /**
  * 可编辑文本格：memo + 原始类型 props，避免编辑任意输入框时所有行一起重渲染。
@@ -332,9 +334,14 @@ function Field({ label, children }: { label: string; children: ReactNode }): JSX
 export default function QuotationPanel(): JSX.Element {
   const currentProjectId = useAppStore((s) => s.currentProjectId)
   const currentProjectName = useAppStore((s) => s.currentProjectName)
+  const projects = useAppStore((s) => s.projects)
   const { message, modal } = AntdApp.useApp()
   const showAccountingOrder = useAppStore((s) => s.showAccountingOrder)
   const [confirming, setConfirming] = useState<Quotation | null>(null)
+  /** 摄影版报价列：套系 / 拍摄时长 / 服装造型 / 精修张数 / 出片量。 */
+  const isPhoto = resolveIndustry(
+    projects.find((project) => project.id === currentProjectId)?.industry
+  ) === 'photo'
 
   const [list, setList] = useState<Quotation[]>([])
   const [loading, setLoading] = useState(false)
@@ -566,7 +573,7 @@ export default function QuotationPanel(): JSX.Element {
       }
       const finals = filesResult.data.filter((f) => f.isFinal)
       if (finals.length === 0) {
-        message.warning('当前项目暂无「定稿」文件，将创建空白报价表')
+        message.warning(`当前项目暂无「${finalLabelName()}」文件，将创建空白报价表`)
       }
 
       const now = Date.now()
@@ -600,7 +607,7 @@ export default function QuotationPanel(): JSX.Element {
         return
       }
       if (finals.length > 0) {
-        message.success(`已把 ${finals.length} 个「定稿」文件写入报价表`)
+        message.success(`已把 ${finals.length} 个「${finalLabelName()}」文件写入报价表`)
       }
       setDraft(saved.data)
       setDirty(false)
@@ -1031,7 +1038,7 @@ export default function QuotationPanel(): JSX.Element {
         render: (_v, _row, index) => <IndexCell value={index + 1} />
       },
       {
-        title: '项目',
+        title: isPhoto ? '套系' : '项目',
         key: 'name',
         width: 180,
         shouldCellUpdate: (record, prev) => record !== prev,
@@ -1040,13 +1047,13 @@ export default function QuotationPanel(): JSX.Element {
             rowId={row.id}
             field="name"
             value={row.name}
-            placeholder="项目名称"
+            placeholder={isPhoto ? '如：婚纱全天套系' : '项目名称'}
             onChange={patchRow}
           />
         )
       },
       {
-        title: '材质',
+        title: isPhoto ? '拍摄时长' : '材质',
         key: 'material',
         width: 130,
         shouldCellUpdate: (record, prev) => record !== prev,
@@ -1055,23 +1062,23 @@ export default function QuotationPanel(): JSX.Element {
             rowId={row.id}
             field="material"
             value={row.material}
-            placeholder="如：铜版纸"
+            placeholder={isPhoto ? '如：8 小时' : '如：铜版纸'}
             onChange={patchRow}
           />
         )
       },
       {
-        title: '工艺',
+        title: isPhoto ? '服装造型' : '工艺',
         key: 'process',
         width: 145,
         shouldCellUpdate: (record, prev) => record !== prev,
         render: (_v, row) => (
           <EditableTextCell rowId={row.id} field="process" value={row.process ?? ''} onChange={patchRow}
-            placeholder="如覆膜、烫金" />
+            placeholder={isPhoto ? '如：3 套' : '如覆膜、烫金'} />
         )
       },
       {
-        title: '尺寸',
+        title: isPhoto ? '精修张数' : '尺寸',
         key: 'size',
         width: 130,
         shouldCellUpdate: (record, prev) => record !== prev,
@@ -1080,11 +1087,30 @@ export default function QuotationPanel(): JSX.Element {
             rowId={row.id}
             field="size"
             value={row.size}
-            placeholder="如：210×297mm"
+            placeholder={isPhoto ? '如：30 张' : '如：210×297mm'}
             onChange={patchRow}
           />
         )
       },
+      ...(isPhoto
+        ? [
+            {
+              title: '出片量',
+              key: 'deliverable',
+              width: 120,
+              shouldCellUpdate: (record: QuotationRow, prev: QuotationRow) => record !== prev,
+              render: (_v: unknown, row: QuotationRow) => (
+                <EditableTextCell
+                  rowId={row.id}
+                  field="deliverable"
+                  value={row.deliverable ?? ''}
+                  placeholder="如：120 张"
+                  onChange={patchRow}
+                />
+              )
+            } as TableColumnsType<QuotationRow>[number]
+          ]
+        : []),
       {
         title: '备注',
         key: 'thumb',
@@ -1146,7 +1172,7 @@ export default function QuotationPanel(): JSX.Element {
       }
     ],
     // thumbsVersion 变化时重建列，触发表格重新渲染缩略图列（其它列被 shouldCellUpdate 挡住）
-    [patchRow, removeRow, getThumb, openLinksEditor, thumbsVersion]
+    [patchRow, removeRow, getThumb, openLinksEditor, thumbsVersion, isPhoto]
   )
 
   const linkColumns = useMemo<TableColumnsType<QuotationFileLink>>(
@@ -1439,7 +1465,7 @@ export default function QuotationPanel(): JSX.Element {
                   <Space size={8}>
                     <Text strong>报价明细</Text>
                     <Text type="secondary" style={{ fontSize: 12 }}>
-                      共 {draft.rows.length} 行（{linkedCount} 行来自定稿文件）
+                      共 {draft.rows.length} 行（{linkedCount} 行来自{finalLabelName()}文件）
                     </Text>
                   </Space>
                   <Button icon={<PlusOutlined />} onClick={addRow}>

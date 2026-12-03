@@ -44,8 +44,21 @@ import {
   type BrandLogoCandidate,
   type AlwaysOnTopState,
   type ExternalImportResult,
-  type AppAboutInfo
+  type AppAboutInfo,
+  type PhotoSession,
+  type PickProjectConfig,
+  type PickStatus,
+  type PickerData,
+  type PickPackageExportOptions,
+  type PickPackageExportResult,
+  type PickImportPreview,
+  type PickImportApplyOptions,
+  type PickImportApplyResult,
+  type PickRoundRecord,
+  type PhotoStats,
+  type UpdateInfo
 } from '@shared/types'
+import type { Industry } from '@shared/industry'
 
 import type {
   AccountingData, CustomerOrder, CustomerStatement, OrderLineUpdate,
@@ -66,6 +79,8 @@ export const api = {
       description?: string
       /** 是否在源文件目录下同时创建「链接图 / 资料 / 设计源文件」标准文件夹（默认创建）。 */
       createFolders?: boolean
+      /** 项目所属行业；缺省取设置里的 defaultIndustry（再缺省 brand）。 */
+      industry?: Industry
     }): Promise<IpcResult<Project | null>> => invoke(CH.projectCreate, input),
     update: (id: string, patch: Partial<Project>): Promise<IpcResult<Project>> =>
       invoke(CH.projectUpdate, { id, patch }),
@@ -383,6 +398,67 @@ export const api = {
     get: (): Promise<IpcResult<AppSettings>> => invoke(CH.settingsGet),
     save: (patch: Partial<AppSettings>): Promise<IpcResult<AppSettings>> =>
       invoke(CH.settingsSave, { patch })
+  },
+  // 摄影：场次 / EXIF / 质量分析
+  sessions: {
+    list: (projectId: string): Promise<IpcResult<PhotoSession[]>> =>
+      invoke(CH.sessionList, { projectId }),
+    /** 按目录 + EXIF 时间重建场次（扫描后自动调用，也可手动触发）。 */
+    rebuild: (projectId: string): Promise<IpcResult<PhotoSession[]>> =>
+      invoke(CH.sessionRebuild, { projectId }),
+    update: (
+      id: string,
+      patch: Partial<Pick<PhotoSession, 'name' | 'startAt' | 'endAt'>>
+    ): Promise<IpcResult<PhotoSession>> => invoke(CH.sessionUpdate, { id, patch })
+  },
+  photo: {
+    /** 解析 EXIF / pHash / 质量分；不传 fileIds 时处理整个项目（已是最新则跳过）。 */
+    analyze: (
+      projectId: string,
+      fileIds?: string[],
+      force?: boolean
+    ): Promise<IpcResult<{ analyzed: number; skipped: number; failed: number }>> =>
+      invoke(CH.photoAnalyze, { projectId, fileIds, force }),
+    stats: (projectId: string): Promise<IpcResult<PhotoStats>> => invoke(CH.photoStats, { projectId })
+  },
+  // 摄影：选片台与选片包
+  picker: {
+    data: (projectId: string, sessionId?: string): Promise<IpcResult<PickerData>> =>
+      invoke(CH.pickerData, { projectId, sessionId }),
+    saveConfig: (projectId: string, config: PickProjectConfig): Promise<IpcResult<PickProjectConfig>> =>
+      invoke(CH.pickConfigSave, { projectId, config }),
+    /** 写本地轨；没有客户轨冲突时同步写终选。 */
+    setPick: (
+      fileId: string,
+      status: PickStatus,
+      note?: string
+    ): Promise<IpcResult<null>> => invoke(CH.fileSetPicks, { fileId, status, note }),
+    bulkPick: (fileIds: string[], status: PickStatus): Promise<IpcResult<number>> =>
+      invoke(CH.fileBulkPicks, { fileIds, status }),
+    chooseExportPath: (defaultName?: string): Promise<IpcResult<string | null>> =>
+      invoke(CH.pickChooseExportPath, { defaultName }),
+    exportPackage: (
+      options: PickPackageExportOptions
+    ): Promise<IpcResult<PickPackageExportResult>> => invoke(CH.pickExportPackage, options),
+    chooseImport: (): Promise<IpcResult<string | null>> => invoke(CH.pickChooseImport),
+    /** 解析 zip / .lxpick / 目录，返回对账预览（不写库）。 */
+    importPreview: (path: string): Promise<IpcResult<PickImportPreview>> =>
+      invoke(CH.pickImportPreview, { path }),
+    /** 人工确认后写入客户轨；可带裁决策略与逐条裁决。 */
+    importApply: (
+      options: PickImportApplyOptions
+    ): Promise<IpcResult<PickImportApplyResult>> => invoke(CH.pickImportApply, options),
+    rounds: (projectId: string): Promise<IpcResult<PickRoundRecord[]>> =>
+      invoke(CH.pickRoundList, { projectId }),
+    /** 撤销某次导入（恢复导入前的三轨数据）。 */
+    undoImport: (roundId: string): Promise<IpcResult<PickRoundRecord>> =>
+      invoke(CH.pickUndoImport, { roundId })
+  },
+  // 软件更新：启动时自动检查，也可手动检查
+  update: {
+    check: (force?: boolean): Promise<IpcResult<UpdateInfo>> => invoke(CH.updateCheck, { force }),
+    open: (url?: string): Promise<IpcResult<null>> => invoke(CH.updateOpen, { url }),
+    skip: (version: string): Promise<IpcResult<null>> => invoke(CH.updateSkip, { version })
   },
   cache: {
     stats: (): Promise<IpcResult<CacheStats>> => invoke(CH.cacheStats),

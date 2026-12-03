@@ -1,0 +1,1256 @@
+// 2026-12-03 · 1.0.0 摄影版选片台：分场次 / 分状态浏览，键盘四态打标、批量操作、并排对比与大图预览，并接入选片包导出 / 回传。
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Alert,
+  Button,
+  Card,
+  Checkbox,
+  Empty,
+  Input,
+  Modal,
+  Segmented,
+  Select,
+  Skeleton,
+  Space,
+  Spin,
+  Tag,
+  Tooltip,
+  Typography,
+  message
+} from 'antd'
+import {
+  CheckCircleOutlined,
+  CloseCircleOutlined,
+  CloseOutlined,
+  ExportOutlined,
+  EyeInvisibleOutlined,
+  EyeOutlined,
+  HistoryOutlined,
+  ImportOutlined,
+  LeftOutlined,
+  MinusCircleOutlined,
+  PictureOutlined,
+  ReloadOutlined,
+  RightOutlined,
+  SaveOutlined,
+  SearchOutlined,
+  StarOutlined,
+  SwapOutlined
+} from '@ant-design/icons'
+import { api } from '@/api'
+import { useAppStore } from '@/store/appStore'
+import type {
+  PickEntry,
+  PickImportPreview,
+  PickStatus,
+  PickerData,
+  ProjectFile
+} from '@shared/types'
+import PickPackageDialog from './PickPackageDialog'
+import ImportPreviewDialog from './ImportPreviewDialog'
+import PickRoundDrawer from './PickRoundDrawer'
+import './PickerStage.css'
+
+const { Text } = Typography
+
+/** 网格每次追加渲染的照片数：3000 张时也只按 60 张一批挂载，配合缩略图队列避免首屏爆请求。 */
+const PAGE_STEP = 60
+/** 卡片缩略图请求尺寸（短边像素）。 */
+const THUMB_SIZE = 320
+/** 缩略图并发上限（主进程逐张读盘 / 缩放，并发过高会排队卡顿）。 */
+const THUMB_CONCURRENCY = 4
+/** 场次下拉里代表「全部场次」的哨兵值。 */
+const ALL_SESSIONS = '__all__'
+
+type StatusFilter = 'all' | PickStatus
+
+interface StatusMeta {
+  label: string
+  color: string
+}
+
+/** 四态在卡片色条 / 徽章 / 按钮上的统一视觉。 */
+const STATUS_META: Record<PickStatus, StatusMeta> = {
+  selected: { label: '选中', color: '#52c41a' },
+  backup: { label: '备选', color: '#1677ff' },
+  rejected: { label: '淘汰', color: '#ff4d4f' },
+  unmarked: { label: '未标', color: '#b6bdc9' }
+}
+
+const STATUS_ORDER: PickStatus[] = ['selected', 'backup', 'rejected', 'unmarked']
+
+const STATUS_ICONS: Record<PickStatus, JSX.Element> = {
+  selected: <CheckCircleOutlined />,
+  backup: <StarOutlined />,
+  rejected: <CloseCircleOutlined />,
+  unmarked: <MinusCircleOutlined />
+}
+
+const FILTER_OPTIONS: Array<{ label: string; value: StatusFilter }> = [
+  { label: '全部', value: 'all' },
+  { label: '未标', value: 'unmarked' },
+  { label: '选中', value: 'selected' },
+  { label: '备选', value: 'backup' },
+  { label: '淘汰', value: 'rejected' }
+]
+
+/** 最近一次成功提示的时间：单张打标时按 1.2s 节流，批量 / 备注保存强制提示。 */
+const TOAST_INTERVAL = 1200
+
+/** 当前生效状态：终选优先，其次本地轨，都没有时视为未标。 */
+function statusOf(file: ProjectFile): PickStatus {
+  return file.picks?.effective?.status ?? file.picks?.local?.status ?? 'unmarked'
+}
+
+/** 本地备注：与客户备注分开，优先读本地轨 note，旧数据回退到 pickNote。 */
+function localNoteOf(file: ProjectFile): string {
+  return file.picks?.local?.note ?? file.pickNote ?? ''
+}
+
+/**
+ * 本地乐观更新一张照片的选片三轨（不重新拉取整个项目）。
+ * 后端语义：写本地轨；没有客户轨时同步写终选。有客户轨时终选由裁决策略决定，
+ * 这里保持终选不变，仅记录本地意见，避免前端显示与服务端裁决不一致。
+ */
+function withLocalPick(file: ProjectFile, status: PickStatus, note?: string): ProjectFile {
+  const now = Date.now()
+  // 批量改状态时调用方不传 note：保留原有本地备注，只有显式传入字符串时才覆盖 / 清空。
+  const trimmed = (note === undefined ? localNoteOf(file) : note).trim()
+  const local: PickEntry = { status, note: trimmed || undefined, updatedAt: now }
+  const picks = { ...(file.picks ?? {}) }
+  picks.local = local
+  if (!picks.client) {
+    picks.effective = { ...local, source: 'local', decidedAt: now }
+  }
+  return { ...file, picks, pickNote: trimmed || undefined }
+}
+
+/** EXIF 展示用的四种参数。 */
+function exifItems(file: ProjectFile): Array<{ label: string; value: string }> {
+  const exif = file.exif
+  return [
+    { label: '快门', value: exif?.shutter ? `${exif.shutter}s` : '—' },
+    { label: '光圈', value: typeof exif?.aperture === 'number' ? `f/${exif.aperture}` : '—' },
+    { label: 'ISO', value: typeof exif?.iso === 'number' ? String(exif.iso) : '—' },
+    {
+      label: '焦段',
+      value: typeof exif?.focalLength === 'number' ? `${exif.focalLength}mm` : '—'
+    }
+  ]
+}
+
+/** 键盘四态映射（数字键）。 */
+const KEY_STATUS: Record<string, PickStatus> = {
+  '1': 'selected',
+  '2': 'backup',
+  '3': 'rejected',
+  '0': 'unmarked'
+}
+
+// ---------------------------------------------------------------------
+// 缩略图卡片（memo：缩略图逐张到达时只重绘拿到图的那张）
+// ---------------------------------------------------------------------
+
+interface PickCardProps {
+  file: ProjectFile
+  index: number
+  active: boolean
+  checked: boolean
+  thumb?: string
+  onActivate: (fileId: string) => void
+  onToggleCheck: (fileId: string) => void
+  onZoom: (fileId: string) => void
+}
+
+const PickCard = memo(function PickCard({
+  file,
+  index,
+  active,
+  checked,
+  thumb,
+  onActivate,
+  onToggleCheck,
+  onZoom
+}: PickCardProps): JSX.Element {
+  const status = statusOf(file)
+  const meta = STATUS_META[status]
+  return (
+    <div
+      data-picker-file-id={file.id}
+      className={`pick-card${active ? ' is-active' : ''}`}
+      style={{ borderTopColor: meta.color }}
+      onClick={() => onActivate(file.id)}
+      onDoubleClick={(event) => {
+        event.preventDefault()
+        onZoom(file.id)
+      }}
+    >
+      <div className="pick-card-thumb">
+        {thumb ? (
+          <img src={thumb} alt={file.name} draggable={false} loading="lazy" />
+        ) : (
+          <div className="pick-card-thumb-empty">
+            <PictureOutlined />
+          </div>
+        )}
+        <span
+          className="pick-card-check"
+          onClick={(event) => event.stopPropagation()}
+          onDoubleClick={(event) => event.stopPropagation()}
+        >
+          <Checkbox checked={checked} onChange={() => onToggleCheck(file.id)} />
+        </span>
+        <span className="pick-card-index">{index + 1}</span>
+        <span className="pick-card-badge" style={{ background: meta.color }}>
+          {meta.label}
+        </span>
+      </div>
+      <div className="pick-card-name" title={file.name}>
+        {file.name}
+      </div>
+    </div>
+  )
+})
+
+// ---------------------------------------------------------------------
+// 选片台主组件
+// ---------------------------------------------------------------------
+
+export interface PickerStageProps {
+  /** 可选：不传时回退到全局当前项目，方便菜单注册表统一渲染。 */
+  projectId?: string | null
+}
+
+export default function PickerStage({ projectId: projectIdProp }: PickerStageProps): JSX.Element {
+  const storeProjectId = useAppStore((state) => state.currentProjectId)
+  const projectId = projectIdProp ?? storeProjectId
+
+  const [data, setData] = useState<PickerData | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
+
+  const [sessionId, setSessionId] = useState<string>(ALL_SESSIONS)
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')
+  const [search, setSearch] = useState('')
+  const [visibleCount, setVisibleCount] = useState(PAGE_STEP)
+
+  /** 复选框勾选（批量操作 / 对比用），与「选中」选片状态是两件事。 */
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
+  const [activeId, setActiveId] = useState<string | null>(null)
+  const [previewOpen, setPreviewOpen] = useState(true)
+  const [zoomOpen, setZoomOpen] = useState(false)
+  const [compareIds, setCompareIds] = useState<string[] | null>(null)
+
+  const [packageOpen, setPackageOpen] = useState(false)
+  const [roundsOpen, setRoundsOpen] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
+  const [importPreview, setImportPreview] = useState<PickImportPreview | null>(null)
+  const [importLoading, setImportLoading] = useState(false)
+
+  const [noteDraft, setNoteDraft] = useState('')
+  const [noteSaving, setNoteSaving] = useState(false)
+
+  /** 缩略图 / 大图缓存与加载状态：key 都是 fileId。 */
+  const [thumbs, setThumbs] = useState<Record<string, string>>({})
+  const [bigImages, setBigImages] = useState<Record<string, string>>({})
+  const [bigPending, setBigPending] = useState<Record<string, boolean>>({})
+  const [bigErrors, setBigErrors] = useState<Record<string, boolean>>({})
+
+  const aliveRef = useRef(true)
+  /** 取数代次：项目切换 / 手动刷新时丢弃过期响应。 */
+  const loadSeqRef = useRef(0)
+  const gridScrollRef = useRef<HTMLDivElement | null>(null)
+  const loadMoreRef = useRef<HTMLDivElement | null>(null)
+  const lastToastRef = useRef(0)
+
+  const thumbQueueRef = useRef<string[]>([])
+  const thumbInflightRef = useRef<Set<string>>(new Set())
+  const thumbCacheRef = useRef<Map<string, string>>(new Map())
+  const thumbRunningRef = useRef(0)
+
+  const bigCacheRef = useRef<Map<string, string>>(new Map())
+  const bigInflightRef = useRef<Set<string>>(new Set())
+
+  useEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+    }
+  }, [])
+
+  // 切换项目：清空上一次的项目数据与图片缓存，避免短暂串图。
+  useEffect(() => {
+    setData(null)
+    setLoading(true)
+    setLoadError(null)
+    setSessionId(ALL_SESSIONS)
+    setStatusFilter('all')
+    setSearch('')
+    setVisibleCount(PAGE_STEP)
+    setCheckedIds(new Set())
+    setActiveId(null)
+    setNoteDraft('')
+    setThumbs({})
+    setBigImages({})
+    setBigPending({})
+    setBigErrors({})
+    thumbCacheRef.current.clear()
+    bigCacheRef.current.clear()
+    thumbQueueRef.current = []
+    thumbInflightRef.current.clear()
+    bigInflightRef.current.clear()
+  }, [projectId])
+
+  const loadData = useCallback(
+    async (silent = false): Promise<void> => {
+      if (!projectId) return
+      const seq = loadSeqRef.current + 1
+      loadSeqRef.current = seq
+      if (!silent) {
+        setLoading(true)
+        setLoadError(null)
+      }
+      try {
+        const result = await api.picker.data(projectId)
+        if (!aliveRef.current || seq !== loadSeqRef.current) return
+        if (result.ok && result.data) {
+          setData(result.data)
+          setLoadError(null)
+        } else {
+          const error = result.error || '加载选片数据失败'
+          setLoadError(error)
+          message.error(error)
+        }
+      } catch (error) {
+        if (!aliveRef.current || seq !== loadSeqRef.current) return
+        const text = error instanceof Error ? error.message : '加载选片数据失败'
+        setLoadError(text)
+        message.error(text)
+      } finally {
+        if (aliveRef.current && seq === loadSeqRef.current) setLoading(false)
+      }
+    },
+    [projectId]
+  )
+
+  useEffect(() => {
+    void loadData()
+  }, [loadData])
+
+  // -------------------------------------------------------------------
+  // 缩略图按需加载：可见批次入队，队列并发 4，卸载后丢弃结果
+  // -------------------------------------------------------------------
+  const pumpThumbQueue = useCallback((): void => {
+    const pump = (): void => {
+      while (
+        aliveRef.current &&
+        thumbRunningRef.current < THUMB_CONCURRENCY &&
+        thumbQueueRef.current.length > 0
+      ) {
+        const fileId = thumbQueueRef.current.shift()
+        if (!fileId) return
+        thumbRunningRef.current += 1
+        void api.files
+          .thumbSmall(fileId, THUMB_SIZE)
+          .then((result) => {
+            if (!aliveRef.current) return
+            if (result.ok && result.data && result.data.dataUrl) {
+              const url = result.data.dataUrl
+              thumbCacheRef.current.set(fileId, url)
+              setThumbs((previous) => (previous[fileId] ? previous : { ...previous, [fileId]: url }))
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            thumbRunningRef.current -= 1
+            thumbInflightRef.current.delete(fileId)
+            if (aliveRef.current) pump()
+          })
+      }
+    }
+    pump()
+  }, [])
+
+  const requestThumb = useCallback(
+    (fileId: string): void => {
+      if (thumbCacheRef.current.has(fileId) || thumbInflightRef.current.has(fileId)) return
+      thumbInflightRef.current.add(fileId)
+      thumbQueueRef.current.push(fileId)
+      pumpThumbQueue()
+    },
+    [pumpThumbQueue]
+  )
+
+  const loadBigImage = useCallback(async (fileId: string): Promise<void> => {
+    if (bigCacheRef.current.has(fileId) || bigInflightRef.current.has(fileId)) return
+    bigInflightRef.current.add(fileId)
+    setBigPending((previous) => ({ ...previous, [fileId]: true }))
+    setBigErrors((previous) => {
+      if (!previous[fileId]) return previous
+      const next = { ...previous }
+      delete next[fileId]
+      return next
+    })
+    try {
+      const result = await api.files.thumbDataUrl(fileId)
+      if (!aliveRef.current) return
+      if (result.ok && result.data && result.data.dataUrl) {
+        const url = result.data.dataUrl
+        bigCacheRef.current.set(fileId, url)
+        setBigImages((previous) => ({ ...previous, [fileId]: url }))
+      } else {
+        setBigErrors((previous) => ({ ...previous, [fileId]: true }))
+      }
+    } catch {
+      if (aliveRef.current) setBigErrors((previous) => ({ ...previous, [fileId]: true }))
+    } finally {
+      bigInflightRef.current.delete(fileId)
+      if (aliveRef.current) {
+        setBigPending((previous) => {
+          const next = { ...previous }
+          delete next[fileId]
+          return next
+        })
+      }
+    }
+  }, [])
+
+  // -------------------------------------------------------------------
+  // 派生数据：场次计数 / 筛选结果 / 额度
+  // -------------------------------------------------------------------
+  const files = data?.files ?? []
+  const sessions = data?.sessions ?? []
+  const config = data?.config ?? {}
+
+  const sessionCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const file of files) {
+      if (!file.sessionId) continue
+      counts.set(file.sessionId, (counts.get(file.sessionId) ?? 0) + 1)
+    }
+    return counts
+  }, [files])
+
+  const sessionOptions = useMemo(
+    () => [
+      { label: '全部场次', value: ALL_SESSIONS },
+      ...sessions.map((session) => ({
+        label: `${session.name}（${sessionCounts.get(session.id) ?? 0} 张）`,
+        value: session.id
+      }))
+    ],
+    [sessions, sessionCounts]
+  )
+
+  const filtered = useMemo(() => {
+    const keyword = search.trim().toLowerCase()
+    return files.filter((file) => {
+      if (sessionId !== ALL_SESSIONS && file.sessionId !== sessionId) return false
+      if (statusFilter !== 'all' && statusOf(file) !== statusFilter) return false
+      if (keyword && !file.name.toLowerCase().includes(keyword)) return false
+      return true
+    })
+  }, [files, sessionId, statusFilter, search])
+
+  const visible = useMemo(
+    () => filtered.slice(0, visibleCount),
+    [filtered, visibleCount]
+  )
+
+  const activeFile = useMemo(
+    () => (activeId ? files.find((file) => file.id === activeId) ?? null : null),
+    [files, activeId]
+  )
+  const activeFileId = activeFile?.id ?? null
+
+  const quota = useMemo(() => {
+    const selected = files.filter((file) => statusOf(file) === 'selected').length
+    const included = data?.config?.includedCount ?? 0
+    const extraPrice = data?.config?.extraPrice
+    const extra = included > 0 ? Math.max(0, selected - included) : 0
+    const amount =
+      extra > 0 && typeof extraPrice === 'number' && extraPrice > 0 ? extra * extraPrice : null
+    return { selected, included, extra, extraPrice: extraPrice ?? 0, amount }
+  }, [files, data])
+
+  // 筛选条件变化后回到第一批，避免停留在旧的位置。
+  useEffect(() => {
+    setVisibleCount(PAGE_STEP)
+  }, [sessionId, statusFilter, search])
+
+  // 当前大图不在列表里（重新加载后文件被移除）时清空。
+  useEffect(() => {
+    if (activeId && files.length > 0 && !files.some((file) => file.id === activeId)) {
+      setActiveId(null)
+    }
+  }, [files, activeId])
+
+  // 当前筛选的场次被删改后回到「全部场次」，避免 Select 显示一个不存在的 id。
+  useEffect(() => {
+    if (sessionId === ALL_SESSIONS) return
+    if (!sessions.some((session) => session.id === sessionId)) setSessionId(ALL_SESSIONS)
+  }, [sessions, sessionId])
+
+  // 切换当前照片时同步备注草稿（只在 id 变化时重置，避免保存后覆盖用户正在输入的内容）。
+  useEffect(() => {
+    if (!activeFile) {
+      setNoteDraft('')
+      return
+    }
+    setNoteDraft(localNoteOf(activeFile))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeFileId])
+
+  // 可见批次变化才请求缩略图：首次 60 张，滚到底再追加 60 张。
+  useEffect(() => {
+    for (const file of visible) requestThumb(file.id)
+  }, [visible, requestThumb])
+
+  // 大图按需加载（右侧预览 / 放大 / 对比共用一份缓存）。
+  useEffect(() => {
+    if (!previewOpen || !activeId) return
+    void loadBigImage(activeId)
+  }, [previewOpen, activeId, loadBigImage])
+
+  useEffect(() => {
+    if (!zoomOpen || !activeId) return
+    void loadBigImage(activeId)
+  }, [zoomOpen, activeId, loadBigImage])
+
+  useEffect(() => {
+    if (!compareIds) return
+    for (const fileId of compareIds) void loadBigImage(fileId)
+  }, [compareIds, loadBigImage])
+
+  // 滚动加载哨兵：可见批次变化后重新观察，若哨兵仍在视口内会继续补一批。
+  useEffect(() => {
+    const element = loadMoreRef.current
+    if (!element || !data) return
+    const root = gridScrollRef.current
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return
+        setVisibleCount((previous) => Math.min(filtered.length, previous + PAGE_STEP))
+      },
+      { root, rootMargin: '400px' }
+    )
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [data, filtered.length, visibleCount])
+
+  // 键盘导航 / 打标：焦点在输入框或弹层里时不拦截，避免和表单控件抢按键。
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+      const target = event.target as HTMLElement | null
+      if (target) {
+        const tagName = target.tagName.toLowerCase()
+        if (
+          tagName === 'input' ||
+          tagName === 'textarea' ||
+          tagName === 'select' ||
+          tagName === 'button' ||
+          tagName === 'a' ||
+          target.isContentEditable
+        ) {
+          return
+        }
+        if (target.closest('.ant-select, .ant-picker, .ant-modal, .ant-drawer')) return
+      }
+      if (event.key === 'Escape') {
+        if (zoomOpen) {
+          event.preventDefault()
+          setZoomOpen(false)
+        } else if (compareIds) {
+          event.preventDefault()
+          setCompareIds(null)
+        } else if (previewOpen) {
+          event.preventDefault()
+          setPreviewOpen(false)
+        }
+        return
+      }
+      if (!data) return
+      if (event.key === ' ' || event.code === 'Space') {
+        event.preventDefault()
+        setPreviewOpen((previous) => !previous)
+        return
+      }
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        if (filtered.length === 0) return
+        event.preventDefault()
+        const currentIndex = activeId ? filtered.findIndex((file) => file.id === activeId) : -1
+        const nextIndex =
+          event.key === 'ArrowLeft'
+            ? Math.max(0, currentIndex - 1)
+            : currentIndex < 0
+              ? 0
+              : Math.min(filtered.length - 1, currentIndex + 1)
+        const nextFile = filtered[nextIndex]
+        if (nextFile) {
+          if (nextIndex >= visibleCount) {
+            setVisibleCount(
+              Math.min(filtered.length, Math.ceil((nextIndex + 1) / PAGE_STEP) * PAGE_STEP)
+            )
+          }
+          setActiveId(nextFile.id)
+        }
+        return
+      }
+      const status = KEY_STATUS[event.key]
+      if (status && activeFile) {
+        event.preventDefault()
+        void setSingleStatus(activeFile, status, noteDraft, false)
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+    // setSingleStatus 在下方定义，闭包引用的是最新渲染的函数；依赖列表保持事件监听按需重建。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, filtered, activeId, activeFile, noteDraft, zoomOpen, compareIds, previewOpen, visibleCount])
+
+  const notify = useCallback((text: string, force = false): void => {
+    const now = Date.now()
+    if (!force && now - lastToastRef.current < TOAST_INTERVAL) return
+    lastToastRef.current = now
+    message.success(text)
+  }, [])
+
+  /** 写单张状态：成功后就地更新 files（不重新拉取），额度随之刷新。 */
+  const setSingleStatus = useCallback(
+    async (
+      file: ProjectFile,
+      status: PickStatus,
+      note: string,
+      forceToast: boolean
+    ): Promise<void> => {
+      const trimmed = note.trim()
+      try {
+        const result = await api.picker.setPick(file.id, status, trimmed || undefined)
+        if (!aliveRef.current) return
+        if (!result.ok) {
+          message.error(result.error || '保存选片状态失败')
+          return
+        }
+        setData((previous) =>
+          previous
+            ? {
+                ...previous,
+                files: previous.files.map((item) =>
+                  item.id === file.id ? withLocalPick(item, status, trimmed) : item
+                )
+              }
+            : previous
+        )
+        notify(
+          status === 'unmarked'
+            ? '已清除选片标记'
+            : `已标记为${STATUS_META[status].label}`,
+          forceToast
+        )
+      } catch (error) {
+        if (aliveRef.current) {
+          message.error(error instanceof Error ? error.message : '保存选片状态失败')
+        }
+      }
+    },
+    [notify]
+  )
+
+  const saveNote = useCallback(async (): Promise<void> => {
+    if (!activeFile || noteSaving) return
+    if (noteDraft.trim() === localNoteOf(activeFile).trim()) return
+    setNoteSaving(true)
+    try {
+      const status = activeFile.picks?.local?.status ?? statusOf(activeFile)
+      await setSingleStatus(activeFile, status, noteDraft, true)
+    } finally {
+      if (aliveRef.current) setNoteSaving(false)
+    }
+  }, [activeFile, noteDraft, noteSaving, setSingleStatus])
+
+  const markStatus = useCallback(
+    (status: PickStatus): void => {
+      if (!activeFile) return
+      void setSingleStatus(activeFile, status, noteDraft, false)
+    },
+    [activeFile, noteDraft, setSingleStatus]
+  )
+
+  const toggleChecked = useCallback((fileId: string): void => {
+    setCheckedIds((previous) => {
+      const next = new Set(previous)
+      if (next.has(fileId)) next.delete(fileId)
+      else next.add(fileId)
+      return next
+    })
+  }, [])
+
+  const openZoom = useCallback((fileId: string): void => {
+    setActiveId(fileId)
+    setZoomOpen(true)
+  }, [])
+
+  const selectAllFiltered = useCallback((): void => {
+    setCheckedIds(new Set(filtered.map((file) => file.id)))
+  }, [filtered])
+
+  /** 批量写状态：成功后按 id 集合局部更新。 */
+  const applyBulk = useCallback(
+    async (status: PickStatus): Promise<void> => {
+      const ids = [...checkedIds]
+      if (ids.length === 0) return
+      try {
+        const result = await api.picker.bulkPick(ids, status)
+        if (!aliveRef.current) return
+        if (!result.ok) {
+          message.error(result.error || '批量标记失败')
+          return
+        }
+        const idSet = new Set(ids)
+        setData((previous) =>
+          previous
+            ? {
+                ...previous,
+                files: previous.files.map((file) =>
+                  idSet.has(file.id) ? withLocalPick(file, status) : file
+                )
+              }
+            : previous
+        )
+        notify(
+          `已批量标记 ${result.data ?? ids.length} 张为${STATUS_META[status].label}`,
+          true
+        )
+      } catch (error) {
+        if (aliveRef.current) {
+          message.error(error instanceof Error ? error.message : '批量标记失败')
+        }
+      }
+    },
+    [checkedIds, notify]
+  )
+
+  const startImport = useCallback(async (): Promise<void> => {
+    if (importLoading) return
+    setImportLoading(true)
+    try {
+      const picked = await api.picker.chooseImport()
+      if (!aliveRef.current) return
+      if (!picked.ok) {
+        message.error(picked.error || '选择回传文件失败')
+        return
+      }
+      if (!picked.data) return
+      const preview = await api.picker.importPreview(picked.data)
+      if (!aliveRef.current) return
+      if (!preview.ok || !preview.data) {
+        message.error(preview.error || '解析选片回传失败')
+        return
+      }
+      setImportPreview(preview.data)
+      setImportOpen(true)
+    } catch (error) {
+      if (aliveRef.current) {
+        message.error(error instanceof Error ? error.message : '解析选片回传失败')
+      }
+    } finally {
+      if (aliveRef.current) setImportLoading(false)
+    }
+  }, [importLoading])
+
+  const refreshRounds = useCallback(async (): Promise<void> => {
+    if (!projectId) return
+    try {
+      const result = await api.picker.rounds(projectId)
+      if (!aliveRef.current) return
+      if (result.ok && result.data) {
+        const rounds = result.data
+        setData((previous) => (previous ? { ...previous, rounds } : previous))
+      }
+    } catch {
+      // 批次记录刷新失败不影响选片包主流程，静默处理。
+    }
+  }, [projectId])
+
+  const stepActive = useCallback(
+    (offset: number): void => {
+      if (filtered.length === 0) return
+      const currentIndex = activeId ? filtered.findIndex((file) => file.id === activeId) : -1
+      const nextIndex =
+        currentIndex < 0
+          ? 0
+          : Math.max(0, Math.min(filtered.length - 1, currentIndex + offset))
+      const nextFile = filtered[nextIndex]
+      if (!nextFile) return
+      if (nextIndex >= visibleCount) {
+        setVisibleCount(
+          Math.min(filtered.length, Math.ceil((nextIndex + 1) / PAGE_STEP) * PAGE_STEP)
+        )
+      }
+      setActiveId(nextFile.id)
+    },
+    [activeId, filtered, visibleCount]
+  )
+
+  if (!projectId) {
+    return <Empty style={{ marginTop: 80 }} description="请先在顶部选择项目" />
+  }
+
+  const localStatus = activeFile
+    ? activeFile.picks?.local?.status ?? statusOf(activeFile)
+    : 'unmarked'
+  const activeExif = activeFile ? exifItems(activeFile) : []
+  const activeBig = activeFile ? bigImages[activeFile.id] : undefined
+  const activeBigPending = activeFile ? Boolean(bigPending[activeFile.id]) : false
+  const activeBigError = activeFile ? Boolean(bigErrors[activeFile.id]) : false
+  const compareFiles = (compareIds ?? [])
+    .map((fileId) => files.find((file) => file.id === fileId))
+    .filter((file): file is ProjectFile => Boolean(file))
+  const showAmount = quota.amount !== null
+
+  return (
+    <div className="picker-stage">
+      <Card className="picker-toolbar" size="small" styles={{ body: { padding: 12 } }}>
+        <div className="picker-toolbar-main">
+          <Space wrap size={8} className="picker-toolbar-left">
+            <Select<string>
+              className="picker-session-select"
+              value={sessionId}
+              options={sessionOptions}
+              onChange={(value) => setSessionId(value)}
+              showSearch
+              optionFilterProp="label"
+            />
+            <Segmented
+              value={statusFilter}
+              options={FILTER_OPTIONS}
+              onChange={(value) => setStatusFilter(value as StatusFilter)}
+            />
+            <Input
+              allowClear
+              prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
+              placeholder="搜索文件名"
+              style={{ width: 190 }}
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+            />
+            <Text type="secondary" className="picker-count">
+              共 {filtered.length} 张
+            </Text>
+          </Space>
+
+          <Space wrap size={8} className="picker-toolbar-right">
+            <div className={`picker-quota${quota.extra > 0 ? ' is-over' : ''}`}>
+              <span>
+                已选 <b>{quota.selected}</b> / 含 {quota.included} 张
+              </span>
+              {quota.extra > 0 && (
+                <span className="picker-quota-extra">
+                  超出 {quota.extra} 张
+                  {showAmount ? ` × ¥${quota.extraPrice} = ¥${quota.amount}` : ''}
+                </span>
+              )}
+            </div>
+            <Button type="primary" icon={<ExportOutlined />} onClick={() => setPackageOpen(true)}>
+              导出选片包
+            </Button>
+            <Button
+              icon={<ImportOutlined />}
+              loading={importLoading}
+              onClick={() => void startImport()}
+            >
+              导入回传
+            </Button>
+            <Button icon={<HistoryOutlined />} onClick={() => setRoundsOpen(true)}>
+              批次记录
+            </Button>
+            <Tooltip title={previewOpen ? '收起大图（空格）' : '展开大图（空格）'}>
+              <Button
+                aria-label="切换大图预览"
+                icon={previewOpen ? <EyeInvisibleOutlined /> : <EyeOutlined />}
+                onClick={() => setPreviewOpen((previous) => !previous)}
+              />
+            </Tooltip>
+            <Tooltip title="刷新选片数据">
+              <Button
+                aria-label="刷新"
+                icon={<ReloadOutlined />}
+                loading={loading}
+                onClick={() => void loadData()}
+              />
+            </Tooltip>
+          </Space>
+        </div>
+
+        <div className="picker-bulkbar">
+          <Text type="secondary">已勾选 {checkedIds.size} 张</Text>
+          <Button size="small" disabled={filtered.length === 0} onClick={selectAllFiltered}>
+            全选当前筛选
+          </Button>
+          <Button
+            size="small"
+            disabled={checkedIds.size === 0}
+            onClick={() => setCheckedIds(new Set())}
+          >
+            清空选择
+          </Button>
+          <span className="picker-bulk-sep" />
+          {STATUS_ORDER.map((status) => (
+            <Button
+              key={status}
+              size="small"
+              disabled={checkedIds.size === 0}
+              style={{ color: STATUS_META[status].color, borderColor: '#e5e7eb' }}
+              onClick={() => void applyBulk(status)}
+            >
+              批量{STATUS_META[status].label}
+            </Button>
+          ))}
+          <Tooltip
+            title={
+              checkedIds.size < 2 || checkedIds.size > 4
+                ? '勾选 2–4 张后可并排对比'
+                : '并排查看大图'
+            }
+          >
+            <Button
+              size="small"
+              icon={<SwapOutlined />}
+              disabled={checkedIds.size < 2 || checkedIds.size > 4}
+              onClick={() => setCompareIds([...checkedIds])}
+            >
+              对比
+            </Button>
+          </Tooltip>
+        </div>
+      </Card>
+
+      {loadError && !data ? (
+        <Alert
+          type="error"
+          showIcon
+          message="加载选片数据失败"
+          description={loadError}
+          action={
+            <Button size="small" onClick={() => void loadData()}>
+              重试
+            </Button>
+          }
+        />
+      ) : null}
+
+      {loading && !data ? (
+        <Card size="small">
+          <Skeleton active paragraph={{ rows: 8 }} />
+        </Card>
+      ) : (
+        <div className={`picker-body${previewOpen ? '' : ' picker-body-collapsed'}`}>
+          <div className="picker-grid-scroll" ref={gridScrollRef}>
+            {filtered.length === 0 ? (
+              <Empty
+                style={{ marginTop: 56 }}
+                description={
+                  files.length === 0
+                    ? '当前项目还没有照片，请先在文件库扫描项目'
+                    : '没有符合筛选条件的照片'
+                }
+              />
+            ) : (
+              <>
+                <div className="picker-grid">
+                  {visible.map((file, index) => (
+                    <PickCard
+                      key={file.id}
+                      file={file}
+                      index={index}
+                      active={file.id === activeId}
+                      checked={checkedIds.has(file.id)}
+                      thumb={thumbs[file.id]}
+                      onActivate={setActiveId}
+                      onToggleCheck={toggleChecked}
+                      onZoom={openZoom}
+                    />
+                  ))}
+                </div>
+                <div className="picker-loadmore" ref={loadMoreRef}>
+                  {visibleCount < filtered.length ? (
+                    <Button
+                      size="small"
+                      onClick={() =>
+                        setVisibleCount((previous) =>
+                          Math.min(filtered.length, previous + PAGE_STEP)
+                        )
+                      }
+                    >
+                      加载更多（已显示 {visible.length} / {filtered.length}）
+                    </Button>
+                  ) : (
+                    <Text type="secondary">已显示全部 {filtered.length} 张</Text>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+
+          {previewOpen && (
+            <aside className="picker-preview">
+              <div className="picker-preview-head">
+                <Text strong>大图预览</Text>
+                <Button
+                  type="text"
+                  size="small"
+                  aria-label="收起大图"
+                  icon={<CloseOutlined />}
+                  onClick={() => setPreviewOpen(false)}
+                />
+              </div>
+              {activeFile ? (
+                <div className="picker-preview-body">
+                  <div
+                    className="picker-preview-image"
+                    title="双击查看大图"
+                    onDoubleClick={() => setZoomOpen(true)}
+                  >
+                    {activeBig ? (
+                      <img src={activeBig} alt={activeFile.name} draggable={false} />
+                    ) : activeBigError ? (
+                      <div className="picker-image-fallback">大图加载失败</div>
+                    ) : (
+                      <Spin spinning={activeBigPending} tip="加载大图…">
+                        <span className="picker-image-placeholder" />
+                      </Spin>
+                    )}
+                  </div>
+
+                  <div className="picker-preview-title">
+                    <Text strong ellipsis={{ tooltip: activeFile.name }}>
+                      {activeFile.name}
+                    </Text>
+                    <Text type="secondary" className="picker-preview-path">
+                      {activeFile.relativePath}
+                    </Text>
+                  </div>
+
+                  <Space wrap size={4}>
+                    <span
+                      className="picker-status-pill"
+                      style={{ background: STATUS_META[statusOf(activeFile)].color }}
+                    >
+                      终选 · {STATUS_META[statusOf(activeFile)].label}
+                    </span>
+                    {activeFile.picks?.local && (
+                      <Tag style={{ marginInlineEnd: 0 }}>
+                        本地 · {STATUS_META[activeFile.picks.local.status].label}
+                      </Tag>
+                    )}
+                    {activeFile.picks?.client && (
+                      <Tag color="gold" style={{ marginInlineEnd: 0 }}>
+                        客户 · {STATUS_META[activeFile.picks.client.status].label}
+                      </Tag>
+                    )}
+                  </Space>
+
+                  {activeFile.picks?.client && (
+                    <Text type="secondary" className="picker-track-hint">
+                      本地修改只写入本地轨；终选仍按项目裁决策略，可在「批次记录」中撤销或重新导入。
+                    </Text>
+                  )}
+
+                  <div className="picker-exif">
+                    {activeExif.map((item) => (
+                      <span key={item.label} title={`${item.label}：${item.value}`}>
+                        {item.label} {item.value}
+                      </span>
+                    ))}
+                  </div>
+
+                  <Input.TextArea
+                    rows={3}
+                    maxLength={500}
+                    showCount
+                    placeholder="本地备注（失焦自动保存）"
+                    value={noteDraft}
+                    onChange={(event) => setNoteDraft(event.target.value)}
+                    onBlur={() => void saveNote()}
+                  />
+                  <Space size={8}>
+                    <Button
+                      size="small"
+                      icon={<SaveOutlined />}
+                      loading={noteSaving}
+                      onClick={() => void saveNote()}
+                    >
+                      保存备注
+                    </Button>
+                    <Text type="secondary" className="picker-key-hint">
+                      快捷键：1 选中 / 2 备选 / 3 淘汰 / 0 未标
+                    </Text>
+                  </Space>
+
+                  <div className="picker-status-actions">
+                    {STATUS_ORDER.map((status) => {
+                      const current = localStatus === status
+                      const meta = STATUS_META[status]
+                      return (
+                        <Button
+                          key={status}
+                          size="small"
+                          icon={STATUS_ICONS[status]}
+                          style={{
+                            color: current ? '#ffffff' : meta.color,
+                            background: current ? meta.color : '#ffffff',
+                            borderColor: current ? meta.color : '#e5e7eb'
+                          }}
+                          onClick={() => markStatus(status)}
+                        >
+                          {meta.label}
+                          <span className="picker-status-key">
+                            {status === 'selected'
+                              ? '1'
+                              : status === 'backup'
+                                ? '2'
+                                : status === 'rejected'
+                                  ? '3'
+                                  : '0'}
+                          </span>
+                        </Button>
+                      )
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="picker-preview-empty">
+                  <Empty
+                    image={Empty.PRESENTED_IMAGE_SIMPLE}
+                    description="点击照片查看大图与 EXIF"
+                  />
+                </div>
+              )}
+            </aside>
+          )}
+        </div>
+      )}
+
+      <Modal
+        open={zoomOpen}
+        title={activeFile?.name ?? '大图预览'}
+        width="min(1200px, 94vw)"
+        footer={null}
+        onCancel={() => setZoomOpen(false)}
+        destroyOnHidden
+      >
+        <div className="picker-zoom-body">
+          {activeBig ? (
+            <img className="picker-zoom-img" src={activeBig} alt={activeFile?.name ?? ''} />
+          ) : activeBigError ? (
+            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="大图加载失败" />
+          ) : (
+            <Spin tip="正在加载大图…">
+              <span className="picker-zoom-placeholder" />
+            </Spin>
+          )}
+        </div>
+        <div className="picker-zoom-actions">
+          <Button icon={<LeftOutlined />} onClick={() => stepActive(-1)}>
+            上一张
+          </Button>
+          <Text type="secondary">
+            {activeFile ? `${activeFile.name} · ${STATUS_META[statusOf(activeFile)].label}` : ''}
+          </Text>
+          <Button icon={<RightOutlined />} onClick={() => stepActive(1)}>
+            下一张
+          </Button>
+        </div>
+      </Modal>
+
+      <Modal
+        open={compareIds !== null}
+        title={`并排对比${compareFiles.length > 0 ? `（${compareFiles.length} 张）` : ''}`}
+        width="min(1400px, 96vw)"
+        footer={
+          <Space>
+            <Button onClick={() => setCompareIds(null)}>关闭</Button>
+          </Space>
+        }
+        onCancel={() => setCompareIds(null)}
+        destroyOnHidden
+      >
+        <div className="picker-compare">
+          {compareFiles.map((file) => {
+            const big = bigImages[file.id]
+            const failed = Boolean(bigErrors[file.id])
+            return (
+              <div className="picker-compare-item" key={file.id}>
+                <div className="picker-compare-image">
+                  {big ? (
+                    <img src={big} alt={file.name} draggable={false} />
+                  ) : failed ? (
+                    <div className="picker-image-fallback">加载失败</div>
+                  ) : (
+                    <Spin />
+                  )}
+                </div>
+                <div className="picker-compare-meta">
+                  <Text strong ellipsis={{ tooltip: file.name }}>
+                    {file.name}
+                  </Text>
+                  <span
+                    className="picker-status-pill"
+                    style={{ background: STATUS_META[statusOf(file)].color }}
+                  >
+                    {STATUS_META[statusOf(file)].label}
+                  </span>
+                </div>
+                {file.exif && (
+                  <Text type="secondary" className="picker-compare-exif">
+                    {file.exif.shutter ? `${file.exif.shutter}s` : '—'} ·{' '}
+                    {typeof file.exif.aperture === 'number' ? `f/${file.exif.aperture}` : '—'} ·
+                    ISO {typeof file.exif.iso === 'number' ? file.exif.iso : '—'} ·{' '}
+                    {typeof file.exif.focalLength === 'number'
+                      ? `${file.exif.focalLength}mm`
+                      : '—'}
+                  </Text>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      </Modal>
+
+      <PickPackageDialog
+        open={packageOpen}
+        projectId={projectId}
+        sessionId={sessionId === ALL_SESSIONS ? undefined : sessionId}
+        fileIds={checkedIds.size > 0 ? [...checkedIds] : undefined}
+        config={config}
+        onClose={() => setPackageOpen(false)}
+        onExported={() => {
+          void refreshRounds()
+        }}
+      />
+
+      <ImportPreviewDialog
+        open={importOpen}
+        preview={importPreview}
+        onClose={() => {
+          setImportOpen(false)
+          setImportPreview(null)
+        }}
+        onApplied={() => {
+          void loadData(true)
+        }}
+        defaultStrategy={data?.verdictPolicy}
+      />
+
+      <PickRoundDrawer
+        open={roundsOpen}
+        projectId={projectId}
+        onClose={() => setRoundsOpen(false)}
+        onChanged={() => {
+          void loadData(true)
+        }}
+      />
+    </div>
+  )
+}

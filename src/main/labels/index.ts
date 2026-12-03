@@ -1,17 +1,16 @@
-// 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
+// 2026-12-03 · 1.0.0 标注保护与 isFinal 重算改走语义角色，支持摄影行业。
 import { handleIpc } from '@/util/ipc'
 import { nanoid } from 'nanoid'
 import { CH, type Label } from '@shared/types'
-import { store, DEFAULT_LABELS, FINAL_LABEL_NAME } from '@/store'
-
-/** 内置「印刷交付」标注名称：一键导出前必须全部为 CMYK。 */
-const PRINT_DELIVERY_LABEL_NAME = '印刷交付'
+import { store, DEFAULT_LABELS } from '@/store'
+import { protectedLabelNames, recomputeAllFinalFlags } from '@/industry/roles'
 
 /**
  * 受保护的内置标注：承担业务判定（定稿导出 / 印刷交付色彩检查），
  * 既不允许改名也不允许删除，否则判定会静默失效。
+ * 1.0.0 起改为「所有行业 final / printDelivery 角色标注名的并集」。
  */
-const PROTECTED_LABEL_NAMES = new Set<string>([FINAL_LABEL_NAME, PRINT_DELIVERY_LABEL_NAME])
+const PROTECTED_LABEL_NAMES = protectedLabelNames()
 
 /** 按 order 升序返回标注列表。 */
 function sortedLabels(): Label[] {
@@ -19,15 +18,11 @@ function sortedLabels(): Label[] {
 }
 
 /**
- * 重算所有文件的 isFinal：labelIds 中是否包含 name 为「定稿」的标注 id。
+ * 重算所有文件的 isFinal：按各自项目行业的 final 角色标注判定。
  * 供各 handler 复用。
  */
 function recomputeIsFinal(): void {
-  for (const f of store.data.files) {
-    f.isFinal = f.labelIds.some(
-      (id) => store.data.labels.find((l) => l.id === id)?.name === FINAL_LABEL_NAME
-    )
-  }
+  recomputeAllFinalFlags()
 }
 
 export function registerLabelsIpc(): void {

@@ -24,6 +24,8 @@ import {
   type AiParseResult
 } from '@shared/types'
 import { store } from '@/store'
+import { roleLabelName } from '@shared/industry'
+import { projectIndustry, roleLabelIds } from '@/industry/roles'
 import { approvedSnapshot, hasFinalLabel, versionSnapshotPath } from '@/files/approvedVersion'
 import { sha256File } from '@/util/fileDigest'
 import { confirmExport } from '@/util/exportConfirmation'
@@ -37,10 +39,10 @@ import {
 } from '@/util/security'
 
 /**
- * 内置「印刷交付」标注名称：待导出集合里只要包含带该标注的文件，
+ * 印刷交付语义角色：待导出集合里只要包含带该角色标注的文件，
  * 就必须全部为 CMYK 色彩模式（与本次导出范围无关）。
+ * 品牌版绑定「印刷交付」，摄影版绑定「待交付」，由行业 profile 决定。
  */
-const PRINT_DELIVERY_LABEL_NAME = '印刷交付'
 
 /** 最近一次由主进程目录对话框选中的导出位置；导出到项目根以外的路径只接受它。 */
 let dialogPickedTargetDir: string | null = null
@@ -212,10 +214,11 @@ function resolveExportFiles(options: ExportOptions): {
     return { scope, files, scopeLabel: `标注「${label.name}」` }
   }
 
-  // final：项目内带「定稿」标注的文件
+  // final：项目内带当前行业 final 角色标注的文件
   const finalFiles = projectFiles.filter(hasFinalLabel)
-  if (finalFiles.length === 0) throw new Error('该项目没有标注为「定稿」的文件')
-  return { scope: 'final', files: finalFiles, scopeLabel: '定稿文件' }
+  const finalName = roleLabelName('final', projectIndustry(options.projectId)) ?? '定稿'
+  if (finalFiles.length === 0) throw new Error(`该项目没有标注为「${finalName}」的文件`)
+  return { scope: 'final', files: finalFiles, scopeLabel: `${finalName}文件` }
 }
 
 /**
@@ -243,7 +246,7 @@ function defaultExportFolderName(
     )
     if (group?.name) return safeTargetName(group.name)
   } else if (scope === 'final') {
-    return '定稿'
+    return safeTargetName(roleLabelName('final', projectIndustry(project.id)) ?? '定稿')
   } else if (scope === 'all') {
     return '全部文件'
   } else if (scope === 'selected') {
@@ -298,9 +301,7 @@ async function runExport(options: ExportOptions, window: BrowserWindow): Promise
   if (dirError) throw new Error(dirError)
 
   const projectRoot = project.rootPath
-  const printLabelIds = new Set(
-    store.data.labels.filter((label) => label.name === PRINT_DELIVERY_LABEL_NAME).map((label) => label.id)
-  )
+  const printLabelIds = new Set(roleLabelIds('printDelivery', projectIndustry(project.id)))
   const blockedFiles: ExportBlockedFile[] = []
   const needsReview = exportFiles.filter((file) => hasFinalLabel(file) && !file.approvedVersion)
   if (needsReview.length) {

@@ -96,6 +96,8 @@ export function FileActionsDialogs({
   const [renameName, setRenameName] = useState('')
   // 主进程拦下删除时返回的使用方；有值时删除弹窗切成「仍要删除」的二次确认
   const [blockedUsages, setBlockedUsages] = useState<AiLinkUsage[] | null>(null)
+  /** 原片保护：主进程拦下后置 true，弹窗切成「仍要删除」，再次点击以 force 重试。 */
+  const [rawBlocked, setRawBlocked] = useState(false)
 
   // 每次打开新动作时重置草稿
   useEffect(() => {
@@ -106,6 +108,7 @@ export function FileActionsDialogs({
     setVersionNote('')
     setRenameName(request.file.name)
     setBlockedUsages(null)
+    setRawBlocked(false)
   }, [request])
 
   if (!request) return <></>
@@ -177,11 +180,15 @@ export function FileActionsDialogs({
   const deleteUsages: AiLinkUsage[] =
     action === 'delete' ? (blockedUsages ?? usagesOf?.(file.id) ?? []) : []
 
-  /** 打开删除弹窗时就已知道被引用，直接按「仍要删除」走 force。 */
+  /** 打开删除弹窗时就已知道被引用 / 已确认原片，直接按「仍要删除」走 force。 */
   const deleteFile = (): void => {
     void wrap(async () => {
-      const r = await api.files.remove(file.id, deleteUsages.length > 0)
+      const r = await api.files.remove(file.id, deleteUsages.length > 0 || rawBlocked)
       if (!r.ok) {
+        if (r.data?.rawOriginal) {
+          setRawBlocked(true)
+          return
+        }
         const usages = r.data?.usages
         if (usages && usages.length > 0) {
           // 不在弹窗上再叠一层确认：把使用方展开到当前弹窗，按钮切成「仍要删除」
@@ -301,22 +308,29 @@ export function FileActionsDialogs({
       </Modal>
 
       <Modal
-        title={deleteUsages.length > 0 ? '该文件仍被 AI 使用' : '删除文件'}
+        title={
+          rawBlocked ? '原片受保护' : deleteUsages.length > 0 ? '该文件仍被 AI 使用' : '删除文件'
+        }
         open={action === 'delete'}
         onOk={deleteFile}
         onCancel={onClose}
-        okText={deleteUsages.length > 0 ? '仍要删除' : '删除'}
-        cancelText={deleteUsages.length > 0 ? '取消删除' : '取消'}
+        okText={rawBlocked ? '确认删除原片' : deleteUsages.length > 0 ? '仍要删除' : '删除'}
+        cancelText={deleteUsages.length > 0 || rawBlocked ? '取消删除' : '取消'}
         okButtonProps={{ danger: true }}
         confirmLoading={busy}
         maskClosable={!busy}
         destroyOnHidden
-        width={deleteUsages.length > 0 ? 480 : 520}
+        width={deleteUsages.length > 0 || rawBlocked ? 480 : 520}
       >
         <Space direction="vertical" size={8} style={{ width: '100%' }}>
           <Text>
             将把「{file.name}」移入系统回收站（可从回收站还原），并清除它的版本快照、缩略图缓存和汇总文件夹引用。
           </Text>
+          {rawBlocked && (
+            <Text type="danger">
+              这是原片（RAW 或已标记原片）。删除会移走磁盘上的源文件，请确认已备份 / 不再需要它。
+            </Text>
+          )}
           {deleteUsages.length === 0 && (
             <Text type="secondary" style={{ fontSize: 12 }}>
               源文件所在的项目目录：文件被移出后重新扫描也不会再出现在文件库中。

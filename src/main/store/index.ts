@@ -22,9 +22,11 @@ import type {
   Quotation,
   FileGroup,
   AppSettings,
-  ProjectDirectory
+  ProjectDirectory,
+  PickRoundRecord
 } from '@shared/types'
 import type { AccountingData } from '@shared/accounting'
+import { allLabelSeeds } from '@shared/industry'
 import { getConfiguredDataDir } from '@/config'
 import { logError, logPerf } from '@/util/logger'
 
@@ -42,10 +44,19 @@ export interface DBShape {
   settings: AppSettings
   /** 扫描时记录的项目子目录（含空文件夹），供文件库展示。 */
   directories: ProjectDirectory[]
+  /** 摄影：选片批次记录（导出 / 回传 / 导入留痕，支持撤销）。 */
+  pickRounds: PickRoundRecord[]
 }
 
-/** 设置默认值：缩略图自动清理默认 30 天。 */
-export const DEFAULT_SETTINGS: AppSettings = { thumbAutoCleanDays: 30 }
+/** 设置默认值：缩略图自动清理默认 30 天；默认行业 brand；启动检查更新默认开启。 */
+export const DEFAULT_SETTINGS: AppSettings = {
+  thumbAutoCleanDays: 30,
+  defaultIndustry: 'brand',
+  onboardingDone: false,
+  autoCheckUpdates: true,
+  photoQuotaIncluded: 30,
+  photoExtraPrice: 80
+}
 
 const EMPTY: DBShape = {
   projects: [],
@@ -57,7 +68,8 @@ const EMPTY: DBShape = {
   accounting: { customers: [], orders: [] },
   groups: [],
   settings: { ...DEFAULT_SETTINGS },
-  directories: []
+  directories: [],
+  pickRounds: []
 }
 
 /** 深拷贝一个空库，避免多次 init / reload 共享同一份数组。 */
@@ -84,21 +96,16 @@ function normalizeDb(raw: unknown): DBShape {
     },
     groups: arr<FileGroup>(obj.groups),
     settings: { ...DEFAULT_SETTINGS, ...(obj.settings ?? {}) },
-    directories: arr<ProjectDirectory>(obj.directories)
+    directories: arr<ProjectDirectory>(obj.directories),
+    pickRounds: arr<PickRoundRecord>(obj.pickRounds)
   }
 }
 
-export const DEFAULT_LABELS: Omit<Label, 'id'>[] = [
-  { name: '草稿', color: '#8c8c8c', kind: 'system', order: 0, description: '初始草案' },
-  { name: '进行中', color: '#1677ff', kind: 'system', order: 1, description: '正在制作' },
-  { name: '分支稿', color: '#fa8c16', kind: 'system', order: 2, description: '分支方案' },
-  { name: '待评审', color: '#722ed1', kind: 'system', order: 3, description: '等待评审' },
-  { name: '定稿', color: '#52c41a', kind: 'system', order: 4, description: '最终确认稿' },
-  { name: '已废弃', color: '#f5222d', kind: 'system', order: 5, description: '不再使用' },
-  { name: '甲方审稿', color: '#13c2c2', kind: 'system', order: 6, description: '客户/甲方审稿中' },
-  { name: '印刷交付', color: '#fa541c', kind: 'system', order: 7, description: '已确认可印刷交付' },
-  { name: '内部归档', color: '#595959', kind: 'system', order: 8, description: '项目结束内部留档' }
-]
+/**
+ * 内置标注模板：品牌九项 + 摄影七项（按名称并集，品牌九项保持原 order）。
+ * 播种只按名称补齐，绝不覆盖用户已改过的颜色 / 顺序 / 描述。
+ */
+export const DEFAULT_LABELS: Omit<Label, 'id'>[] = allLabelSeeds()
 
 /** 生成不与已有标注冲突的内置标注 id：label-<n>，从 1 开始取第一个空位。 */
 function nextLabelId(usedIds: Set<string>): string {
@@ -109,7 +116,11 @@ function nextLabelId(usedIds: Set<string>): string {
   return id
 }
 
-/** 内置「定稿」标注的名称，用于判定 isFinal 与一键导出。 */
+/**
+ * 内置「定稿」标注名（品牌版）。
+ * @deprecated 1.0.0 起业务判定改走「语义角色」（src/main/industry/roles.ts），
+ * 品牌 / 摄影的 final 标注名可能不同；本常量仅为兼容旧调用保留，新代码不要再用。
+ */
 export const FINAL_LABEL_NAME = '定稿'
 
 /** 保存防抖间隔：连续标注 / 缩略图更新合并成一次落盘，降低主进程同步 I/O。 */

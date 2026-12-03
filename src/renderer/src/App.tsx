@@ -1,4 +1,4 @@
-// 2026-12-01 · 0.29.0 客户对账页使用跨项目布局。
+// 2026-12-03 · 1.0.0 菜单按项目行业拼装，首启向导与启动更新检查接入。
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Layout, Menu, Select, Empty, message } from 'antd'
 import {
@@ -8,22 +8,23 @@ import {
   SettingOutlined
 } from '@ant-design/icons'
 import { useAppStore } from './store/appStore'
-import { featureModules, appBars } from './features/registry'
+import { getFeatureModules, appBars } from './features/registry'
 import AppearanceBackground from './appearance/AppearanceBackground'
 import SettingsDrawer from './features/settings/SettingsDrawer'
 import ExternalFileDrop from './features/files/ExternalFileDrop'
 import InfiniteCanvas from './features/canvas/InfiniteCanvas'
+import FirstRunWizard from './features/onboarding/FirstRunWizard'
+import UpdateChecker from './features/update/UpdateChecker'
 import { contrastTextFor, useAppearanceStore } from './appearance/store'
 import { api } from './api'
 import { DEFAULT_CANVAS_SHORTCUTS, normalizeCanvasShortcuts } from '@shared/canvasShortcuts'
-import { EVT, type ScreenshotResult } from '@shared/types'
+import { canvasEnabledFor, resolveIndustry } from '@shared/industry'
+import { EVT, type AppSettings, type ScreenshotResult } from '@shared/types'
 
 const { Sider, Content } = Layout
 
-/** 左侧菜单只展示功能页，项目管理由顶部栏按钮进入 */
-const menuModules = featureModules.filter((f) => f.key !== 'projects')
-/** 无限画布是沉浸式全屏页：单独放在菜单第一项，进入后隐藏顶栏 / 侧栏 / 属性条。 */
-const canvasMenuItem = { key: 'canvas', title: '无限画布', icon: DeploymentUnitOutlined }
+/** 无限画布是沉浸式全屏页：品牌版放在菜单第一项，摄影版默认不挂载。 */
+const CANVAS_MENU_ITEM = { key: 'canvas', title: '无限画布', icon: DeploymentUnitOutlined }
 
 export default function App(): JSX.Element {
   const {
@@ -36,6 +37,7 @@ export default function App(): JSX.Element {
     setFeature
   } = useAppStore()
   const projects = useAppStore((s) => s.projects)
+  const projectsLoading = useAppStore((s) => s.projectsLoading)
   const refreshProjects = useAppStore((s) => s.refreshProjects)
   const {
     bgImage,
@@ -46,8 +48,31 @@ export default function App(): JSX.Element {
     contentBgColor
   } = useAppearanceStore()
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settings, setSettings] = useState<AppSettings | null>(null)
+  const [onboardingOpen, setOnboardingOpen] = useState(false)
   /** 截图覆盖层确认后的裁剪结果；进入画布后由 InfiniteCanvas 导入。 */
   const [pendingScreenshot, setPendingScreenshot] = useState<ScreenshotResult | null>(null)
+
+  /** 当前项目行业：项目级属性，切项目即切方向。 */
+  const currentIndustry = resolveIndustry(
+    projects.find((project) => project.id === currentProjectId)?.industry
+  )
+  /** 按行业取菜单；切换项目时自动重算。 */
+  const modules = useMemo(() => getFeatureModules(currentIndustry), [currentIndustry])
+  const menuModules = modules.filter((module) => module.key !== 'projects')
+  const canvasEnabled = canvasEnabledFor(currentIndustry)
+  const menuItems = useMemo(
+    () => [
+      ...(canvasEnabled ? [CANVAS_MENU_ITEM] : []),
+      ...menuModules.map((module) => ({
+        key: module.key,
+        title: module.title,
+        icon: module.icon
+      }))
+    ],
+    [canvasEnabled, menuModules]
+  )
+  const ActiveFeature = modules.find((module) => module.key === activeFeature)
 
   // 快捷键保存在主进程设置里：启动时读一次，设置页保存后由 appStore 同步更新。
   useEffect(() => {
@@ -66,19 +91,24 @@ export default function App(): JSX.Element {
   }, [setCanvasShortcuts])
 
   // 全局截图快捷键 / 画布截图按钮确认后，主进程推回裁剪结果：
-  // 有项目就切到画布并交给 InfiniteCanvas 导入；没有项目时截图已在剪贴板里，提示用户先选项目。
+  // 有项目且当前行业挂载画布时切到画布并交给 InfiniteCanvas 导入；
+  // 摄影版默认不挂载画布，截图已在剪贴板里，提示用户即可。
   useEffect(() => {
     return window.api.on(EVT.screenshotResult, (raw) => {
       const payload = raw as ScreenshotResult | null
       if (!payload || typeof payload.dataUrl !== 'string') return
       if (!useAppStore.getState().currentProjectId) {
-        message.warning('截图已复制到剪贴板；请先在顶部选择项目，再进入无限画布')
+        message.warning('截图已复制到剪贴板；请先在顶部选择项目')
+        return
+      }
+      if (!canvasEnabled) {
+        message.info('截图已复制到剪贴板；当前方向未启用无限画布')
         return
       }
       setPendingScreenshot(payload)
       setFeature('canvas')
     })
-  }, [setFeature])
+  }, [setFeature, canvasEnabled])
 
   // 切换项目时丢弃上一个项目未消费的截图，避免导入到错误项目。
   useEffect(() => {
@@ -90,6 +120,37 @@ export default function App(): JSX.Element {
   useEffect(() => {
     void refreshProjects()
   }, [refreshProjects])
+
+  // 设置：首启向导判断 / 默认方向 / 自动更新开关。设置页保存后重新拉取。
+  const reloadSettings = (): void => {
+    void api.settings
+      .get()
+      .then((res) => {
+        if (res.ok && res.data) setSettings(res.data)
+      })
+      .catch(() => undefined)
+  }
+  useEffect(() => {
+    reloadSettings()
+  }, [])
+
+  // 首次启动且还没有项目时弹向导；projectsLoading 期间不弹，避免闪一下。
+  useEffect(() => {
+    if (!settings || projectsLoading) return
+    if (settings.onboardingDone !== true && projects.length === 0) setOnboardingOpen(true)
+  }, [settings, projects.length, projectsLoading])
+
+  // 项目切换导致方向变化时，把当前页纠正到新行业的可用模块：
+  // 摄影版停在「品牌资产 / 无限画布」会显示空白，统一回到文件库。
+  useEffect(() => {
+    if (activeFeature === 'canvas') {
+      if (!canvasEnabled) setFeature(modules[0]?.key ?? 'files')
+      return
+    }
+    if (!modules.some((module) => module.key === activeFeature)) {
+      setFeature(modules[0]?.key ?? 'projects')
+    }
+  }, [activeFeature, canvasEnabled, modules, setFeature])
 
   useEffect(() => {
     const onFocus = (): void => {
@@ -134,11 +195,9 @@ export default function App(): JSX.Element {
     contentRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
-  const ActiveFeature = featureModules.find((f) => f.key === activeFeature)
-
   // 无限画布：纯黑全屏，隐藏顶栏、侧栏、项目属性条和其他所有信息，
   // 只保留画布自己的左侧图标操作栏（由 InfiniteCanvas 内部渲染）。
-  if (activeFeature === 'canvas') {
+  if (activeFeature === 'canvas' && canvasEnabled) {
     return (
       <div style={{ height: '100vh', width: '100vw', background: '#000', overflow: 'hidden' }}>
         <InfiniteCanvas
@@ -258,7 +317,7 @@ export default function App(): JSX.Element {
             mode="inline"
             selectedKeys={[activeFeature]}
             style={{ paddingTop: 8 }}
-            items={[canvasMenuItem, ...menuModules].map((f) => ({
+            items={menuItems.map((f) => ({
               key: f.key,
               label: f.title,
               icon: f.icon ? <f.icon /> : undefined
@@ -291,7 +350,7 @@ export default function App(): JSX.Element {
                 </div>
               ))}
               {ActiveFeature ? (
-                <ActiveFeature.component />
+                <ActiveFeature.component projectId={currentProjectId} />
               ) : (
                 <Empty description="功能模块加载中…" />
               )}
@@ -318,7 +377,30 @@ export default function App(): JSX.Element {
         />
       )}
 
-      <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <SettingsDrawer
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        onReplayOnboarding={() => {
+          setSettingsOpen(false)
+          setOnboardingOpen(true)
+        }}
+        onSettingsSaved={reloadSettings}
+      />
+
+      <FirstRunWizard
+        open={onboardingOpen}
+        onClose={() => setOnboardingOpen(false)}
+        onDone={(industry) => {
+          setSettings((prev) => ({
+            ...(prev ?? { thumbAutoCleanDays: 30 }),
+            defaultIndustry: industry,
+            onboardingDone: true
+          }))
+          void refreshProjects()
+        }}
+      />
+
+      <UpdateChecker />
 
       <ExternalFileDrop projectId={currentProjectId} projectName={currentProjectName} />
     </div>

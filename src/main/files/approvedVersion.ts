@@ -1,14 +1,14 @@
-// 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
+// 2026-12-03 · 1.0.0 定稿判定改走语义角色（品牌「定稿」/ 摄影「已交付」）。
 import { statSync } from 'fs'
 import { join } from 'path'
 import type { FileVersion, ProjectFile } from '@shared/types'
-import { FINAL_LABEL_NAME, store } from '@/store'
+import { store } from '@/store'
+import { hasRoleLabel } from '@/industry/roles'
 import { sha256File } from '@/util/fileDigest'
 import { isPathInside, isProjectRegularFile, isValidFileId } from '@/util/security'
 
-export function hasFinalLabel(file: Pick<ProjectFile, 'labelIds'>): boolean {
-  return store.data.labels.some((label) =>
-    label.name === FINAL_LABEL_NAME && file.labelIds.includes(label.id))
+export function hasFinalLabel(file: Pick<ProjectFile, 'labelIds' | 'projectId'>): boolean {
+  return hasRoleLabel(file, 'final')
 }
 
 export function versionSnapshotPath(file: ProjectFile, version: FileVersion): string | null {

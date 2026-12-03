@@ -1,6 +1,6 @@
 {
   "name": "design-file-manager",
-  "version": "0.32.3",
+  "version": "1.0.0",
   "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "秋栀大宝宝",
@@ -108,7 +108,7 @@
     "dist": "electron-vite build && electron-builder --config.electronDist=node_modules/electron/dist",
     "dist:mac": "electron-vite build && electron-builder --mac --config.electronDist=node_modules/electron/dist",
     "dist:win": "electron-vite build && electron-builder --win nsis --x64 --config.electronDist=node_modules/electron/dist",
-    "test": "node --test tests/regressions.cjs",
+    "test": "node --test tests/regressions.cjs tests/photography.cjs",
     "dist:win:cross": "electron-vite build && node tools/build-windows-cross.cjs"
   },
   "dependencies": {
@@ -121,6 +121,7 @@
     "exceljs": "^4.4.0",
     "fast-xml-parser": "5.12.0",
     "fs-extra": "^11.2.0",
+    "jszip": "^3.10.1",
     "nanoid": "^5.0.7",
     "octokit": "^4.0.2",
     "pdf-lib": "^1.17.1",
@@ -146,5 +147,5 @@
   "engines": {
     "node": ">=22.12.0"
   },
-  "_changeNotice": "2026-12-03: Release 0.32.3 adds the referencing-AI list to the linked image detail drawer."
+  "_changeNotice": "2026-12-03: Release 1.0.0 adds the industry profile layer, photography workflow (sessions, picker, pick packages), and startup update check."
 }

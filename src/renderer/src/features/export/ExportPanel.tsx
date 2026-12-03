@@ -32,6 +32,7 @@ import {
 } from '@ant-design/icons'
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
+import { finalLabelName, finalScopeLabel, printDeliveryLabelName } from '@/utils/industryLabels'
 import type {
   ColorMode,
   ExportBlockedFile,
@@ -139,7 +140,7 @@ export default function ExportPanel(): JSX.Element {
   const defaultFolderName = useMemo(() => {
     if (scope === 'label') return labels.find((l) => l.id === labelId)?.name || '导出文件'
     if (scope === 'group') return groups.find((g) => g.id === groupId)?.name || '导出文件'
-    if (scope === 'final') return '定稿'
+    if (scope === 'final') return finalLabelName()
     if (scope === 'all') return '全部文件'
 
     // scope = selected：逐个求标注交集，全部已选文件都有的标注才算「共同标注」
@@ -308,7 +309,7 @@ export default function ExportPanel(): JSX.Element {
     }
     if (scope === 'selected') return `手动选择 ${selectedIds.length} 个`
     if (scope === 'label') return `标注「${labels.find((l) => l.id === labelId)?.name ?? ''}」`
-    return '定稿文件'
+    return finalScopeLabel()
   }
 
   /** 组装本次导出的 IPC 参数：范围互斥字段只带对应的那个。 */
@@ -556,7 +557,8 @@ export default function ExportPanel(): JSX.Element {
           一键导出会把当前项目里「导出范围」选中的文件，连同其链接图片、字体、版本快照等资源整理到目标目录，并可生成清单表格（xlsx）与压缩包（zip）。
         </Typography.Paragraph>
         <Typography.Text type="secondary">
-          「定稿」判定：文件带有系统标注「定稿」（绿色标签）即视为定稿文件。
+          「{finalLabelName()}」判定：文件带有系统标注「{finalLabelName()}」（绿色标签）即视为
+          {finalLabelName()}文件。
         </Typography.Text>
       </Card>
 
@@ -564,7 +566,7 @@ export default function ExportPanel(): JSX.Element {
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           <Radio.Group value={scope} onChange={(e) => setScope(e.target.value as ExportScope)}>
             <Space direction="vertical" size={4}>
-              <Radio value="final">定稿文件</Radio>
+              <Radio value="final">{finalScopeLabel()}</Radio>
               <Radio value="all">全部文件</Radio>
               <Radio value="group">指定文件夹</Radio>
               <Radio value="label">按标注</Radio>
@@ -618,7 +620,7 @@ export default function ExportPanel(): JSX.Element {
                   }))}
                 />
                 {!labelId && <Text type="warning">请先选择标注</Text>}
-                {labelId && labels.find((l) => l.id === labelId)?.name === '印刷交付' && (
+                {labelId && labels.find((l) => l.id === labelId)?.name === printDeliveryLabelName() && (
                   <Text type="secondary">该标注属于印刷交付：导出前会检查所有文件是否为 CMYK</Text>
                 )}
               </Space>
@@ -637,7 +639,7 @@ export default function ExportPanel(): JSX.Element {
                   清空
                 </Button>
                 <Button size="small" onClick={selectFinalOnly}>
-                  仅选「定稿」
+                  仅选「{finalLabelName()}」
                 </Button>
               </Space>
 
@@ -682,7 +684,7 @@ export default function ExportPanel(): JSX.Element {
                       <Space size={8} wrap>
                         <span style={{ wordBreak: 'break-all' }}>{f.name}</span>
                         <Tag>{extLabel(f.ext)}</Tag>
-                        {f.isFinal && <Tag color="success">定稿</Tag>}
+                        {f.isFinal && <Tag color="success">{finalLabelName()}</Tag>}
                         <Text type="secondary">{formatSize(f.size)}</Text>
                       </Space>
                     </Checkbox>
