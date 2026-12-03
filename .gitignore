@@ -13,3 +13,6 @@ design-fm-location.json
 __pycache__/
 *.pyc
 .gh-token
+
+# Office 打开文件时生成的锁文件
+~$*
