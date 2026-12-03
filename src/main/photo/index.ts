@@ -17,6 +17,7 @@ import { computePhotoMetrics } from '@/media/phash'
 import { logError } from '@/util/logger'
 import { resolveProjectFile } from '@/util/security'
 import { rebuildSessions } from './sessions'
+import { collapsePhotoPairs } from './pairs'
 
 /** photo:analyze 结果。 */
 export interface PhotoAnalyzeResult {
@@ -191,8 +192,9 @@ function cameraName(make: string | undefined, model: string | undefined): string
 
 /** 计算项目拍摄参数统计；没有 EXIF 的文件计入 total，但不进任何桶。 */
 export function computePhotoStats(projectId: string): PhotoStats {
-  const files = store.data.files.filter(
-    (file) => file.projectId === projectId && isPhotoFile(file)
+  // RAW + 同名 JPG 是同一张照片，统计只算一次（与文件库 / 选片台展示一致）。
+  const files = collapsePhotoPairs(
+    store.data.files.filter((file) => file.projectId === projectId && isPhotoFile(file))
   )
   const byFocal = new Map<string, number>()
   const byAperture = new Map<string, number>()

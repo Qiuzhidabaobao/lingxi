@@ -40,6 +40,7 @@ import {
 import { sha256File } from '@/util/fileDigest'
 import { encodeJpeg } from '@/media/encode'
 import { lookupFileLinkUsage, registerAiLinkIpc } from '@/ai/links'
+import { collapsePhotoPairs } from '@/photo/pairs'
 import { approvedSnapshot, hasFinalLabel, versionSnapshotPath } from './approvedVersion'
 import { registerCopyExternalIpc } from './copyExternal'
 
@@ -282,6 +283,9 @@ export function registerFilesIpc(): void {
           const q = search.toLowerCase()
           list = list.filter((f) => f.name.toLowerCase().includes(q))
         }
+        // 摄影项目：同目录同名 RAW + JPG 只显示一次（以 JPG 作代表，附带 RAW id）。
+        // 先做分类 / 标注 / 搜索过滤，避免把带标注的 RAW 也一起隐藏掉。
+        if (projectIndustry(projectId) === 'photo') list = collapsePhotoPairs(list)
         list.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
         return { ok: true, data: list }
       } catch (e) {
