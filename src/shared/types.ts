@@ -148,6 +148,13 @@ export interface ThumbResult {
   unsupported?: boolean
 }
 
+/** 选片台全屏预览：按长边生成的 JPEG data URL（已剥离 EXIF）。 */
+export interface PhotoPreviewResult {
+  dataUrl: string
+  width: number
+  height: number
+}
+
 // ---------------- 文件版本 ----------------
 /** 原位置复制的两种模式：增加版本号 / 增加分支。 */
 export type FileCopyMode = 'version' | 'branch'
@@ -1153,6 +1160,8 @@ export const CH = {
   fileImportExternal: 'files:importExternal',
   fileThumbDataUrl: 'files:thumbDataUrl',
   fileThumbSmall: 'files:thumbSmall',
+  /** 选片台全屏预览：按长边 2000 生成 JPEG（支持 RAW 内嵌预览，剥离 EXIF）。 */
+  filePreview: 'files:previewDataUrl',
   imageThumb: 'files:imageThumb',
   // AI 解析
   aiParse: 'ai:parse',
