@@ -74,6 +74,8 @@ interface FileActionsDialogsProps {
   onChanged: () => void
   /** 删除成功后把文件从列表移除。 */
   onRemoved: (fileId: string) => void
+  /** 查询某个文件正被哪些 AI 引用（链接索引）；索引未就绪时返回空数组即可。 */
+  usagesOf?: (fileId: string) => AiLinkUsage[]
 }
 
 /** 集中渲染右键菜单用到的弹窗（同一时间只会打开一个）。 */
@@ -83,7 +85,8 @@ export function FileActionsDialogs({
   categoryOptions,
   onClose,
   onChanged,
-  onRemoved
+  onRemoved,
+  usagesOf
 }: FileActionsDialogsProps): JSX.Element {
   const { message } = AntdApp.useApp()
   const [busy, setBusy] = useState(false)
@@ -91,6 +94,8 @@ export function FileActionsDialogs({
   const [categoryDraft, setCategoryDraft] = useState<string[]>([])
   const [versionNote, setVersionNote] = useState('')
   const [renameName, setRenameName] = useState('')
+  // 主进程拦下删除时返回的使用方；有值时删除弹窗切成「仍要删除」的二次确认
+  const [blockedUsages, setBlockedUsages] = useState<AiLinkUsage[] | null>(null)
 
   // 每次打开新动作时重置草稿
   useEffect(() => {
@@ -100,6 +105,7 @@ export function FileActionsDialogs({
     setCategoryDraft(request.file.categoryIds ?? [])
     setVersionNote('')
     setRenameName(request.file.name)
+    setBlockedUsages(null)
   }, [request])
 
   if (!request) return <></>
@@ -167,70 +173,19 @@ export function FileActionsDialogs({
     })
   }
 
-  /**
-   * 删除被 AI 链接引用的文件：主进程默认拒绝，这里再确认一次并列出使用方。
-   * 「确认删除」走 force=true；取消则直接关掉删除弹窗，回到文件列表。
-   */
-  const confirmBlockedDelete = (target: ProjectFile, usages: AiLinkUsage[]): void => {
-    Modal.confirm({
-      title: '该文件仍被 AI 使用',
-      width: 460,
-      content: (
-        <div>
-          <div style={{ marginBottom: 8 }}>
-            删除「{target.name}」后，下列 AI 文件里的链接会失效，需要在 Illustrator 里重新链接。
-          </div>
-          <div style={{ maxHeight: 220, overflowY: 'auto' }}>
-            {usages.map((usage) => (
-              <div
-                key={usage.fileId}
-                style={{
-                  display: 'flex',
-                  alignItems: 'baseline',
-                  gap: 12,
-                  padding: '3px 0'
-                }}
-              >
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div
-                    style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                  >
-                    {usage.fileName}
-                  </div>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    {usage.relativePath}
-                  </Text>
-                </div>
-                {usage.count > 1 && <Text type="secondary">×{usage.count}</Text>}
-              </div>
-            ))}
-          </div>
-        </div>
-      ),
-      okText: '确认删除',
-      cancelText: '取消删除',
-      okButtonProps: { danger: true },
-      onOk: async () => {
-        const forced = await api.files.remove(target.id, true)
-        if (!forced.ok) {
-          message.error(forced.error || '删除文件失败')
-          return
-        }
-        message.success(`已把「${target.name}」移入回收站`)
-        onRemoved(target.id)
-        onClose()
-      },
-      onCancel: () => onClose()
-    })
-  }
+  /** 当前删除动作要提示的使用方：优先用主进程拦下时返回的，其次用已加载的链接索引做提前提示。 */
+  const deleteUsages: AiLinkUsage[] =
+    action === 'delete' ? (blockedUsages ?? usagesOf?.(file.id) ?? []) : []
 
+  /** 打开删除弹窗时就已知道被引用，直接按「仍要删除」走 force。 */
   const deleteFile = (): void => {
     void wrap(async () => {
-      const r = await api.files.remove(file.id)
+      const r = await api.files.remove(file.id, deleteUsages.length > 0)
       if (!r.ok) {
         const usages = r.data?.usages
         if (usages && usages.length > 0) {
-          confirmBlockedDelete(file, usages)
+          // 不在弹窗上再叠一层确认：把使用方展开到当前弹窗，按钮切成「仍要删除」
+          setBlockedUsages(usages)
           return
         }
         message.error(r.error || '删除文件失败')
@@ -241,7 +196,6 @@ export function FileActionsDialogs({
       onClose()
     })
   }
-
   return (
     <>
       <Modal
@@ -347,24 +301,68 @@ export function FileActionsDialogs({
       </Modal>
 
       <Modal
-        title="删除文件"
+        title={deleteUsages.length > 0 ? '该文件仍被 AI 使用' : '删除文件'}
         open={action === 'delete'}
         onOk={deleteFile}
         onCancel={onClose}
-        okText="删除"
-        cancelText="取消"
+        okText={deleteUsages.length > 0 ? '仍要删除' : '删除'}
+        cancelText={deleteUsages.length > 0 ? '取消删除' : '取消'}
         okButtonProps={{ danger: true }}
         confirmLoading={busy}
         maskClosable={!busy}
         destroyOnHidden
+        width={deleteUsages.length > 0 ? 480 : 520}
       >
         <Space direction="vertical" size={8} style={{ width: '100%' }}>
           <Text>
             将把「{file.name}」移入系统回收站（可从回收站还原），并清除它的版本快照、缩略图缓存和汇总文件夹引用。
           </Text>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            源文件所在的项目目录：文件被移出后重新扫描也不会再出现在文件库中。
-          </Text>
+          {deleteUsages.length === 0 && (
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              源文件所在的项目目录：文件被移出后重新扫描也不会再出现在文件库中。
+            </Text>
+          )}
+          {deleteUsages.length > 0 && (
+            <>
+              <Text type="danger">
+                这个文件正被 {deleteUsages.length} 个 AI 文件链接使用，删除后这些 AI
+                里的链接会失效，需要在 Illustrator 里重新链接：
+              </Text>
+              <div
+                style={{
+                  maxHeight: 220,
+                  overflowY: 'auto',
+                  border: '1px solid #ffccc7',
+                  borderRadius: 6,
+                  background: '#fff2f0',
+                  padding: '6px 10px'
+                }}
+              >
+                {deleteUsages.map((usage) => (
+                  <div
+                    key={usage.fileId}
+                    style={{ display: 'flex', alignItems: 'baseline', gap: 12, padding: '3px 0' }}
+                  >
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div
+                        style={{
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap'
+                        }}
+                      >
+                        {usage.fileName}
+                      </div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {usage.relativePath}
+                      </Text>
+                    </div>
+                    {usage.count > 1 && <Text type="secondary">×{usage.count}</Text>}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
         </Space>
       </Modal>
     </>
