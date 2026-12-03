@@ -1,9 +1,18 @@
 // 2026-12-03 · 1.0.0 图片管理照片网格：四态徽标 / 连拍与质量标记 / RAW+JPG 标签 / 批量条 / 60 张一批的缩略图加载。
-// 本文件同时承载「摄影公共纯函数」：状态解析、机身文案、pHash 汉明距离与连拍分组，
+// 2026-12-03 · 1.0.1 每张卡片支持右键菜单（打开 RAW 文件 / 文件标注 / 修改场次），
+// 菜单只做展示与回调，真正的 IPC 与弹窗状态都在 PhotoManager，避免网格里发请求。
+// 本文件同时承载「摄影公共纯函数」：状态解析、机身文案、RAW 判定、pHash 汉明距离与连拍分组，
 // 供 PhotoManager / PhotoFilterBar / InitialCullDrawer 共用，避免阈值与规则各写一份。
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
-import { Button, Checkbox, Empty, Space, Typography } from 'antd'
-import { FilterOutlined, PictureOutlined } from '@ant-design/icons'
+import { Button, Checkbox, Dropdown, Empty, Space, Tooltip, Typography } from 'antd'
+import {
+  CalendarOutlined,
+  FilterOutlined,
+  FolderOpenOutlined,
+  PictureOutlined,
+  TagsOutlined
+} from '@ant-design/icons'
+import { fileTypeOf } from '@shared/fileTypes'
 import type { PickStatus, ProjectFile } from '@shared/types'
 
 const { Text } = Typography
@@ -56,6 +65,32 @@ export function cameraLabelOf(file: ProjectFile): string {
 /** 排序用拍摄时间：EXIF 拍摄时间优先，缺省回退文件 mtime。 */
 export function photoTimeOf(file: ProjectFile): number {
   return file.exif?.takenAt ?? file.mtime
+}
+
+/** 是否 RAW 原片（用共享文件类型表，避免扩展名清单在多处漂移）。 */
+export function isRawFile(file: ProjectFile): boolean {
+  return fileTypeOf(file.ext || '').key === 'raw'
+}
+
+/**
+ * 是否能打开 RAW：列表折叠 RAW+JPG 时以 JPG 为代表并附带 companionFileId，
+ * 单独存在的 RAW 自身也可以直接打开。
+ */
+export function hasRawOf(file: ProjectFile): boolean {
+  return Boolean(file.companionFileId) || isRawFile(file)
+}
+
+/**
+ * 右键菜单「打开 RAW」的目标文件名：自身是 RAW 时就是文件名；
+ * 配对展示的 JPG 用同名 + 配对扩展名还原（如 IMG_0001.JPG → IMG_0001.CR2）。
+ */
+export function rawFileNameOf(file: ProjectFile): string {
+  if (isRawFile(file)) return file.name
+  if (!file.companionExt) return file.name
+  const dot = file.name.lastIndexOf('.')
+  const base = dot > 0 ? file.name.slice(0, dot) : file.name
+  const ext = file.companionExt.startsWith('.') ? file.companionExt : `.${file.companionExt}`
+  return `${base}${ext.toUpperCase()}`
 }
 
 /** 十六进制 nibble 的 popcount 查表（0–15）。 */
@@ -170,6 +205,12 @@ interface PhotoCardProps {
   onActivate: (fileId: string) => void
   onOpen: (fileId: string) => void
   onToggleCheck: (fileId: string) => void
+  /** 右键菜单：打开 RAW（弹窗 / 设置分支在 PhotoManager 处理）。 */
+  onOpenRaw: (file: ProjectFile) => void
+  /** 右键菜单：文件标注弹窗。 */
+  onEditLabels: (file: ProjectFile) => void
+  /** 右键菜单：修改场次弹窗。 */
+  onEditSession: (file: ProjectFile) => void
 }
 
 const PhotoCard = memo(function PhotoCard({
@@ -181,7 +222,10 @@ const PhotoCard = memo(function PhotoCard({
   burstSize,
   onActivate,
   onOpen,
-  onToggleCheck
+  onToggleCheck,
+  onOpenRaw,
+  onEditLabels,
+  onEditSession
 }: PhotoCardProps): JSX.Element {
   const status = statusOf(file)
   const meta = STATUS_META[status]
@@ -192,65 +236,106 @@ const PhotoCard = memo(function PhotoCard({
   if (typeof exif?.focalLength === 'number') exifParts.push(`${exif.focalLength}mm`)
   if (typeof exif?.aperture === 'number') exifParts.push(`f/${exif.aperture}`)
   const quality = qualityFlagsOf(file)
+  /** 是否有可打开的 RAW：决定右键菜单第一项是否可用。 */
+  const rawAvailable = hasRawOf(file)
 
   return (
-    <div
-      data-photo-file-id={file.id}
-      className={`photo-card${active ? ' is-active' : ''}`}
-      title={`${file.name}\n双击进入选片台`}
-      onClick={() => onActivate(file.id)}
-      onDoubleClick={(event) => {
-        event.preventDefault()
-        onOpen(file.id)
+    <Dropdown
+      trigger={['contextMenu']}
+      placement="bottomLeft"
+      menu={{
+        items: [
+          {
+            key: 'open-raw',
+            icon: <FolderOpenOutlined />,
+            disabled: !rawAvailable,
+            label: rawAvailable ? (
+              '打开 RAW 文件'
+            ) : (
+              <Tooltip title="这张照片没有配对 RAW">
+                <span>打开 RAW 文件</span>
+              </Tooltip>
+            )
+          },
+          { type: 'divider' },
+          { key: 'edit-labels', icon: <TagsOutlined />, label: '文件标注…' },
+          { key: 'edit-session', icon: <CalendarOutlined />, label: '修改场次…' }
+        ],
+        onClick: ({ key, domEvent }) => {
+          // 菜单操作不应顺带触发卡片的选中 / 双击。
+          domEvent.stopPropagation()
+          if (key === 'open-raw') {
+            if (rawAvailable) onOpenRaw(file)
+            return
+          }
+          if (key === 'edit-labels') onEditLabels(file)
+          else if (key === 'edit-session') onEditSession(file)
+        }
       }}
     >
-      <div className="photo-card-thumb">
-        {thumb ? (
-          <img src={thumb} alt={file.name} draggable={false} loading="lazy" />
-        ) : (
-          <div className="photo-card-thumb-empty">
-            <PictureOutlined />
-          </div>
-        )}
-        <span className="photo-card-index">{index + 1}</span>
-        <span
-          className="photo-card-check"
-          onClick={(event) => event.stopPropagation()}
-          onDoubleClick={(event) => event.stopPropagation()}
-        >
-          <Checkbox checked={checked} onChange={() => onToggleCheck(file.id)} />
-        </span>
-        <span className="photo-status-pill" style={{ background: meta.color }}>
-          {meta.label}
-        </span>
-        <div className="photo-card-badges">
-          {burstSize > 1 && <span className="photo-burst-tag">连拍 {burstSize}</span>}
-          {file.companionFileId && (
-            <span
-              className="photo-raw-tag"
-              title={`RAW + JPG 配对（${file.companionExt ?? 'RAW'}）`}
-            >
-              RAW+JPG
-            </span>
+      <div
+        data-photo-file-id={file.id}
+        className={`photo-card${active ? ' is-active' : ''}`}
+        title={`${file.name}\n双击进入选片台，右键更多操作`}
+        onClick={() => onActivate(file.id)}
+        onDoubleClick={(event) => {
+          event.preventDefault()
+          onOpen(file.id)
+        }}
+        onContextMenu={(event) => {
+          // Dropdown 已经 preventDefault 并打开菜单，这里再兜一层：右键不选中、不冒泡。
+          event.preventDefault()
+          event.stopPropagation()
+        }}
+      >
+        <div className="photo-card-thumb">
+          {thumb ? (
+            <img src={thumb} alt={file.name} draggable={false} loading="lazy" />
+          ) : (
+            <div className="photo-card-thumb-empty">
+              <PictureOutlined />
+            </div>
           )}
+          <span className="photo-card-index">{index + 1}</span>
+          <span
+            className="photo-card-check"
+            onClick={(event) => event.stopPropagation()}
+            onDoubleClick={(event) => event.stopPropagation()}
+          >
+            <Checkbox checked={checked} onChange={() => onToggleCheck(file.id)} />
+          </span>
+          <span className="photo-status-pill" style={{ background: meta.color }}>
+            {meta.label}
+          </span>
+          <div className="photo-card-badges">
+            {burstSize > 1 && <span className="photo-burst-tag">连拍 {burstSize}</span>}
+            {file.companionFileId && (
+              <span
+                className="photo-raw-tag"
+                title={`RAW + JPG 配对（${file.companionExt ?? 'RAW'}）`}
+              >
+                RAW+JPG
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="photo-card-body">
+          <div className="photo-card-name" title={file.name}>
+            {file.name}
+          </div>
+          <div className="photo-card-quality">
+            {quality.map((flag) => (
+              <span key={flag.key} className={`photo-quality-tag${flag.warn ? ' is-warn' : ''}`}>
+                {flag.text}
+              </span>
+            ))}
+          </div>
+          <div className="photo-card-exif" title={file.relativePath}>
+            {exifParts.length > 0 ? exifParts.join(' · ') : '无 EXIF'}
+          </div>
         </div>
       </div>
-      <div className="photo-card-body">
-        <div className="photo-card-name" title={file.name}>
-          {file.name}
-        </div>
-        <div className="photo-card-quality">
-          {quality.map((flag) => (
-            <span key={flag.key} className={`photo-quality-tag${flag.warn ? ' is-warn' : ''}`}>
-              {flag.text}
-            </span>
-          ))}
-        </div>
-        <div className="photo-card-exif" title={file.relativePath}>
-          {exifParts.length > 0 ? exifParts.join(' · ') : '无 EXIF'}
-        </div>
-      </div>
-    </div>
+    </Dropdown>
   )
 })
 
@@ -284,6 +369,12 @@ export interface PhotoGridProps {
   onActivate: (fileId: string) => void
   onOpen: (fileId: string) => void
   onToggleCheck: (fileId: string) => void
+  /** 右键菜单「打开 RAW 文件」：按设置直接打开或弹出选择框。 */
+  onOpenRaw: (file: ProjectFile) => void
+  /** 右键菜单「文件标注…」：打开标注弹窗。 */
+  onEditLabels: (file: ProjectFile) => void
+  /** 右键菜单「修改场次…」：打开场次弹窗。 */
+  onEditSession: (file: ProjectFile) => void
   onSelectAll: () => void
   onClearSelection: () => void
   onBatch: (status: PickStatus) => void
@@ -309,6 +400,9 @@ export default function PhotoGrid({
   onActivate,
   onOpen,
   onToggleCheck,
+  onOpenRaw,
+  onEditLabels,
+  onEditSession,
   onSelectAll,
   onClearSelection,
   onBatch,
@@ -405,6 +499,9 @@ export default function PhotoGrid({
                 onActivate={onActivate}
                 onOpen={onOpen}
                 onToggleCheck={onToggleCheck}
+                onOpenRaw={onOpenRaw}
+                onEditLabels={onEditLabels}
+                onEditSession={onEditSession}
               />
             ))}
           </div>

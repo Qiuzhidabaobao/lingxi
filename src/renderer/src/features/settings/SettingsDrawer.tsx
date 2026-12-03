@@ -668,6 +668,33 @@ export default function SettingsDrawer({
         </Space>
       </Card>
 
+      <Card size="small" title="摄影 · RAW 打开方式">
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <div>
+            <Typography.Text strong>打开 RAW 文件时默认使用</Typography.Text>
+            <div style={{ marginTop: 8 }}>
+              <Select
+                style={{ width: 220 }}
+                disabled={savingGeneral}
+                value={settings?.rawOpenApp ?? 'ask'}
+                onChange={(value: NonNullable<AppSettings['rawOpenApp']>) =>
+                  void saveGeneral({ rawOpenApp: value })
+                }
+                options={[
+                  { value: 'ask', label: '每次询问（PS / LR / 默认）' },
+                  { value: 'photoshop', label: 'Adobe Photoshop' },
+                  { value: 'lightroom', label: 'Adobe Lightroom' },
+                  { value: 'default', label: '系统默认程序' }
+                ]}
+              />
+            </div>
+          </div>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            在图片管理右键「打开 RAW 文件」时生效；PS / LR 未安装时会提示改用系统默认程序。
+          </Typography.Text>
+        </Space>
+      </Card>
+
       <Card size="small" title="更新">
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           <Space>

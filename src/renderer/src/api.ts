@@ -22,6 +22,9 @@ import {
   type GitHubSearchResult,
   type ThumbResult,
   type PhotoPreviewResult,
+  type RawOpenResult,
+  type PhotoExportOptions,
+  type PhotoExportResult,
   type FileCopyMode,
   type Quotation,
   type QuotationExportOptions,
@@ -204,6 +207,14 @@ export const api = {
     /** 选片台全屏预览：长边 2000 的 JPEG，支持 RAW 内嵌预览并剥离 EXIF。 */
     preview: (id: string): Promise<IpcResult<PhotoPreviewResult>> =>
       invoke(CH.filePreview, { id }),
+    /** 用 PS / LR / 系统默认程序打开 RAW；JPG 会自动找同目录同名 RAW。 */
+    openRaw: (
+      id: string,
+      app?: 'ask' | 'photoshop' | 'lightroom' | 'default'
+    ): Promise<IpcResult<RawOpenResult>> => invoke(CH.fileOpenRaw, { id, app }),
+    /** 修改单张照片的拍摄场次；sessionId=null 表示取消归组。 */
+    setSession: (id: string, sessionId: string | null): Promise<IpcResult<ProjectFile>> =>
+      invoke(CH.fileSetSession, { id, sessionId }),
     imageThumb: (id: string): Promise<IpcResult<ThumbResult>> => invoke(CH.imageThumb, { id })
   },
   ai: {
@@ -241,6 +252,11 @@ export const api = {
     run: (options: ExportOptions): Promise<IpcResult<ExportResult>> =>
       invoke(CH.exportRun, options),
     chooseDir: (): Promise<IpcResult<string | null>> => invoke(CH.exportChooseDir)
+  },
+  photoExport: {
+    run: (options: PhotoExportOptions): Promise<IpcResult<PhotoExportResult>> =>
+      invoke(CH.photoExportRun, options),
+    chooseDir: (): Promise<IpcResult<string | null>> => invoke(CH.photoExportChooseDir)
   },
   quotation: {
     list: (projectId: string): Promise<IpcResult<Quotation[]>> =>

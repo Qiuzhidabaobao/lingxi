@@ -1,10 +1,34 @@
 // 2026-12-03 · 1.0.0 摄影版统一「图片管理」：合并原「文件库 / 选片台 / 拍摄管理」，提供筛选、批量打标、初筛建议与页内全屏选片。
+// 2026-12-03 · 1.0.1 增加照片右键菜单的三个流程：打开 RAW（按设置直开 / 询问弹窗）、文件标注、修改场次。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Alert, Button, Card, Empty, Segmented, Skeleton, Typography, message } from 'antd'
+import {
+  Alert,
+  Button,
+  Card,
+  Checkbox,
+  Empty,
+  Modal,
+  Segmented,
+  Select,
+  Skeleton,
+  Space,
+  Typography,
+  message
+} from 'antd'
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
-import type { PickEntry, PickerData, PickStatus, ProjectFile } from '@shared/types'
+import type {
+  AppSettings,
+  IpcResult,
+  Label,
+  PhotoSession,
+  PickEntry,
+  PickerData,
+  PickStatus,
+  ProjectFile,
+  RawOpenResult
+} from '@shared/types'
 import PickerStage from '@/features/picker/PickerStage'
 import SessionManager from '@/features/sessions/SessionManager'
 import PhotoFilterBar, {
@@ -19,6 +43,8 @@ import PhotoGrid, {
   STATUS_META,
   buildBurstGroups,
   cameraLabelOf,
+  hasRawOf,
+  rawFileNameOf,
   statusOf
 } from './PhotoGrid'
 import InitialCullDrawer, { type CullSuggestion } from './InitialCullDrawer'
@@ -35,6 +61,40 @@ export const CULL_THRESHOLDS = {
   overexposedHigh: PHOTO_THRESHOLDS.overexposedHigh,
   underexposedHigh: PHOTO_THRESHOLDS.underexposedHigh
 } as const
+
+/** 打开 RAW 时可选的三种确定方式（'ask' 只是设置值，不会作为按钮回调参数）。 */
+type RawAppChoice = 'photoshop' | 'lightroom' | 'default'
+
+/** RAW 打开方式的中文文案：成功提示与弹窗按钮共用。 */
+const RAW_APP_LABEL: Record<RawAppChoice, string> = {
+  photoshop: 'Photoshop',
+  lightroom: 'Lightroom',
+  default: '系统默认程序'
+}
+
+/** 场次 Select 的「未分组」哨兵值：antd Select 的 value 不接受 null，保存时再转回 null。 */
+const UNGROUPED = ''
+
+/** 场次时间展示（与拍摄管理页一致：zh-CN、24 小时制）。 */
+function formatSessionTime(ms?: number): string {
+  if (!ms) return '—'
+  const date = new Date(ms)
+  if (Number.isNaN(date.getTime())) return '—'
+  return date.toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  })
+}
+
+/** 场次时间范围：两端都没有时间时返回空串（Select 里只显示场次名）。 */
+function formatSessionRange(session: PhotoSession): string {
+  if (!session.startAt && !session.endAt) return ''
+  return `${formatSessionTime(session.startAt)} ~ ${formatSessionTime(session.endAt)}`
+}
 
 /** 卡片缩略图请求尺寸（短边像素）。 */
 const THUMB_SIZE = 320
@@ -149,6 +209,28 @@ export default function PhotoManager({
 
   /** 非空时在页面内渲染全屏选片台覆盖层。 */
   const [pickerFileId, setPickerFileId] = useState<string | null>(null)
+
+  /**
+   * 右键菜单三个流程的弹窗状态全部收在这里：
+   * rawFile = 等待选择打开方式的照片（设置是 ask / 主进程返回 needsChoice）；
+   * labelFile / sessionFile = 当前正在编辑标注 / 场次的照片。
+   */
+  const [rawFile, setRawFile] = useState<ProjectFile | null>(null)
+  const [rawRemember, setRawRemember] = useState(false)
+  const [rawPending, setRawPending] = useState<RawAppChoice | null>(null)
+  const [rawBusy, setRawBusy] = useState(false)
+
+  const [labelFile, setLabelFile] = useState<ProjectFile | null>(null)
+  const [labelOptions, setLabelOptions] = useState<Label[]>([])
+  const [labelDraft, setLabelDraft] = useState<string[]>([])
+  const [labelLoading, setLabelLoading] = useState(false)
+  const [labelSaving, setLabelSaving] = useState(false)
+
+  const [sessionFile, setSessionFile] = useState<ProjectFile | null>(null)
+  const [sessionOptions, setSessionOptions] = useState<PhotoSession[]>([])
+  const [sessionDraft, setSessionDraft] = useState<string>(UNGROUPED)
+  const [sessionLoading, setSessionLoading] = useState(false)
+  const [sessionSaving, setSessionSaving] = useState(false)
 
   /** 缩略图缓存：网格与初筛抽屉共用同一份（fileId → dataUrl）。 */
   const [thumbs, setThumbs] = useState<Record<string, string>>({})
@@ -268,6 +350,21 @@ export default function PhotoManager({
     setCullOpen(false)
     setCullApplying(false)
     setPickerFileId(null)
+    // 右键菜单的三个弹窗随项目切换一并清空，避免把上一个项目的照片带进新项目。
+    setRawFile(null)
+    setRawRemember(false)
+    setRawPending(null)
+    setRawBusy(false)
+    setLabelFile(null)
+    setLabelOptions([])
+    setLabelDraft([])
+    setLabelLoading(false)
+    setLabelSaving(false)
+    setSessionFile(null)
+    setSessionOptions([])
+    setSessionDraft(UNGROUPED)
+    setSessionLoading(false)
+    setSessionSaving(false)
     setThumbs({})
     thumbCacheRef.current.clear()
     thumbQueueRef.current = []
@@ -341,6 +438,30 @@ export default function PhotoManager({
     () => (activeId ? filtered.find((file) => file.id === activeId) ?? null : null),
     [filtered, activeId]
   )
+
+  /** 修改场次弹窗的选项：未分组 + 每个场次（名称 + 时间范围）。 */
+  const sessionSelectOptions = useMemo(
+    () => [
+      { value: UNGROUPED, label: '未分组' },
+      ...sessionOptions.map((session) => {
+        const range = formatSessionRange(session)
+        return {
+          value: session.id,
+          label: range ? `${session.name} · ${range}` : session.name
+        }
+      })
+    ],
+    [sessionOptions]
+  )
+
+  /** 弹窗里「当前场次」的展示名。 */
+  const editingSessionName = useMemo(() => {
+    if (!sessionFile) return ''
+    if (!sessionFile.sessionId) return '未分组'
+    return (
+      sessionOptions.find((session) => session.id === sessionFile.sessionId)?.name ?? '未知场次'
+    )
+  }, [sessionFile, sessionOptions])
 
   /** 初筛建议：排除已经是「淘汰」的照片，其余按三条阈值列出。 */
   const cullItems = useMemo<CullSuggestion[]>(() => {
@@ -529,6 +650,284 @@ export default function PhotoManager({
     }
   }, [])
 
+  // -------------------------------------------------------------------
+  // 右键菜单：打开 RAW / 文件标注 / 修改场次
+  // -------------------------------------------------------------------
+  /** 用主进程返回的 ProjectFile 就地替换列表里的同一张照片，避免重新拉取整个项目。 */
+  const replaceFile = useCallback((next: ProjectFile): void => {
+    setData((previous) => {
+      if (!previous) return previous
+      return {
+        ...previous,
+        files: previous.files.map((file) =>
+          file.id === next.id
+            ? {
+                ...file,
+                ...next,
+                // 配对 RAW 信息由列表接口临时附带、不在数据库里，替换时保留，避免 RAW+JPG 徽标消失。
+                companionFileId: next.companionFileId ?? file.companionFileId,
+                companionExt: next.companionExt ?? file.companionExt
+              }
+            : file
+        )
+      }
+    })
+  }, [])
+
+  /** 打开「用哪个软件打开 RAW」弹窗（设置 ask 或主进程返回 needsChoice 时）。 */
+  const showRawChoice = useCallback((file: ProjectFile): void => {
+    setRawFile(file)
+    setRawRemember(false)
+    setRawPending(null)
+  }, [])
+
+  const closeRawChoice = useCallback((): void => {
+    if (rawBusy) return
+    setRawFile(null)
+    setRawRemember(false)
+  }, [rawBusy])
+
+  /** 统一处理 openRaw 的返回：needsChoice 转弹窗，成功 / 失败分别提示。 */
+  const afterRawOpen = useCallback(
+    (result: IpcResult<RawOpenResult>, file: ProjectFile, app: RawAppChoice): void => {
+      if (!result.ok) {
+        message.error(result.error || '打开 RAW 失败，请确认已安装对应软件')
+        return
+      }
+      const data = result.data
+      // 设置里是 ask 但渲染端没读到（例如设置刚被别处改过）：按主进程要求补弹选择框。
+      if (data && !data.opened && data.needsChoice) {
+        showRawChoice(file)
+        return
+      }
+      if (data?.opened) {
+        const used = data.openedWith ?? app
+        message.success(
+          `已用${RAW_APP_LABEL[used]}打开${data.rawName ? ` ${data.rawName}` : ' RAW'}`
+        )
+        return
+      }
+      message.error('打开 RAW 失败，请确认已安装对应软件')
+    },
+    [showRawChoice]
+  )
+
+  /**
+   * 右键「打开 RAW 文件」：读设置里的 rawOpenApp（缺省 ask）。
+   * photoshop / lightroom / default 直接打开；ask 弹窗让用户选，并可按需记住选择。
+   */
+  const openRaw = useCallback(
+    async (file: ProjectFile): Promise<void> => {
+      if (!hasRawOf(file)) {
+        message.warning('这张照片没有配对 RAW')
+        return
+      }
+      setRawBusy(true)
+      try {
+        const settingsResult = await api.settings.get()
+        if (!aliveRef.current) return
+        const saved: AppSettings['rawOpenApp'] = settingsResult.ok
+          ? settingsResult.data?.rawOpenApp
+          : undefined
+        const app: 'ask' | RawAppChoice = saved ?? 'ask'
+        if (app === 'ask') {
+          showRawChoice(file)
+          return
+        }
+        const result = await api.files.openRaw(file.id, app)
+        if (!aliveRef.current) return
+        afterRawOpen(result, file, app)
+      } catch (error) {
+        if (aliveRef.current) {
+          message.error(error instanceof Error ? error.message : '打开 RAW 失败')
+        }
+      } finally {
+        if (aliveRef.current) setRawBusy(false)
+      }
+    },
+    [afterRawOpen, showRawChoice]
+  )
+
+  /** 弹窗里选择软件：打开成功后关闭弹窗；勾选「记住」时写回设置。 */
+  const chooseRawApp = useCallback(
+    async (choice: RawAppChoice): Promise<void> => {
+      const file = rawFile
+      if (!file || rawBusy) return
+      setRawBusy(true)
+      setRawPending(choice)
+      try {
+        const result = await api.files.openRaw(file.id, choice)
+        if (!aliveRef.current) return
+        if (!result.ok) {
+          message.error(result.error || '打开 RAW 失败，请确认已安装对应软件')
+          return
+        }
+        const data = result.data
+        if (data && !data.opened && data.needsChoice) {
+          // 主进程仍要求选择（例如设置被并发改回 ask）：保留弹窗让用户重试。
+          message.warning('未能确定用哪个软件打开，请重试')
+          return
+        }
+        if (!data?.opened) {
+          message.error('打开 RAW 失败，请确认已安装对应软件')
+          return
+        }
+        if (rawRemember) {
+          const saved = await api.settings.save({ rawOpenApp: choice })
+          if (!aliveRef.current) return
+          if (!saved.ok) {
+            message.warning(
+              saved.error || '本次已打开成功，但没能记住选择（设置 → 通用可修改）'
+            )
+          }
+        }
+        message.success(
+          `已用${RAW_APP_LABEL[choice]}打开${data.rawName ? ` ${data.rawName}` : ' RAW'}`
+        )
+        setRawFile(null)
+        setRawRemember(false)
+      } catch (error) {
+        if (aliveRef.current) {
+          message.error(error instanceof Error ? error.message : '打开 RAW 失败')
+        }
+      } finally {
+        if (aliveRef.current) {
+          setRawBusy(false)
+          setRawPending(null)
+        }
+      }
+    },
+    [rawFile, rawBusy, rawRemember]
+  )
+
+  /** 打开「文件标注」弹窗：先按当前 labelIds 预勾选，再拉取标注定义。 */
+  const openLabelEditor = useCallback(async (file: ProjectFile): Promise<void> => {
+    setLabelFile(file)
+    setLabelDraft([...file.labelIds])
+    setLabelOptions([])
+    setLabelLoading(true)
+    try {
+      const result = await api.labels.list()
+      if (!aliveRef.current) return
+      if (result.ok && result.data) setLabelOptions(result.data)
+      else message.error(result.error || '加载标注列表失败')
+    } catch (error) {
+      if (aliveRef.current) {
+        message.error(error instanceof Error ? error.message : '加载标注列表失败')
+      }
+    } finally {
+      if (aliveRef.current) setLabelLoading(false)
+    }
+  }, [])
+
+  const closeLabelEditor = useCallback((): void => {
+    setLabelFile(null)
+    setLabelOptions([])
+    setLabelDraft([])
+  }, [])
+
+  /** 保存标注：用返回的 ProjectFile 替换，labelIds / isFinal 以数据库为准。 */
+  const saveLabels = useCallback(async (): Promise<void> => {
+    const file = labelFile
+    if (!file || labelSaving) return
+    setLabelSaving(true)
+    try {
+      const result = await api.files.setLabels(file.id, labelDraft)
+      if (!aliveRef.current) return
+      if (!result.ok || !result.data) {
+        message.error(result.error || '保存文件标注失败')
+        return
+      }
+      replaceFile(result.data)
+      setLabelFile(null)
+      message.success('文件标注已更新')
+    } catch (error) {
+      if (aliveRef.current) {
+        message.error(error instanceof Error ? error.message : '保存文件标注失败')
+      }
+    } finally {
+      if (aliveRef.current) setLabelSaving(false)
+    }
+  }, [labelFile, labelSaving, labelDraft, replaceFile])
+
+  /** 打开「修改场次」弹窗：重新拉一次场次列表，保证刚在拍摄管理里新建的场次可选。 */
+  const openSessionEditor = useCallback(
+    async (file: ProjectFile): Promise<void> => {
+      if (!projectId) return
+      setSessionFile(file)
+      setSessionDraft(file.sessionId ?? UNGROUPED)
+      setSessionOptions([])
+      setSessionLoading(true)
+      try {
+        const result = await api.sessions.list(projectId)
+        if (!aliveRef.current) return
+        if (result.ok && result.data) setSessionOptions(result.data)
+        else message.error(result.error || '加载拍摄场次失败')
+      } catch (error) {
+        if (aliveRef.current) {
+          message.error(error instanceof Error ? error.message : '加载拍摄场次失败')
+        }
+      } finally {
+        if (aliveRef.current) setSessionLoading(false)
+      }
+    },
+    [projectId]
+  )
+
+  const closeSessionEditor = useCallback((): void => {
+    setSessionFile(null)
+    setSessionOptions([])
+    setSessionDraft(UNGROUPED)
+  }, [])
+
+  /** 保存场次：未分组传 null；成功后就地更新该文件并提示。 */
+  const saveSession = useCallback(async (): Promise<void> => {
+    const file = sessionFile
+    if (!file || sessionSaving) return
+    const nextSessionId = sessionDraft === UNGROUPED ? null : sessionDraft
+    setSessionSaving(true)
+    try {
+      const result = await api.files.setSession(file.id, nextSessionId)
+      if (!aliveRef.current) return
+      if (!result.ok || !result.data) {
+        message.error(result.error || '保存拍摄场次失败')
+        return
+      }
+      replaceFile(result.data)
+      setSessionFile(null)
+      message.success(nextSessionId ? '拍摄场次已更新' : '已取消场次归组')
+    } catch (error) {
+      if (aliveRef.current) {
+        message.error(error instanceof Error ? error.message : '保存拍摄场次失败')
+      }
+    } finally {
+      if (aliveRef.current) setSessionSaving(false)
+    }
+  }, [sessionFile, sessionSaving, sessionDraft, replaceFile])
+
+  // 传给 PhotoGrid 的回调必须引用稳定：PhotoCard 是 memo，缩略图逐张到达时不能因为
+  // 新函数引用把 60 张卡片全部重绘。
+  const handleOpenRaw = useCallback(
+    (file: ProjectFile): void => {
+      void openRaw(file)
+    },
+    [openRaw]
+  )
+
+  const handleEditLabels = useCallback(
+    (file: ProjectFile): void => {
+      void openLabelEditor(file)
+    },
+    [openLabelEditor]
+  )
+
+  const handleEditSession = useCallback(
+    (file: ProjectFile): void => {
+      void openSessionEditor(file)
+    },
+    [openSessionEditor]
+  )
+
   if (!projectId) {
     return <Empty style={{ marginTop: 80 }} description="请先在顶部选择项目" />
   }
@@ -617,6 +1016,9 @@ export default function PhotoManager({
               onActivate={setActiveId}
               onOpen={openPicker}
               onToggleCheck={toggleChecked}
+              onOpenRaw={handleOpenRaw}
+              onEditLabels={handleEditLabels}
+              onEditSession={handleEditSession}
               onSelectAll={selectAllFiltered}
               onClearSelection={clearSelection}
               onBatch={(status) => void applyBulk(status)}
@@ -638,6 +1040,151 @@ export default function PhotoManager({
         onApply={(ids) => void applyCull(ids)}
       />
 
+      {/* 打开 RAW：设置是 ask（或主进程返回 needsChoice）时才出现 */}
+      <Modal
+        open={rawFile !== null}
+        title="用哪个软件打开 RAW？"
+        maskClosable={!rawBusy}
+        closable={!rawBusy}
+        keyboard={!rawBusy}
+        destroyOnHidden
+        onCancel={closeRawChoice}
+        footer={[
+          <Button
+            key="photoshop"
+            type="primary"
+            disabled={rawBusy && rawPending !== 'photoshop'}
+            loading={rawPending === 'photoshop'}
+            onClick={() => void chooseRawApp('photoshop')}
+          >
+            Photoshop
+          </Button>,
+          <Button
+            key="lightroom"
+            disabled={rawBusy && rawPending !== 'lightroom'}
+            loading={rawPending === 'lightroom'}
+            onClick={() => void chooseRawApp('lightroom')}
+          >
+            Lightroom
+          </Button>,
+          <Button
+            key="default"
+            disabled={rawBusy && rawPending !== 'default'}
+            loading={rawPending === 'default'}
+            onClick={() => void chooseRawApp('default')}
+          >
+            系统默认程序
+          </Button>,
+          <Button key="cancel" disabled={rawBusy} onClick={closeRawChoice}>
+            取消
+          </Button>
+        ]}
+      >
+        {rawFile && (
+          <div className="photo-raw-choice">
+            <div className="photo-raw-target">
+              目标 RAW：<Text strong>{rawFileNameOf(rawFile)}</Text>
+            </div>
+            <Text type="secondary" className="photo-raw-desc">
+              {rawFile.companionFileId
+                ? `「${rawFile.name}」配有同名的 RAW 原片，请选择用哪个软件打开。`
+                : '这是 RAW 原片，请选择用哪个软件打开。'}
+            </Text>
+            <Checkbox
+              checked={rawRemember}
+              onChange={(event) => setRawRemember(event.target.checked)}
+            >
+              记住此选择（设置 → 通用可修改）
+            </Checkbox>
+          </div>
+        )}
+      </Modal>
+
+      {/* 文件标注：直接按当前 labelIds 预勾选，保存后局部替换该文件 */}
+      <Modal
+        open={labelFile !== null}
+        title="文件标注"
+        okText="保存"
+        cancelText="取消"
+        confirmLoading={labelSaving}
+        maskClosable={!labelSaving}
+        closable={!labelSaving}
+        keyboard={!labelSaving}
+        destroyOnHidden
+        onCancel={closeLabelEditor}
+        onOk={() => void saveLabels()}
+      >
+        {labelFile && (
+          <div className="photo-modal-form">
+            <Text type="secondary" className="photo-modal-file">
+              {labelFile.name}
+            </Text>
+            {labelLoading ? (
+              <Skeleton active title={false} paragraph={{ rows: 3 }} />
+            ) : labelOptions.length === 0 ? (
+              <Text type="secondary">还没有可用的标注定义，请先在设置里添加标注。</Text>
+            ) : (
+              <Checkbox.Group
+                className="photo-label-group"
+                value={labelDraft}
+                onChange={(ids: string[]) => setLabelDraft(ids)}
+              >
+                {labelOptions.map((label) => (
+                  <Checkbox key={label.id} value={label.id} className="photo-label-item">
+                    <span className="photo-label-dot" style={{ background: label.color }} />
+                    {label.name}
+                  </Checkbox>
+                ))}
+              </Checkbox.Group>
+            )}
+            <Text type="secondary" className="photo-modal-hint">
+              勾选结果会替换这张照片当前的标注；标注定义本身不会被删除。
+            </Text>
+          </div>
+        )}
+      </Modal>
+
+      {/* 修改场次：未分组保存为 null */}
+      <Modal
+        open={sessionFile !== null}
+        title="修改场次"
+        okText="保存"
+        cancelText="取消"
+        confirmLoading={sessionSaving}
+        maskClosable={!sessionSaving}
+        closable={!sessionSaving}
+        keyboard={!sessionSaving}
+        destroyOnHidden
+        onCancel={closeSessionEditor}
+        onOk={() => void saveSession()}
+      >
+        {sessionFile && (
+          <div className="photo-modal-form">
+            <Text type="secondary" className="photo-modal-file">
+              {sessionFile.name}
+            </Text>
+            <div className="photo-modal-row">
+              <Text>当前场次：</Text>
+              <Text strong>{sessionLoading ? '加载中…' : editingSessionName}</Text>
+            </div>
+            <Select
+              className="photo-session-select"
+              value={sessionDraft}
+              options={sessionSelectOptions}
+              onChange={(value: string) => setSessionDraft(value)}
+              loading={sessionLoading}
+              showSearch
+              optionFilterProp="label"
+              placeholder="选择拍摄场次"
+              notFoundContent="还没有场次，可在「拍摄管理」里重建场次"
+            />
+            <Text type="secondary" className="photo-modal-hint">
+              选择「未分组」会把这张照片从当前场次里移出。
+            </Text>
+          </div>
+        )}
+      </Modal>
+
       {pickerFileId && createPortal((
         <div
           data-photo-picker-overlay
@@ -653,6 +1200,7 @@ export default function PhotoManager({
           <PickerStage
             projectId={projectId}
             initialFileId={pickerFileId}
+            initialFullscreen
             onExit={closePicker}
           />
         </div>

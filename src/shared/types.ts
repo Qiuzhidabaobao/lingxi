@@ -155,6 +155,73 @@ export interface PhotoPreviewResult {
   height: number
 }
 
+/** 打开 RAW 的结果：app = ask 时返回 needsChoice，由渲染端弹选择框。 */
+export interface RawOpenResult {
+  opened: boolean
+  needsChoice?: boolean
+  /** 实际使用的打开方式。 */
+  openedWith?: 'photoshop' | 'lightroom' | 'default'
+  /** 实际打开的 RAW 绝对路径。 */
+  path?: string
+  /** 与当前 JPG 配对的 RAW 文件名。 */
+  rawName?: string
+}
+
+/** 摄影版一键导出范围。 */
+export type PhotoExportScope = 'all' | 'session' | 'selected' | 'backup' | 'final'
+
+export interface PhotoExportWatermark {
+  text: string
+  position: 'center' | 'tile' | 'bottom-right'
+  opacity?: number
+}
+
+export interface PhotoExportOptions {
+  projectId: string
+  scope: PhotoExportScope
+  sessionId?: string
+  /** 导出目录；缺省弹目录选择。 */
+  targetDir?: string
+  /** 输出格式；original = 直接复制原图（仅无水印时允许）。 */
+  format: 'jpeg' | 'png' | 'original'
+  /** 长边像素；0 = 保持原尺寸。 */
+  longEdge: number
+  /** JPEG 质量 60–95。 */
+  quality: number
+  /** 水印；null / 空文字 = 不加水印。 */
+  watermark?: PhotoExportWatermark | null
+  /** 是否生成低清带水印预览图。 */
+  includePreview: boolean
+  /** 是否生成高清交付图。 */
+  includeDelivery: boolean
+  /** 是否转换为 sRGB（canvas 重编码，剥离原 ICC / EXIF）。 */
+  toSrgb: boolean
+  /** 文件命名模板，占位符 {project} {session} {seq} {name}。 */
+  naming: string
+  /** 是否生成 xlsx 交付清单。 */
+  includeManifest: boolean
+}
+
+export interface PhotoExportSkipped {
+  fileId: string
+  name: string
+  reason: string
+}
+
+export interface PhotoExportResult {
+  success: boolean
+  cancelled?: boolean
+  targetDir: string
+  /** 实际写出的文件（绝对路径）。 */
+  files: string[]
+  previewCount: number
+  deliveryCount: number
+  manifestPath?: string
+  skipped: PhotoExportSkipped[]
+  totalBytes: number
+  message?: string
+}
+
 // ---------------- 文件版本 ----------------
 /** 原位置复制的两种模式：增加版本号 / 增加分支。 */
 export type FileCopyMode = 'version' | 'branch'
@@ -347,6 +414,8 @@ export interface AppSettings {
   /** 摄影：默认套餐含精修张数与加片单价。 */
   photoQuotaIncluded?: number
   photoExtraPrice?: number
+  /** 打开 RAW 时使用的软件：ask = 每次询问，default = 系统默认程序。 */
+  rawOpenApp?: 'ask' | 'photoshop' | 'lightroom' | 'default'
 }
 
 /** 缓存占用统计（字节）。 */
@@ -1175,6 +1244,10 @@ export const CH = {
   fileThumbSmall: 'files:thumbSmall',
   /** 选片台全屏预览：按长边 2000 生成 JPEG（支持 RAW 内嵌预览，剥离 EXIF）。 */
   filePreview: 'files:previewDataUrl',
+  /** 用 PS / LR / 系统默认程序打开 RAW（JPG 自动找同名 RAW）。 */
+  fileOpenRaw: 'files:openRaw',
+  /** 修改单张照片的拍摄场次（sessionId=null 表示取消归组）。 */
+  fileSetSession: 'files:setSession',
   imageThumb: 'files:imageThumb',
   // AI 解析
   aiParse: 'ai:parse',
@@ -1190,6 +1263,9 @@ export const CH = {
   // 导出
   exportRun: 'export:run',
   exportChooseDir: 'export:chooseDir',
+  /** 摄影版一键导出：预览图 / 交付图 / 清单。 */
+  photoExportRun: 'photoExport:run',
+  photoExportChooseDir: 'photoExport:chooseDir',
   // 报价单
   quotationList: 'quotation:list',
   quotationSave: 'quotation:save',

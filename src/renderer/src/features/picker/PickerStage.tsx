@@ -232,6 +232,8 @@ export interface PickerStageProps {
   projectId?: string | null
   /** 从图片管理双击进入时，直接定位到这张照片。 */
   initialFileId?: string
+  /** 从图片管理双击进入时直接打开全屏选片；关闭全屏即返回图片管理。 */
+  initialFullscreen?: boolean
   /** 作为图片管理子页面时的返回入口；不传则独立页面显示。 */
   onExit?: () => void
 }
@@ -239,6 +241,7 @@ export interface PickerStageProps {
 export default function PickerStage({
   projectId: projectIdProp,
   initialFileId,
+  initialFullscreen = false,
   onExit
 }: PickerStageProps): JSX.Element {
   const storeProjectId = useAppStore((state) => state.currentProjectId)
@@ -508,8 +511,10 @@ export default function PickerStage({
 
   // 当前照片被筛选 / 删除后自动退出全屏，避免停在一张空白大图上。
   useEffect(() => {
-    if (zoomOpen && !activeFile) setZoomOpen(false)
-  }, [zoomOpen, activeFile])
+    if (!zoomOpen || activeFile) return
+    setZoomOpen(false)
+    if (initialFullscreen) onExit?.()
+  }, [zoomOpen, activeFile, initialFullscreen, onExit])
 
   const quota = useMemo(() => {
     const selected = files.filter((file) => statusOf(file) === 'selected').length
@@ -639,6 +644,7 @@ export default function PickerStage({
         if (zoomOpen) {
           event.preventDefault()
           setZoomOpen(false)
+          if (initialFullscreen) onExit?.()
         } else if (compareIds) {
           event.preventDefault()
           setCompareIds(null)
@@ -686,7 +692,7 @@ export default function PickerStage({
     return () => window.removeEventListener('keydown', handleKeyDown)
     // setSingleStatus 在下方定义，闭包引用的是最新渲染的函数；依赖列表保持事件监听按需重建。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, filtered, activeId, activeFile, noteDraft, zoomOpen, compareIds, previewOpen, visibleCount])
+  }, [data, filtered, activeId, activeFile, noteDraft, zoomOpen, compareIds, previewOpen, visibleCount, initialFullscreen, onExit])
 
   const notify = useCallback((text: string, force = false): void => {
     const now = Date.now()
@@ -769,6 +775,19 @@ export default function PickerStage({
     setActiveId(fileId)
     setZoomOpen(true)
   }, [])
+
+  /** 关闭全屏：作为图片管理入口时直接返回，不再露出选片台页面。 */
+  const closeFullscreen = useCallback((): void => {
+    setZoomOpen(false)
+    if (initialFullscreen) onExit?.()
+  }, [initialFullscreen, onExit])
+
+  // 图片管理双击：数据就绪后直接进入全屏选片。
+  useEffect(() => {
+    if (!initialFullscreen || !initialFileId || !data) return
+    if (!files.some((file) => file.id === initialFileId)) return
+    setZoomOpen(true)
+  }, [initialFullscreen, initialFileId, data, files])
 
   const selectAllFiltered = useCallback((): void => {
     setCheckedIds(new Set(filtered.map((file) => file.id)))
@@ -1265,7 +1284,7 @@ export default function PickerStage({
                 className="picker-fs-exit"
                 type="text"
                 icon={<CloseOutlined />}
-                onClick={() => setZoomOpen(false)}
+                onClick={closeFullscreen}
               >
                 退出全屏
               </Button>
@@ -1283,7 +1302,7 @@ export default function PickerStage({
             <LeftOutlined />
           </button>
 
-          <div className="picker-fs-stage" onDoubleClick={() => setZoomOpen(false)}>
+          <div className="picker-fs-stage" onDoubleClick={closeFullscreen}>
             {activeBig ? (
               <img
                 className="picker-fs-img"
@@ -1369,7 +1388,7 @@ export default function PickerStage({
                 <kbd>→</kbd>
                 <span>下一张</span>
               </button>
-              <button type="button" className="picker-fs-key" onClick={() => setZoomOpen(false)}>
+              <button type="button" className="picker-fs-key" onClick={closeFullscreen}>
                 <kbd>Esc</kbd>
                 <span>退出</span>
               </button>

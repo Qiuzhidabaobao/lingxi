@@ -318,6 +318,13 @@ export function registerSettingsIpc(): void {
           if (!Number.isFinite(value)) return fail('加片单价无效')
           next.photoExtraPrice = Math.min(100000, Math.max(0, value))
         }
+        if (patch.rawOpenApp !== undefined) {
+          const allowed = ['ask', 'photoshop', 'lightroom', 'default'] as const
+          if (!allowed.includes(patch.rawOpenApp as (typeof allowed)[number])) {
+            return fail('RAW 打开方式无效')
+          }
+          next.rawOpenApp = patch.rawOpenApp
+        }
 
         store.data.settings = next
         store.save()

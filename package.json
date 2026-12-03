@@ -1,6 +1,6 @@
 {
   "name": "design-file-manager",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "秋栀大宝宝",
@@ -147,5 +147,5 @@
   "engines": {
     "node": ">=22.12.0"
   },
-  "_changeNotice": "2026-12-03: Release 1.0.0 adds the industry profile layer, photography workflow (sessions, picker, pick packages), and startup update check."
+  "_changeNotice": "2026-12-03: Release 1.1.0 adds RAW open-with, photo context menu, direct fullscreen picking, and photography export."
 }

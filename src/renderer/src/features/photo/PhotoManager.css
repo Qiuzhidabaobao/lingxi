@@ -1,4 +1,5 @@
 /* 2026-12-03 · 1.0.0 摄影版「图片管理」：页头 / 筛选条 / 批量条 / 缩略图网格 / 初筛抽屉的视觉规范。 */
+/* 2026-12-03 · 1.0.1 增加右键菜单三个弹窗（打开 RAW / 文件标注 / 修改场次）的样式。 */
 
 .photo-manager {
   display: flex;
@@ -468,6 +469,71 @@
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+/* ---------------- 右键菜单弹窗（打开 RAW / 文件标注 / 修改场次） ---------------- */
+
+.photo-modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.photo-modal-file {
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.photo-modal-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.photo-modal-hint {
+  display: block;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.photo-raw-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.photo-raw-target {
+  font-size: 13px;
+  word-break: break-all;
+}
+
+.photo-raw-desc {
+  display: block;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.photo-label-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow: auto;
+  padding: 2px 0;
+}
+
+.photo-label-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  vertical-align: middle;
+  border-radius: 50%;
+}
+
+.photo-session-select {
+  width: 100%;
 }
 
 /* ---------------- 窄屏 ---------------- */
