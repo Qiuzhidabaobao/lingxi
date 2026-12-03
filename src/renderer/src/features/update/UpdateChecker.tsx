@@ -1,185 +1,176 @@
-// 2026-12-03 · 1.0.0 启动时静默检查 GitHub 新版本，有更新时弹窗询问是否下载。
+// 2026-12-03 · 1.1.1 启动检查更新后直接下载安装包，下载完成再询问是否更新（不跳转 GitHub）。
 import { useEffect } from 'react'
-import { Button, Modal, Typography, message } from 'antd'
+import { Modal, Progress, Space, Typography, message } from 'antd'
 import { api } from '@/api'
-import type { UpdateInfo } from '@shared/types'
+import type { UpdateDownloadResult, UpdateInfo } from '@shared/types'
+import { EVT } from '@shared/types'
+
+const { Text } = Typography
 
 /** 启动后延迟检查：避开启动扫描与首屏渲染的资源竞争。 */
 const STARTUP_DELAY_MS = 1500
-/** release notes 最多展示 4000 字，超长截断。 */
+/** release notes 最多展示 4000 字。 */
 const MAX_RELEASE_NOTES_CHARS = 4000
 
-/** 一次会话只自动弹一次（模块级，跨组件重挂载仍然有效）。 */
+/** 一次会话只自动触发一次更新流程。 */
 let autoPrompted = false
-/** 当前打开的更新弹窗：手动 / 自动同时返回时只保留一个，避免弹窗叠在一起。 */
-let activeModal: ReturnType<typeof Modal.info> | null = null
-/** 手动检查进行中时复用同一个 Promise，避免重复请求 / 重复弹窗。 */
+/** 手动检查进行中时复用同一个 Promise。 */
 let manualCheck: Promise<UpdateInfo | null> | null = null
+/** 同一时间只允许一个下载 / 询问流程。 */
+let activeFlow = false
 
-/** 统一取可读错误文本。 */
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback
 }
 
-/** 发布日期：能解析就按本地时间展示，否则原样显示。 */
-function formatPublishedAt(raw?: string): string {
-  if (!raw) return '未知'
-  const date = new Date(raw)
-  if (Number.isNaN(date.getTime())) return raw
-  return date.toLocaleString('zh-CN', { hour12: false })
+/** 字节数格式化。 */
+function formatSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
 
-/** release notes 纯文本：空内容给出占位，超过 4000 字截断并标注。 */
-function releaseNotesText(info: UpdateInfo): string {
-  const raw = (info.releaseNotes ?? '').trim()
-  if (!raw) return '（该版本没有提供更新说明）'
-  if (raw.length <= MAX_RELEASE_NOTES_CHARS) return raw
-  return `${raw.slice(0, MAX_RELEASE_NOTES_CHARS)}\n…（更新说明过长，已截断）`
-}
-
-/** 弹窗正文：当前版本、发布日期与纯文本更新说明（不使用 dangerouslySetInnerHTML）。 */
-function UpdateContent({ info }: { info: UpdateInfo }): JSX.Element {
+/** 安装包下载进度面板（Modal.update 时重新渲染）。 */
+function DownloadPanel(props: {
+  info: UpdateInfo
+  percent: number
+  received: number
+  total: number
+}): JSX.Element {
+  const { info, percent, received, total } = props
   return (
-    <div>
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 16px', marginBottom: 12 }}>
-        <Typography.Text>当前版本：v{info.currentVersion}</Typography.Text>
-        <Typography.Text type="secondary">
-          发布日期：{formatPublishedAt(info.publishedAt)}
-        </Typography.Text>
-      </div>
-      <Typography.Text strong>更新内容</Typography.Text>
-      <div
-        style={{
-          marginTop: 8,
-          maxHeight: 260,
-          overflow: 'auto',
-          whiteSpace: 'pre-wrap',
-          wordBreak: 'break-word',
-          background: '#fafafa',
-          border: '1px solid #f0f0f0',
-          borderRadius: 6,
-          padding: '8px 12px',
-          fontSize: 13,
-          lineHeight: 1.7
-        }}
-      >
-        {releaseNotesText(info)}
-      </div>
-    </div>
+    <Space direction="vertical" size={10} style={{ width: '100%' }}>
+      <Text>
+        正在下载新版本 <Text strong>v{info.latestVersion}</Text> 的安装包，下载完成后会自动询问是否更新。
+      </Text>
+      <Progress percent={percent} status={percent >= 100 ? 'success' : 'active'} />
+      <Text type="secondary" style={{ fontSize: 12 }}>
+        {formatSize(received)}
+        {total > 0 ? ` / ${formatSize(total)}` : ''}
+        {' · 可关闭此窗口，下载会在后台继续'}
+      </Text>
+    </Space>
   )
 }
 
-/** 打开下载页：主进程会校验域名后交给系统浏览器。 */
-async function openDownload(info: UpdateInfo): Promise<void> {
-  try {
-    const res = await api.update.open(info.releaseUrl)
-    if (!res.ok) message.error(res.error || '无法打开下载页面')
-  } catch (error) {
-    message.error(errorMessage(error, '无法打开下载页面'))
-  }
-}
-
-/** 跳过该版本：写入设置后本次会话不再提示该版本。 */
-async function skipVersion(info: UpdateInfo): Promise<void> {
-  try {
-    const res = await api.update.skip(info.latestVersion)
-    if (!res.ok) {
-      message.error(res.error || '跳过该版本失败')
-      return
+/** 下载成功后询问是否立即安装。 */
+function askInstall(info: UpdateInfo, result: UpdateDownloadResult): void {
+  const notes = (info.releaseNotes ?? '').trim()
+  Modal.confirm({
+    title: `新版本 v${info.latestVersion} 已下载`,
+    width: 520,
+    content: (
+      <Space direction="vertical" size={8} style={{ width: '100%' }}>
+        <Text>
+          安装包：{result.fileName}（{formatSize(result.size)}）
+        </Text>
+        {notes && (
+          <Text type="secondary" style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>
+            {notes.length > MAX_RELEASE_NOTES_CHARS
+              ? `${notes.slice(0, MAX_RELEASE_NOTES_CHARS)}…`
+              : notes}
+          </Text>
+        )}
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          点击「立即更新」将启动安装程序并退出当前软件；已保存的数据不会丢失。
+        </Text>
+      </Space>
+    ),
+    okText: '立即更新',
+    cancelText: '稍后',
+    onOk: async () => {
+      try {
+        const res = await api.update.install()
+        if (!res.ok) {
+          message.error(res.error || '启动安装程序失败')
+          return
+        }
+        message.success('正在启动安装程序，软件即将退出…')
+      } catch (error) {
+        message.error(errorMessage(error, '启动安装程序失败'))
+      }
     }
-    message.success(`已跳过 v${info.latestVersion}，新版本发布后仍会提示`)
-  } catch (error) {
-    message.error(errorMessage(error, '跳过该版本失败'))
-  }
+  })
 }
 
-/**
- * 展示更新弹窗（自动检查与手动检查共用）。
- * 用 Modal.info + 自定义 footer 提供「稍后 / 跳过此版本 / 去下载」三个按钮。
- */
-function showUpdateModal(info: UpdateInfo): void {
-  // 同一时间只保留一个更新弹窗：旧的直接关掉，避免手动 / 自动检查同时返回时叠两层
-  activeModal?.destroy()
-  activeModal = null
+/** 下载失败：重试或稍后。 */
+function askRetry(info: UpdateInfo, reason: string): void {
+  Modal.confirm({
+    title: '更新包下载失败',
+    content: reason,
+    okText: '重新下载',
+    cancelText: '稍后',
+    onOk: () => {
+      void startUpdateFlow(info)
+    }
+  })
+}
 
-  let instance: ReturnType<typeof Modal.info> | null = null
-  const close = (): void => {
-    instance?.destroy()
-    if (activeModal === instance) activeModal = null
-    instance = null
-  }
-  instance = Modal.info({
+/** 发现新版本后：先自动下载安装包，下载完成再询问是否更新。 */
+async function startUpdateFlow(info: UpdateInfo): Promise<void> {
+  if (activeFlow) return
+  activeFlow = true
+  let offProgress: (() => void) | null = null
+  let percent = 0
+  let received = 0
+  let total = 0
+  let closed = false
+
+  const modal = Modal.info({
     title: `发现新版本 v${info.latestVersion}`,
-    width: 560,
-    content: <UpdateContent info={info} />,
+    width: 520,
     closable: true,
     maskClosable: false,
-    // 点右上角关闭时也清掉引用，避免后续 destroy 指向已关闭的弹窗
+    keyboard: false,
     afterClose: () => {
-      if (activeModal === instance) activeModal = null
+      // 用户手动关闭进度窗口：只停止刷新，下载继续；完成后仍会询问是否更新。
+      closed = true
     },
-    footer: (
-      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-        <Button onClick={close}>稍后</Button>
-        <Button
-          onClick={() => {
-            close()
-            void skipVersion(info)
-          }}
-        >
-          跳过此版本
-        </Button>
-        <Button
-          type="primary"
-          onClick={() => {
-            close()
-            void openDownload(info)
-          }}
-        >
-          去下载
-        </Button>
-      </div>
-    )
+    content: <DownloadPanel info={info} percent={0} received={0} total={0} />
   })
-  activeModal = instance
-}
+  const updateContent = (): void => {
+    if (closed) return
+    modal.update({
+      content: (
+        <DownloadPanel info={info} percent={percent} received={received} total={total} />
+      )
+    })
+  }
 
-/** 手动检查：设置页调用；有更新弹同一个弹窗，无更新给出成功提示。 */
-async function runManualCheck(): Promise<UpdateInfo | null> {
+  offProgress = window.api.on(EVT.updateProgress, (raw) => {
+    const progress = raw as { version?: string; received?: number; total?: number; percent?: number }
+    if (progress?.version && progress.version !== info.latestVersion) return
+    received = Number(progress?.received) || 0
+    total = Number(progress?.total) || 0
+    percent = Math.min(100, Math.max(0, Number(progress?.percent) || 0))
+    updateContent()
+  })
+
   try {
-    const res = await api.update.check(true)
+    const res = await api.update.download(info.latestVersion)
+    closed = true
+    offProgress?.()
+    offProgress = null
+    modal.destroy()
     if (!res.ok || !res.data) {
-      message.error(res.error || '检查更新失败')
-      return null
+      askRetry(info, res.error || '未知错误')
+      return
     }
-    const info = res.data
-    if (info.hasUpdate) {
-      // 手动确认过就不再重复自动弹窗
-      autoPrompted = true
-      showUpdateModal(info)
-    } else {
-      message.success('已是最新版本')
-    }
-    return info
+    askInstall(info, res.data)
   } catch (error) {
-    message.error(errorMessage(error, '检查更新失败'))
-    return null
+    closed = true
+    offProgress?.()
+    offProgress = null
+    modal.destroy()
+    askRetry(info, errorMessage(error, '未知错误'))
+  } finally {
+    offProgress?.()
+    activeFlow = false
   }
 }
 
-/** 供设置页「检查更新」按钮调用：返回检查结果，失败返回 null。 */
-export async function checkForUpdatesManually(): Promise<UpdateInfo | null> {
-  if (manualCheck) return manualCheck
-  manualCheck = runManualCheck().finally(() => {
-    manualCheck = null
-  })
-  return manualCheck
-}
-
-/**
- * 启动时检查：延迟 1.5 秒读取设置，仅在允许自动检查、且该版本没被跳过时提示。
- * 任何失败都静默处理，不打扰用户（主进程会记录日志）。
- */
+/** 启动检查：有更新且未被跳过时，直接进入下载流程。 */
 async function runStartupCheck(isAlive: () => boolean): Promise<void> {
   try {
     const settingsRes = await api.settings.get()
@@ -197,13 +188,44 @@ async function runStartupCheck(isAlive: () => boolean): Promise<void> {
     if (skipped && skipped === info.latestVersion) return
     if (autoPrompted) return
     autoPrompted = true
-    showUpdateModal(info)
+    void startUpdateFlow(info)
   } catch {
     // 启动检查失败保持静默：不打扰用户，详情见主进程日志。
   }
 }
 
-/** App 顶层挂载的启动检查组件：不渲染任何内容，仅负责延迟检查与弹窗。 */
+/** 手动检查：忽略缓存，发现新版本后走同一套下载 / 询问流程。 */
+async function runManualCheck(): Promise<UpdateInfo | null> {
+  try {
+    const res = await api.update.check(true)
+    if (!res.ok || !res.data) {
+      message.error(res.error || '检查更新失败')
+      return null
+    }
+    const info = res.data
+    if (!info.hasUpdate) {
+      message.success('已是最新版本')
+      return info
+    }
+    autoPrompted = true
+    void startUpdateFlow(info)
+    return info
+  } catch (error) {
+    message.error(errorMessage(error, '检查更新失败'))
+    return null
+  }
+}
+
+/** 供设置页「检查更新」按钮调用。 */
+export async function checkForUpdatesManually(): Promise<UpdateInfo | null> {
+  if (manualCheck) return manualCheck
+  manualCheck = runManualCheck().finally(() => {
+    manualCheck = null
+  })
+  return manualCheck
+}
+
+/** App 顶层挂载的启动检查组件：不渲染内容，只负责延迟检查与更新流程。 */
 export default function UpdateChecker(): JSX.Element | null {
   useEffect(() => {
     let alive = true

@@ -1,10 +1,19 @@
 // 2026-12-03 · 1.0.0 启动时从 GitHub 检查最新版本，支持打开下载页与跳过指定版本。
 import { app, shell } from 'electron'
-import type { IpcResult, UpdateAsset, UpdateInfo } from '@shared/types'
-import { CH } from '@shared/types'
+import { createWriteStream, existsSync, mkdirSync, statSync } from 'fs'
+import { basename, join } from 'path'
+import type {
+  IpcResult,
+  UpdateAsset,
+  UpdateDownloadResult,
+  UpdateInfo,
+  UpdateProgress
+} from '@shared/types'
+import { CH, EVT } from '@shared/types'
 import { APP_REPO_URL } from '@shared/about'
 import { handleIpc } from '@/util/ipc'
 import { store } from '@/store'
+import { getMainWindow } from '@/window/state'
 import { logInfo, logWarn } from '@/util/logger'
 
 /** GitHub 仓库 slug（与 src/shared/about.ts 的仓库地址保持一致）。 */
@@ -348,7 +357,179 @@ function checkUpdate(force: boolean): Promise<IpcResult<UpdateInfo>> {
   return inflight
 }
 
-/** 注册自动更新相关的 3 个 IPC 通道。 */
+/** 最近一次下载完成的安装包：updateInstall 只接受这里记录的路径。 */
+let downloadedPackage: (UpdateDownloadResult & { at: number }) | null = null
+
+/** 从 Release assets 中挑选 Windows 安装包：优先 Setup，其次任意 Lingxi exe。 */
+function pickInstallerAsset(assets: UpdateAsset[]): UpdateAsset | null {
+  const exes = assets.filter(
+    (asset) => /\.exe$/i.test(asset.name) && !/\.blockmap$/i.test(asset.name)
+  )
+  return (
+    exes.find((asset) => /setup/i.test(asset.name)) ??
+    exes.find((asset) => /lingxi/i.test(asset.name)) ??
+    exes[0] ??
+    null
+  )
+}
+
+/** 下载进度推送：窗口不存在时静默丢弃。 */
+function sendProgress(progress: UpdateProgress): void {
+  const win = getMainWindow()
+  if (!win) return
+  try {
+    win.webContents.send(EVT.updateProgress, progress)
+  } catch {
+    /* 窗口正在关闭时忽略 */
+  }
+}
+
+/** 把远程安装包流式写入临时目录，边下边报进度；支持断点续传。 */
+async function downloadInstaller(
+  asset: UpdateAsset,
+  destPath: string,
+  version: string,
+  startOffset: number
+): Promise<number> {
+  const controller = new AbortController()
+  // 空闲超时：连续 2 分钟没有任何新数据才中止；慢速但仍在下载的连接不会被误杀。
+  let lastActivity = Date.now()
+  const idleTimer = setInterval(() => {
+    if (Date.now() - lastActivity > 2 * 60 * 1000) controller.abort()
+  }, 10_000)
+  try {
+    const headers: Record<string, string> = {
+      'User-Agent': 'lingxi-updater',
+      Accept: 'application/octet-stream'
+    }
+    if (startOffset > 0) headers.Range = `bytes=${startOffset}-`
+    const response = await fetch(asset.url, {
+      method: 'GET',
+      headers,
+      redirect: 'follow',
+      signal: controller.signal
+    })
+    if (!response.ok || !response.body) {
+      throw new Error(`下载安装包失败：HTTP ${response.status}`)
+    }
+    // 服务端不支持 Range 时会返回 200 + 全量内容：从头覆盖写。
+    const append = startOffset > 0 && response.status === 206
+    const base = append ? startOffset : 0
+    const headerTotal = Number(response.headers.get('content-length') ?? '')
+    const total =
+      asset.size && asset.size > 0
+        ? asset.size
+        : Number.isFinite(headerTotal)
+          ? headerTotal + base
+          : 0
+    const file = createWriteStream(destPath, append ? { flags: 'a' } : undefined)
+    let received = base
+    let lastSentAt = 0
+    let lastSentBytes = base
+    try {
+      const reader = (response.body as unknown as {
+        getReader(): {
+          read(): Promise<{ done: boolean; value?: Uint8Array }>
+          cancel(): Promise<void>
+        }
+      }).getReader()
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value) continue
+        lastActivity = Date.now()
+        const chunk = Buffer.from(value)
+        received += chunk.length
+        if (!file.write(chunk)) {
+          await new Promise<void>((resolve) => file.once('drain', () => resolve()))
+        }
+        const now = Date.now()
+        if (now - lastSentAt >= 200 || received - lastSentBytes >= 2 * 1024 * 1024) {
+          lastSentAt = now
+          lastSentBytes = received
+          sendProgress({
+            version,
+            received,
+            total,
+            percent: total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0
+          })
+        }
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        file.once('error', reject)
+        file.end(() => resolve())
+      })
+    }
+    sendProgress({
+      version,
+      received,
+      total: total || received,
+      percent: 100
+    })
+    if (received <= 0) throw new Error('下载的安装包为空')
+    if (asset.size && asset.size > 0 && received !== asset.size) {
+      throw new Error('安装包下载不完整，请重试')
+    }
+    return received
+  } finally {
+    clearInterval(idleTimer)
+  }
+}
+
+/** 下载指定版本安装包；成功后记录路径供 updateInstall 使用。 */
+async function downloadUpdate(versionArg: unknown): Promise<IpcResult<UpdateDownloadResult>> {
+  const version = normalizeVersion(versionArg)
+  if (!version) return fail('版本号格式不正确，无法下载更新')
+  let info = cache && cache.info.latestVersion === version ? cache.info : null
+  if (!info) {
+    const checked = await checkUpdate(false)
+    if (!checked.ok || !checked.data) return fail(checked.error || '检查更新失败')
+    info = checked.data
+  }
+  if (!info.hasUpdate && info.latestVersion !== version) {
+    return fail('当前没有可下载的新版本')
+  }
+  const asset = pickInstallerAsset(info.assets)
+  if (!asset) return fail('该版本没有提供 Windows 安装包，请稍后重试')
+  if (!isHttpsUrl(asset.url)) return fail('安装包下载地址不安全，已取消')
+
+  const dir = join(app.getPath('temp'), 'lingxi-update', version)
+  mkdirSync(dir, { recursive: true })
+  const fileName = basename(asset.name).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+  const destPath = join(dir, fileName)
+  let existingSize = 0
+  if (existsSync(destPath)) {
+    try {
+      existingSize = statSync(destPath).size
+    } catch {
+      existingSize = 0
+    }
+    if (existingSize > 0 && (!asset.size || existingSize === asset.size)) {
+      const result: UpdateDownloadResult = {
+        version,
+        fileName,
+        path: destPath,
+        size: existingSize
+      }
+      downloadedPackage = { ...result, at: Date.now() }
+      sendProgress({ version, received: existingSize, total: existingSize, percent: 100 })
+      return ok(result)
+    }
+  }
+  // 上次未下完且大小仍然合理：从已有字节处续传；异常大小则从头覆盖。
+  const startOffset =
+    existingSize > 0 && (!asset.size || existingSize < asset.size) ? existingSize : 0
+
+  logInfo('开始下载更新包', { version, asset: asset.name, size: asset.size, startOffset })
+  const size = await downloadInstaller(asset, destPath, version, startOffset)
+  const result: UpdateDownloadResult = { version, fileName, path: destPath, size }
+  downloadedPackage = { ...result, at: Date.now() }
+  logInfo('更新包下载完成', { version, path: destPath, size })
+  return ok(result)
+}
+
+/** 注册自动更新相关的 5 个 IPC 通道。 */
 export function registerUpdateIpc(): void {
   // 检查最新版本：是否自动检查由渲染端读取设置后决定，主进程不主动弹窗
   handleIpc(
@@ -362,7 +543,34 @@ export function registerUpdateIpc(): void {
     }
   )
 
-  // 打开下载页：不传 url 时用最近一次检查得到的 Release 地址
+  // 下载安装包：渲染端在发现新版本后自动调用，进度通过 EVT.updateProgress 推送
+  handleIpc(
+    CH.updateDownload,
+    async (_e, args?: { version?: string }): Promise<IpcResult<UpdateDownloadResult>> => {
+      try {
+        return await downloadUpdate(args?.version)
+      } catch (error) {
+        return fail(`下载更新包失败：${errorMessage(error)}`)
+      }
+    }
+  )
+
+  // 启动已下载的安装包并退出软件；只接受本进程记录过的路径
+  handleIpc(CH.updateInstall, async (): Promise<IpcResult<null>> => {
+    try {
+      const pkg = downloadedPackage
+      if (!pkg || !existsSync(pkg.path)) return fail('安装包尚未下载完成，请重新检查更新')
+      const error = await shell.openPath(pkg.path)
+      if (error) return fail(`启动安装程序失败：${error}`)
+      logInfo('已启动更新安装包，准备退出软件', { version: pkg.version, path: pkg.path })
+      setTimeout(() => app.quit(), 800)
+      return ok(null)
+    } catch (error) {
+      return fail(`启动安装程序失败：${errorMessage(error)}`)
+    }
+  })
+
+  // 打开下载页：仅保留兼容通道，UI 不再跳转浏览器
   handleIpc(CH.updateOpen, async (_e, args?: { url?: string }): Promise<IpcResult<null>> => {
     try {
       const raw = typeof args?.url === 'string' ? args.url.trim() : ''

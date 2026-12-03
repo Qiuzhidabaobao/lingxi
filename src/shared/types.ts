@@ -483,7 +483,9 @@ export const EVT = {
   scanProgress: 'scan:progress',
   propertiesChanged: 'properties:changed',
   /** 截图覆盖层确认后，主进程把裁剪结果推给主窗口。 */
-  screenshotResult: 'screenshot:result'
+  screenshotResult: 'screenshot:result',
+  /** 更新包下载进度（主进程 → 渲染进程）。 */
+  updateProgress: 'update:progress'
 } as const
 
 // ---------------- 导出 ----------------
@@ -1179,6 +1181,22 @@ export interface UpdateInfo {
   checkedAt: number
 }
 
+/** 更新包下载结果。 */
+export interface UpdateDownloadResult {
+  version: string
+  fileName: string
+  path: string
+  size: number
+}
+
+/** 更新包下载进度（百分比 0–100；total=0 表示服务端未给长度）。 */
+export interface UpdateProgress {
+  version: string
+  received: number
+  total: number
+  percent: number
+}
+
 // ---------------- 统一结果包装 ----------------
 export interface IpcResult<T = unknown> {
   ok: boolean
@@ -1343,6 +1361,10 @@ export const CH = {
   updateCheck: 'update:check',
   updateOpen: 'update:open',
   updateSkip: 'update:skip',
+  /** 下载当前版本对应的安装包到临时目录。 */
+  updateDownload: 'update:download',
+  /** 启动已下载的安装包并退出软件。 */
+  updateInstall: 'update:install',
   // 窗口
   windowGetAlwaysOnTop: 'window:getAlwaysOnTop',
   windowSetAlwaysOnTop: 'window:setAlwaysOnTop',
