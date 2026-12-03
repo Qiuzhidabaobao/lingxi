@@ -133,7 +133,7 @@ const DETAIL_CLICK_DELAY_MS = 500
 /** 「管理标注」里新增 / 编辑标注时的默认颜色。 */
 const DEFAULT_LABEL_COLOR = '#1677ff'
 
-type ViewMode = 'grid' | 'list' | 'folder' | 'type'
+type ViewMode = 'grid' | 'list' | 'folder'
 type DocxState = 'idle' | 'loading' | 'ok' | 'error'
 type SortKey = 'name' | 'versionCount'
 type SortOrder = 'ascend' | 'descend'
@@ -296,7 +296,7 @@ function flattenCategories(categories: Category[]): SelectOption[] {
 }
 
 // =====================================================================
-// 扁平行模型：网格 / 列表 = 每个文件一行；文件夹 / 类型 = 分组标题行 + 文件行
+// 扁平行模型：网格 / 列表 = 每个文件一行；文件夹 = 分组标题行 + 文件行
 // =====================================================================
 
 type Row =
@@ -308,8 +308,6 @@ type Row =
       label: string
       count: number
       collapsed: boolean
-      /** true 表示这是「文件类型」分组行（文件夹视图为 false / 缺省）。 */
-      isType?: boolean
     }
 
 // =====================================================================
@@ -850,7 +848,7 @@ const FolderListRow = memo(function FolderListRow({
 
 // ---------------------------------------------------------------------
 // 分组视图：分组标题行 + 文件行（点击标题行折叠 / 展开）
-// 文件夹视图按目录分组，类型视图按文件类型分组，两者复用同一套行组件。
+// 文件夹视图按目录分组：标题行 + 文件行复用同一套行组件。
 // ---------------------------------------------------------------------
 
 interface FolderGroupHeaderProps {
@@ -858,8 +856,6 @@ interface FolderGroupHeaderProps {
   label: string
   count: number
   collapsed: boolean
-  /** true 表示「文件类型」分组：图标 / 颜色与文件夹分组区分。 */
-  isType?: boolean
   onToggle: (dirKey: string) => void
 }
 
@@ -868,7 +864,6 @@ const FolderGroupHeader = memo(function FolderGroupHeader({
   label,
   count,
   collapsed,
-  isType,
   onToggle
 }: FolderGroupHeaderProps): JSX.Element {
   return (
@@ -898,13 +893,7 @@ const FolderGroupHeader = memo(function FolderGroupHeader({
       <span style={{ width: 14, color: '#8c8c8c' }}>
         {collapsed ? <RightOutlined /> : <DownOutlined />}
       </span>
-      {isType ? (
-        collapsed ? (
-          <TagsOutlined style={{ color: '#1677ff' }} />
-        ) : (
-          <AppstoreOutlined style={{ color: '#1677ff' }} />
-        )
-      ) : collapsed ? (
+      {collapsed ? (
         <FolderOutlined style={{ color: '#faad14' }} />
       ) : (
         <FolderOpenOutlined style={{ color: '#faad14' }} />
@@ -1573,33 +1562,15 @@ export default function FileLibrary(): JSX.Element {
     return visible
   }, [directories, sortedFiles, search])
 
-  // 类型视图分组：按扩展名分组（顺序跟 FILE_TYPE_GROUPS 一致），仅用于分组展示。
-  const typeGroups = useMemo(() => {
-    const map = new Map<string, ProjectFile[]>()
-    for (const f of sortedFiles) {
-      const key = fileTypeOf(f.ext).key
-      const arr = map.get(key)
-      if (arr) arr.push(f)
-      else map.set(key, [f])
-    }
-    return FILE_TYPE_GROUPS.filter((g) => map.has(g.key)).map((g) => ({
-      key: `type:${g.key}`,
-      label: g.label,
-      files: map.get(g.key) ?? []
-    }))
-  }, [sortedFiles])
+  // 文件夹视图下即使 0 个文件，只要目录索引里有可展示的文件夹，就渲染文件夹分组（不被空态挡住）。
+  const showGroupedTree = view === 'folder' && folderGroups.length > 0
 
-  // 文件夹视图下即使 0 个文件，只要目录索引里有可展示的文件夹，就渲染文件夹分组（不被空态挡住）；
-  // 类型视图同理，有分组时就渲染分组标题行。
-  const showGroupedTree =
-    (view === 'folder' && folderGroups.length > 0) || (view === 'type' && typeGroups.length > 0)
-
-  // 当前视图的扁平行列表：网格 / 列表 = 每个文件一行；文件夹 / 类型 = 标题行 + 文件行
+  // 当前视图的扁平行列表：网格 / 列表 = 每个文件一行；文件夹 = 标题行 + 文件行
   const rows = useMemo<Row[]>(() => {
     if (view === 'grid' || view === 'list') {
       return sortedFiles.map((f) => ({ kind: 'file', key: f.id, file: f }))
     }
-    const source = view === 'type' ? typeGroups : folderGroups
+    const source = folderGroups
     const out: Row[] = []
     for (const group of source) {
       const collapsed = collapsedDirs.includes(group.key)
@@ -1609,14 +1580,13 @@ export default function FileLibrary(): JSX.Element {
         dirKey: group.key,
         label: group.label,
         count: group.files.length,
-        collapsed,
-        isType: view === 'type'
+        collapsed
       })
       if (collapsed) continue
       for (const f of group.files) out.push({ kind: 'file', key: f.id, file: f })
     }
     return out
-  }, [view, sortedFiles, folderGroups, typeGroups, collapsedDirs])
+  }, [view, sortedFiles, folderGroups, collapsedDirs])
 
   const rowsLength = rows.length
   const visibleRows = useMemo(() => rows.slice(0, visibleCount), [rows, visibleCount])
@@ -2812,7 +2782,7 @@ export default function FileLibrary(): JSX.Element {
             label={row.label}
             count={row.count}
             collapsed={row.collapsed}
-            isType={row.isType}
+
             onToggle={handleToggleDir}
           />
         ) : (
@@ -2989,8 +2959,7 @@ export default function FileLibrary(): JSX.Element {
           options={[
             { value: 'grid', label: '网格', icon: <AppstoreOutlined /> },
             { value: 'list', label: '列表', icon: <BarsOutlined /> },
-            { value: 'folder', label: '文件夹', icon: <FolderOutlined /> },
-            { value: 'type', label: '类型', icon: <TagsOutlined /> }
+            { value: 'folder', label: '文件夹', icon: <FolderOutlined /> }
           ]}
         />
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void handleRefresh()}>
