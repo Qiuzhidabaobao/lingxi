@@ -66,6 +66,14 @@ test('行业配置：品牌版逐项等于旧硬编码，摄影版角色名独�
   assert.equal(app.canvasEnabledFor('photo'), false)
   assert.equal(app.canvasEnabledFor('brand'), true)
 
+  // 摄影版菜单把原「文件库 / 选片台 / 拍摄管理」合并成单一「图片管理」
+  assert.deepEqual(app.INDUSTRY_PROFILES.photo.menuKeys, [
+    'photo', 'quotation', 'accounting', 'export', 'github'
+  ])
+  assert.deepEqual(app.INDUSTRY_PROFILES.brand.menuKeys, [
+    'files', 'brand', 'categories', 'quotation', 'accounting', 'export', 'github'
+  ])
+
   assert.equal(app.resolveIndustry(undefined), 'brand')
   assert.equal(app.resolveIndustry('unknown'), 'brand')
   assert.equal(app.resolveIndustry('photo'), 'photo')

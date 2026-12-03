@@ -10,7 +10,8 @@ import {
   BankOutlined,
   BgColorsOutlined,
   CameraOutlined,
-  CalendarOutlined
+  CalendarOutlined,
+  PictureOutlined
 } from '@ant-design/icons'
 import ProjectManager from '@/features/projects/ProjectManager'
 import FileLibrary from '@/features/files/FileLibrary'
@@ -23,6 +24,7 @@ import PropertyBar from '@/features/properties/PropertyBar'
 import BrandLibrary from '@/features/brand/BrandLibrary'
 import PickerStage from '@/features/picker/PickerStage'
 import SessionManager from '@/features/sessions/SessionManager'
+import PhotoManager from '@/features/photo/PhotoManager'
 import { menuKeysFor, resolveIndustry, type Industry } from '@shared/industry'
 
 /** 功能页模块：在左侧菜单中占一项，点击后渲染到内容区。 */
@@ -48,6 +50,7 @@ const MODULES: Record<string, FeatureModule> = {
   projects: { key: 'projects', title: '项目管理', icon: FolderOutlined, component: ProjectManager },
   files: { key: 'files', title: '文件库', icon: FileImageOutlined, component: FileLibrary },
   brand: { key: 'brand', title: '品牌资产', icon: BgColorsOutlined, component: BrandLibrary },
+  photo: { key: 'photo', title: '图片管理', icon: PictureOutlined, component: PhotoManager },
   picker: { key: 'picker', title: '选片台', icon: CameraOutlined, component: PickerStage },
   sessions: {
     key: 'sessions',

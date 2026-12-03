@@ -1,0 +1,213 @@
+/* 2026-12-03 · 1.0.0 同步对比视图：全屏深色浮层、等宽面板网格与共享缩放工具栏的视觉规范。 */
+
+.cmp-root {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: #e5e7eb;
+  background: #0b0d10;
+  overscroll-behavior: contain;
+}
+
+/* ---------------- 顶部工具栏 ---------------- */
+
+.cmp-top {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 18px;
+  background: rgba(15, 18, 22, 0.96);
+  border-bottom: 1px solid #222831;
+}
+
+.cmp-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cmp-title .ant-typography {
+  margin: 0;
+  color: #f3f4f6;
+}
+
+.cmp-count {
+  font-size: 12px;
+  color: #8b949e !important;
+  white-space: nowrap;
+}
+
+.cmp-toolbar {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.cmp-toolbar .ant-btn {
+  color: #d7dee8;
+  background: #161b22;
+  border-color: #2b333d;
+}
+
+.cmp-toolbar .ant-btn:hover {
+  color: #ffffff;
+  border-color: #3b82f6;
+}
+
+.cmp-toolbar .ant-btn-text {
+  background: transparent;
+  border-color: transparent;
+}
+
+.cmp-zoom-value {
+  min-width: 62px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #cbd5e1;
+  text-align: center;
+}
+
+/* ---------------- 面板网格 ---------------- */
+
+.cmp-grid {
+  display: grid;
+  flex: 1;
+  gap: 10px;
+  min-height: 0;
+  padding: 10px;
+}
+
+.cmp-grid[data-count='2'] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.cmp-grid[data-count='3'] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.cmp-grid[data-count='4'] {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.cmp-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #111418;
+  border: 1px solid #1f252d;
+  border-radius: 10px;
+}
+
+.cmp-panel-head {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.03);
+  border-bottom: 1px solid #1f252d;
+}
+
+.cmp-panel-index {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #0b0d10;
+  background: #93c5fd;
+  border-radius: 6px;
+}
+
+.cmp-panel-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  color: #d7dee8 !important;
+}
+
+.cmp-stage {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.cmp-stage.is-dragging {
+  cursor: grabbing;
+}
+
+.cmp-image {
+  display: block;
+  transform-origin: center center;
+  user-select: none;
+  -webkit-user-drag: none;
+  will-change: transform;
+}
+
+.cmp-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.cmp-error {
+  font-size: 12px;
+  color: #f87171;
+}
+
+/* ---------------- 空态与底部提示 ---------------- */
+
+.cmp-empty {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+}
+
+.cmp-empty .ant-empty-description {
+  color: #8b949e;
+}
+
+.cmp-foot {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  padding: 8px 18px;
+  font-size: 11px;
+  color: #6b7280;
+  background: rgba(15, 18, 22, 0.96);
+  border-top: 1px solid #1b2129;
+}
+
+@media (max-width: 960px) {
+  .cmp-grid[data-count='3'],
+  .cmp-grid[data-count='4'] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

@@ -207,6 +207,12 @@ export interface ProjectFile {
   mtime: number
   /** 缩略图路径：相对数据目录（正斜杠）；兼容旧数据的绝对路径。 */
   thumbnailPath?: string
+  /** 缩略图生成时的文件 mtime（毫秒）；与当前 mtime 不一致时视为过期，重新生成。 */
+  thumbnailMtime?: number
+  /** 扫描 / 分析时计算的原文件 sha256（十六进制）；用于精确去重与选片包对账。 */
+  digest?: string
+  /** 计算 digest 时的文件 mtime（毫秒）。 */
+  digestMtime?: number
   /**
    * .ai 缩略图判定结果（0.29.3 起落盘，避免每次滚动都重新解析）：
    * - 缺省 = 还没用新逻辑判定过（旧数据），磁盘缩略图不可信，需要重新解析一次；

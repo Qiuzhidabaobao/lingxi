@@ -8,7 +8,6 @@ import {
   Checkbox,
   Empty,
   Input,
-  Modal,
   Segmented,
   Select,
   Skeleton,
@@ -20,6 +19,7 @@ import {
   message
 } from 'antd'
 import {
+  ArrowLeftOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
   CloseOutlined,
@@ -50,6 +50,8 @@ import type {
 import PickPackageDialog from './PickPackageDialog'
 import ImportPreviewDialog from './ImportPreviewDialog'
 import PickRoundDrawer from './PickRoundDrawer'
+import CompareViewer from '@/features/photo/CompareViewer'
+import DiffHeatmap from '@/features/photo/DiffHeatmap'
 import './PickerStage.css'
 
 const { Text } = Typography
@@ -228,9 +230,17 @@ const PickCard = memo(function PickCard({
 export interface PickerStageProps {
   /** 可选：不传时回退到全局当前项目，方便菜单注册表统一渲染。 */
   projectId?: string | null
+  /** 从图片管理双击进入时，直接定位到这张照片。 */
+  initialFileId?: string
+  /** 作为图片管理子页面时的返回入口；不传则独立页面显示。 */
+  onExit?: () => void
 }
 
-export default function PickerStage({ projectId: projectIdProp }: PickerStageProps): JSX.Element {
+export default function PickerStage({
+  projectId: projectIdProp,
+  initialFileId,
+  onExit
+}: PickerStageProps): JSX.Element {
   const storeProjectId = useAppStore((state) => state.currentProjectId)
   const projectId = projectIdProp ?? storeProjectId
 
@@ -249,6 +259,9 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
   const [previewOpen, setPreviewOpen] = useState(true)
   const [zoomOpen, setZoomOpen] = useState(false)
   const [compareIds, setCompareIds] = useState<string[] | null>(null)
+  /** 差异热图：勾选恰好 2 张时可用；等大图加载完再打开，避免拿到空 src。 */
+  const [diffPending, setDiffPending] = useState(false)
+  const [diffOpen, setDiffOpen] = useState(false)
 
   const [packageOpen, setPackageOpen] = useState(false)
   const [roundsOpen, setRoundsOpen] = useState(false)
@@ -279,6 +292,8 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
 
   const bigCacheRef = useRef<Map<string, string>>(new Map())
   const bigInflightRef = useRef<Set<string>>(new Set())
+  /** 从图片管理带入的初始照片只定位一次，之后用户自由浏览。 */
+  const initialFileAppliedRef = useRef(false)
 
   useEffect(() => {
     aliveRef.current = true
@@ -309,6 +324,7 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
     thumbQueueRef.current = []
     thumbInflightRef.current.clear()
     bigInflightRef.current.clear()
+    initialFileAppliedRef.current = false
   }, [projectId])
 
   const loadData = useCallback(
@@ -440,6 +456,15 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
   const sessions = data?.sessions ?? []
   const config = data?.config ?? {}
 
+  // 图片管理双击带进来的照片：数据就绪后定位一次（之后仍可自由翻页）。
+  useEffect(() => {
+    if (!initialFileId || initialFileAppliedRef.current) return
+    if (!files.some((file) => file.id === initialFileId)) return
+    initialFileAppliedRef.current = true
+    setActiveId(initialFileId)
+    setPreviewOpen(true)
+  }, [initialFileId, files])
+
   const sessionCounts = useMemo(() => {
     const counts = new Map<string, number>()
     for (const file of files) {
@@ -554,6 +579,25 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
     if (!compareIds) return
     for (const fileId of compareIds) void loadBigImage(fileId)
   }, [compareIds, loadBigImage])
+
+  // 差异热图要等两张图都加载完再打开；10 秒仍未就绪则提示，避免用户以为按钮没反应。
+  useEffect(() => {
+    if (!diffPending || !compareIds || compareIds.length !== 2) return
+    const [leftId, rightId] = compareIds
+    if (bigImages[leftId] && bigImages[rightId]) {
+      setDiffPending(false)
+      setDiffOpen(true)
+    }
+  }, [diffPending, compareIds, bigImages])
+
+  useEffect(() => {
+    if (!diffPending) return
+    const timer = window.setTimeout(() => {
+      setDiffPending(false)
+      message.warning('大图尚未加载完成，请稍后再试')
+    }, 10000)
+    return () => window.clearTimeout(timer)
+  }, [diffPending])
 
   // 滚动加载哨兵：可见批次变化后重新观察，若哨兵仍在视口内会继续补一批。
   useEffect(() => {
@@ -847,6 +891,14 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
 
   return (
     <div className="picker-stage">
+      {onExit && (
+        <div className="picker-backbar">
+          <Button icon={<ArrowLeftOutlined />} onClick={onExit}>
+            返回图片管理
+          </Button>
+          <Text type="secondary">选片台 · 双击图片进入全屏，1 / 2 / 3 / 0 快捷标注</Text>
+        </div>
+      )}
       <Card className="picker-toolbar" size="small" styles={{ body: { padding: 12 } }}>
         <div className="picker-toolbar-main">
           <Space wrap size={8} className="picker-toolbar-left">
@@ -957,6 +1009,26 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
               onClick={() => setCompareIds([...checkedIds])}
             >
               对比
+            </Button>
+          </Tooltip>
+          <Tooltip
+            title={
+              checkedIds.size === 2
+                ? '查看两张图的像素差异热图'
+                : '勾选恰好 2 张后可生成差异热图'
+            }
+          >
+            <Button
+              size="small"
+              icon={<PictureOutlined />}
+              disabled={checkedIds.size !== 2}
+              loading={diffPending}
+              onClick={() => {
+                setCompareIds([...checkedIds])
+                setDiffPending(true)
+              }}
+            >
+              差异热图
             </Button>
           </Tooltip>
         </div>
@@ -1309,59 +1381,39 @@ export default function PickerStage({ projectId: projectIdProp }: PickerStagePro
         </div>
       ), document.body)}
 
-      <Modal
+      <CompareViewer
         open={compareIds !== null}
-        title={`并排对比${compareFiles.length > 0 ? `（${compareFiles.length} 张）` : ''}`}
-        width="min(1400px, 96vw)"
-        footer={
-          <Space>
-            <Button onClick={() => setCompareIds(null)}>关闭</Button>
-          </Space>
+        items={compareFiles.map((file) => ({
+          id: file.id,
+          name: file.name,
+          src: bigImages[file.id] ?? ''
+        }))}
+        onClose={() => {
+          setCompareIds(null)
+          setDiffOpen(false)
+        }}
+      />
+
+      <DiffHeatmap
+        open={diffOpen}
+        left={
+          compareIds && compareIds.length === 2
+            ? {
+                name: compareFiles[0]?.name ?? '',
+                src: bigImages[compareIds[0]] ?? ''
+              }
+            : null
         }
-        onCancel={() => setCompareIds(null)}
-        destroyOnHidden
-      >
-        <div className="picker-compare">
-          {compareFiles.map((file) => {
-            const big = bigImages[file.id]
-            const failed = Boolean(bigErrors[file.id])
-            return (
-              <div className="picker-compare-item" key={file.id}>
-                <div className="picker-compare-image">
-                  {big ? (
-                    <img src={big} alt={file.name} draggable={false} />
-                  ) : failed ? (
-                    <div className="picker-image-fallback">加载失败</div>
-                  ) : (
-                    <Spin />
-                  )}
-                </div>
-                <div className="picker-compare-meta">
-                  <Text strong ellipsis={{ tooltip: file.name }}>
-                    {file.name}
-                  </Text>
-                  <span
-                    className="picker-status-pill"
-                    style={{ background: STATUS_META[statusOf(file)].color }}
-                  >
-                    {STATUS_META[statusOf(file)].label}
-                  </span>
-                </div>
-                {file.exif && (
-                  <Text type="secondary" className="picker-compare-exif">
-                    {file.exif.shutter ? `${file.exif.shutter}s` : '—'} ·{' '}
-                    {typeof file.exif.aperture === 'number' ? `f/${file.exif.aperture}` : '—'} ·
-                    ISO {typeof file.exif.iso === 'number' ? file.exif.iso : '—'} ·{' '}
-                    {typeof file.exif.focalLength === 'number'
-                      ? `${file.exif.focalLength}mm`
-                      : '—'}
-                  </Text>
-                )}
-              </div>
-            )
-          })}
-        </div>
-      </Modal>
+        right={
+          compareIds && compareIds.length === 2
+            ? {
+                name: compareFiles[1]?.name ?? '',
+                src: bigImages[compareIds[1]] ?? ''
+              }
+            : null
+        }
+        onClose={() => setDiffOpen(false)}
+      />
 
       <PickPackageDialog
         open={packageOpen}
