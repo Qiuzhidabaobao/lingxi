@@ -60,7 +60,8 @@ import {
   type PickImportApplyResult,
   type PickRoundRecord,
   type PhotoStats,
-  type UpdateInfo
+  type UpdateInfo,
+  type UpdateDownloadResult
 } from '@shared/types'
 import type { Industry } from '@shared/industry'
 
@@ -477,6 +478,11 @@ export const api = {
   // 软件更新：启动时自动检查，也可手动检查
   update: {
     check: (force?: boolean): Promise<IpcResult<UpdateInfo>> => invoke(CH.updateCheck, { force }),
+    /** 下载当前版本对应的安装包（进度通过 EVT.updateProgress 推送）。 */
+    download: (version: string): Promise<IpcResult<UpdateDownloadResult>> =>
+      invoke(CH.updateDownload, { version }),
+    /** 启动已下载的安装包；调用后软件会退出。 */
+    install: (): Promise<IpcResult<null>> => invoke(CH.updateInstall),
     open: (url?: string): Promise<IpcResult<null>> => invoke(CH.updateOpen, { url }),
     skip: (version: string): Promise<IpcResult<null>> => invoke(CH.updateSkip, { version })
   },
