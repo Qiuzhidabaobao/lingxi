@@ -2,11 +2,11 @@
 // 默认折叠成一行摘要，展开后是表格；复制只把源文件复制到 <项目根>/链接图，
 // 不会（也无法）改写 .ai 里的链接路径，复制后仍需在 Illustrator 里重新链接。
 import { useMemo, useState } from 'react'
-import { App as AntdApp, Button, Spin, Table, Tag, Tooltip, Typography } from 'antd'
-import type { TableColumnsType } from 'antd'
+import { App as AntdApp, Button, Dropdown, Spin, Table, Tag, Tooltip, Typography } from 'antd'
+import type { MenuProps, TableColumnsType } from 'antd'
 import { CopyOutlined, DownOutlined, ReloadOutlined, RightOutlined } from '@ant-design/icons'
 import { api } from '@/api'
-import type { ExternalLinkedFile, ProjectLinkIndex } from '@shared/types'
+import type { AiLinkUsage, ExternalLinkedFile, ProjectLinkIndex } from '@shared/types'
 
 const { Text } = Typography
 
@@ -25,19 +25,8 @@ function dirOf(path: string): string {
   return index > 0 ? trimmed.slice(0, index) : trimmed
 }
 
-/** 使用方悬停提示：每行「AI 文件名 ×次数」。 */
-function usageTooltip(item: ExternalLinkedFile): JSX.Element {
-  return (
-    <div>
-      {item.usage.map((usage) => (
-        <div key={usage.fileId}>
-          {usage.fileName}
-          {usage.count > 1 ? ` ×${usage.count}` : ''}
-        </div>
-      ))}
-    </div>
-  )
-}
+/** 使用方最多直接列出的条数：再多折叠成「还有 N 个」，避免表格行被撑高。 */
+const MAX_INLINE_USAGES = 3
 
 interface ExternalLinksPanelProps {
   projectId: string
@@ -49,6 +38,8 @@ interface ExternalLinksPanelProps {
   onRefresh: () => void | Promise<void>
   /** 复制成功后触发项目扫描并刷新索引（复用文件库已有的扫描流程）。 */
   onCopied: () => void | Promise<void>
+  /** 打开某个 AI 文件的详情（复用它所在文件库的详情抽屉）。 */
+  onShowDetail: (fileId: string) => void
 }
 
 export default function ExternalLinksPanel({
@@ -57,7 +48,8 @@ export default function ExternalLinksPanel({
   loading,
   error,
   onRefresh,
-  onCopied
+  onCopied,
+  onShowDetail
 }: ExternalLinksPanelProps): JSX.Element {
   const { message } = AntdApp.useApp()
   const [expanded, setExpanded] = useState(false)
@@ -91,6 +83,23 @@ export default function ExternalLinksPanel({
       setRefreshing(false)
     }
   }
+
+  /** 双击使用方：用系统默认程序打开这个 .ai（与文件库双击一致）。 */
+  const openUsageFile = async (usage: AiLinkUsage): Promise<void> => {
+    const r = await api.files.open(usage.fileId)
+    if (!r.ok) message.error(r.error || '打开文件失败')
+  }
+
+  /** 右键菜单：在资源管理器里定位这个 .ai。 */
+  const revealUsageFile = async (usage: AiLinkUsage): Promise<void> => {
+    const r = await api.files.reveal(usage.fileId)
+    if (!r.ok) message.error(r.error || '打开文件位置失败')
+  }
+
+  const usageMenu = (usage: AiLinkUsage): MenuProps['items'] => [
+    { key: 'reveal', label: '打开文件位置', onClick: () => void revealUsageFile(usage) },
+    { key: 'detail', label: '文件详细信息', onClick: () => onShowDetail(usage.fileId) }
+  ]
 
   const copyItem = async (
     item: ExternalLinkedFile
@@ -173,14 +182,50 @@ export default function ExternalLinksPanel({
     {
       title: '使用它的 AI',
       key: 'usage',
-      width: 110,
-      render: (_value, item) => (
-        <Tooltip title={usageTooltip(item)}>
-          <Text style={{ borderBottom: '1px dashed #d9d9d9', cursor: 'help' }}>
-            {item.usage.length} 个
-          </Text>
-        </Tooltip>
-      )
+      width: 220,
+      render: (_value, item) => {
+        if (item.usage.length === 0) return <Text type="secondary">—</Text>
+        const shown = item.usage.slice(0, MAX_INLINE_USAGES)
+        const rest = item.usage.length - shown.length
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {shown.map((usage) => (
+              <Dropdown
+                key={usage.fileId}
+                trigger={['contextMenu']}
+                menu={{ items: usageMenu(usage) }}
+              >
+                <Tooltip title="双击打开该 AI；右键可打开文件位置或查看详细信息">
+                  <span
+                    tabIndex={0}
+                    role="button"
+                    onDoubleClick={() => void openUsageFile(usage)}
+                    style={{
+                      display: 'block',
+                      maxWidth: 200,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      color: '#1677ff',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    {usage.fileName}
+                    {usage.count > 1 ? ` ×${usage.count}` : ''}
+                  </span>
+                </Tooltip>
+              </Dropdown>
+            ))}
+            {rest > 0 && (
+              <Tooltip title={item.usage.slice(MAX_INLINE_USAGES).map((u) => u.fileName).join('、')}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  还有 {rest} 个
+                </Text>
+              </Tooltip>
+            )}
+          </div>
+        )
+      }
     },
     {
       title: '状态',
@@ -327,7 +372,7 @@ export default function ExternalLinksPanel({
         <div style={{ borderTop: '1px solid #f0f0f0', padding: '4px 10px 10px' }}>
           <Table<ExternalLinkedFile>
             size="small"
-            scroll={{ x: 860 }}
+            scroll={{ x: 900 }}
             rowKey={(item) => `${item.resolvedPath ?? ''}|${item.path}`}
             columns={columns}
             dataSource={rows}
