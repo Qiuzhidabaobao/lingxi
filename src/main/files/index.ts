@@ -820,6 +820,11 @@ export function registerFilesIpc(): void {
     try {
       const file = store.data.files.find((f) => f.id === args.id)
       if (!file) return fail('文件不存在')
+      // 缩略图按源文件 mtime 失效：扫描后文件被改动过就忽略旧缓存（绝不返回旧图），
+      // 由渲染端 / 下次 photo:analyze 重新生成；旧数据没有 thumbnailMtime 时按未标记处理。
+      if (file.thumbnailMtime !== undefined && file.thumbnailMtime !== file.mtime) {
+        return { ok: true, data: { dataUrl: '' } }
+      }
       const thumbsDir = store.getThumbsDir()
       const candidates: string[] = []
       // 索引里存的是相对数据目录的路径，读取前先解析；旧数据（绝对路径）也兼容
@@ -880,7 +885,11 @@ export function registerFilesIpc(): void {
       if (!NATIVE_IMAGE_EXTENSIONS.has(ext)) return unsupported()
 
       const cachedPath = join(store.getThumbsDir(), `${fileId}.png`)
-      if (existsSync(cachedPath)) {
+      // 缓存按源文件 mtime 失效：文件被改动过时忽略旧 PNG，从原图重新生成并覆盖，
+      // 避免文件库 / 选片台继续显示旧图；旧数据没有 thumbnailMtime 时保持兼容。
+      const thumbStale =
+        file.thumbnailMtime !== undefined && file.thumbnailMtime !== file.mtime
+      if (!thumbStale && existsSync(cachedPath)) {
         try {
           const buf = readFileSync(cachedPath)
           if (buf.length > 0) {
@@ -910,9 +919,27 @@ export function registerFilesIpc(): void {
         const thumbsDir = store.getThumbsDir()
         ensureDirSync(thumbsDir)
         writeFileSync(cachedPath, png)
+        // 主图已按新 mtime 重建：旧 @size 小图同样失效，先删掉，
+        // 避免报价单等入口继续命中上一版的小图缓存。
+        if (thumbStale) {
+          try {
+            for (const name of readdirSync(thumbsDir)) {
+              if (!name.startsWith(`${fileId}@`) || !name.toLowerCase().endsWith('.png')) continue
+              try {
+                removeSync(join(thumbsDir, name))
+              } catch {
+                // 单个小图删不掉忽略
+              }
+            }
+          } catch {
+            // 目录读取失败忽略：旧小图最多在下次重建时被覆盖
+          }
+        }
         // 索引里存相对数据目录的路径：重启 / 迁移数据目录后仍能命中缓存。
         // save() 是防抖落盘，这里只是标记脏数据，不会让每张缩略图都同步写 db.json。
         file.thumbnailPath = store.toDataRelative(cachedPath)
+        // 记录缩略图对应的源文件 mtime：下次读取 / 扫描据此判断缓存是否过期。
+        file.thumbnailMtime = file.mtime
         store.save()
       } catch {
         // 忽略缓存写入失败
@@ -962,8 +989,13 @@ export function registerFilesIpc(): void {
         const smallPath = join(thumbsDir, `${fileId}@${size}.png`)
         if (!isPathInside(thumbsDir, smallPath)) return { ok: true, data: { dataUrl: '' } }
 
+        // 缓存按源文件 mtime 失效：文件被改动过时连 @size 小图 / 400px 主图一起忽略，
+        // 从原图重新生成并覆盖小图缓存（RAW / HEIC 等非 native 格式交由 photo 分析重建）。
+        const thumbStale =
+          file.thumbnailMtime !== undefined && file.thumbnailMtime !== file.mtime
+
         // 1) 小图磁盘缓存：命中直接返回，跳过解码与缩放
-        if (existsSync(smallPath)) {
+        if (!thumbStale && existsSync(smallPath)) {
           try {
             const buf = readFileSync(smallPath)
             if (buf.length > 0) return { ok: true, data: { dataUrl: toDataUrl(buf) } }
@@ -975,7 +1007,7 @@ export function registerFilesIpc(): void {
         // 2) 已有缓存 thumbs/<id>.png（通常是 400px 宽）：能直接用就直接用
         let png: Buffer | null = null
         const cachedPath = join(thumbsDir, `${fileId}.png`)
-        if (existsSync(cachedPath)) {
+        if (!thumbStale && existsSync(cachedPath)) {
           try {
             const buf = readFileSync(cachedPath)
             const img = buf.length > 0 ? nativeImage.createFromBuffer(buf) : null
@@ -993,7 +1025,7 @@ export function registerFilesIpc(): void {
           }
         }
 
-        // 3) 没有可用缓存：图片类型从项目根目录读源图
+        // 3) 没有可用缓存（或缓存已过期）：图片类型从项目根目录读源图
         if (!png) {
           const ext = normalizeExt(file.ext || extname(file.relativePath))
           if (!NATIVE_IMAGE_EXTENSIONS.has(ext)) return { ok: true, data: { dataUrl: '' } }

@@ -1,0 +1,494 @@
+/* 2026-12-03 · 1.0.0 摄影版「图片管理」：页头 / 筛选条 / 批量条 / 缩略图网格 / 初筛抽屉的视觉规范。 */
+
+.photo-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+/* ---------------- 页头 ---------------- */
+
+.photo-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.photo-header-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.photo-header-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.photo-header-title .ant-typography {
+  margin-bottom: 0;
+}
+
+.photo-header-project {
+  font-size: 14px;
+  color: #1f2937;
+}
+
+.photo-header-sub,
+.photo-header-hint {
+  font-size: 12px;
+}
+
+.photo-header-hint {
+  line-height: 1.6;
+}
+
+/* ---------------- 筛选条 ---------------- */
+
+.photo-filter-bar.ant-card {
+  background: #ffffff;
+}
+
+.photo-filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.photo-filter-row + .photo-filter-row {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #f0f0f0;
+}
+
+.photo-filter-group {
+  min-width: 0;
+}
+
+.photo-select-session {
+  width: 228px;
+}
+
+.photo-select {
+  width: 176px;
+}
+
+.photo-search-input {
+  width: 190px;
+}
+
+.photo-filter-label {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.photo-filter-count {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.photo-filter-count b {
+  color: #1677ff;
+  font-size: 13px;
+}
+
+/* ---------------- 批量操作条 ---------------- */
+
+.photo-batchbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: #fafbfc;
+  border: 1px solid #eef0f3;
+  border-radius: 10px;
+}
+
+.photo-batch-count {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.photo-batch-count b {
+  color: #1677ff;
+  font-size: 13px;
+}
+
+.photo-batch-sep {
+  display: inline-block;
+  width: 1px;
+  height: 18px;
+  background: #e5e7eb;
+}
+
+/* ---------------- 网格与卡片 ---------------- */
+
+.photo-grid-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.photo-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(184px, 1fr));
+  gap: 12px;
+}
+
+.photo-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  cursor: pointer;
+  background: #ffffff;
+  border: 1px solid #e8ebf0;
+  border-radius: 10px;
+  transition:
+    box-shadow 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.photo-card:hover {
+  border-color: #cfe1ff;
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.1);
+}
+
+.photo-card.is-active {
+  border-color: #1677ff;
+  box-shadow: 0 0 0 2px rgba(22, 119, 255, 0.16);
+}
+
+.photo-card-thumb {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 4 / 3;
+  background: #f4f6f9;
+  overflow: hidden;
+}
+
+.photo-card-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.photo-card-thumb-empty {
+  font-size: 30px;
+  color: #c3c8d1;
+}
+
+.photo-card-index {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 18px;
+  color: #ffffff;
+  background: rgba(15, 23, 42, 0.55);
+  border-radius: 9px;
+}
+
+.photo-card-check {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  padding: 2px 4px;
+  background: rgba(255, 255, 255, 0.9);
+  border-radius: 6px;
+}
+
+.photo-card-check .ant-checkbox-wrapper {
+  line-height: 1;
+}
+
+.photo-status-pill {
+  display: inline-block;
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 18px;
+  color: #ffffff;
+  white-space: nowrap;
+  border-radius: 9px;
+}
+
+.photo-card-thumb > .photo-status-pill {
+  position: absolute;
+  bottom: 6px;
+  left: 6px;
+}
+
+.photo-card-badges {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.photo-burst-tag,
+.photo-raw-tag {
+  padding: 0 5px;
+  font-size: 10px;
+  line-height: 16px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.photo-burst-tag {
+  color: #ffffff;
+  background: rgba(124, 58, 237, 0.92);
+}
+
+.photo-raw-tag {
+  color: #ffffff;
+  background: rgba(15, 23, 42, 0.72);
+}
+
+.photo-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 9px 9px;
+}
+
+.photo-card-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: #1f2937;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.photo-card-quality {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-height: 15px;
+}
+
+.photo-quality-tag {
+  padding: 0 5px;
+  font-size: 10px;
+  line-height: 15px;
+  color: #4b5563;
+  background: #f3f4f6;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.photo-quality-tag.is-warn {
+  color: #d4380d;
+  background: #fff2e8;
+}
+
+.photo-card-exif {
+  font-size: 10px;
+  color: #8c94a3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.photo-empty {
+  padding: 40px 0 24px;
+}
+
+.photo-loadmore {
+  display: flex;
+  justify-content: center;
+  padding: 8px 0 4px;
+  font-size: 12px;
+  color: #8c94a3;
+}
+
+/* 单击某张照片后的底部操作条：吸底显示，支持单张打标与进入选片台。 */
+.photo-activebar {
+  position: sticky;
+  bottom: 8px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1px solid #dbe6f7;
+  border-radius: 10px;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12);
+}
+
+.photo-activebar-info {
+  display: flex;
+  flex: 1 1 320px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.photo-activebar-name {
+  max-width: 320px;
+  font-size: 12px;
+}
+
+.photo-activebar-hint {
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* ---------------- 初筛抽屉 ---------------- */
+
+.photo-cull-tip {
+  display: block;
+  margin-bottom: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.photo-cull-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.photo-cull-count {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.photo-cull-list {
+  max-height: calc(100vh - 280px);
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.photo-cull-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  cursor: pointer;
+  background: #ffffff;
+  border: 1px solid #eef0f3;
+  border-radius: 8px;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+
+.photo-cull-row + .photo-cull-row {
+  margin-top: 6px;
+}
+
+.photo-cull-row:hover {
+  background: #f8fbff;
+  border-color: #cfe1ff;
+}
+
+.photo-cull-check {
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.photo-cull-thumb {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 64px;
+  height: 48px;
+  overflow: hidden;
+  font-size: 18px;
+  color: #c3c8d1;
+  background: #f4f6f9;
+  border-radius: 6px;
+}
+
+.photo-cull-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.photo-cull-info {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.photo-cull-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: #1f2937;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.photo-cull-reason.ant-tag {
+  margin-inline-end: 0;
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.photo-cull-loadmore {
+  padding: 10px 0 4px;
+  font-size: 12px;
+  color: #8c94a3;
+  text-align: center;
+}
+
+.photo-cull-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* ---------------- 窄屏 ---------------- */
+
+@media (max-width: 900px) {
+  .photo-select-session,
+  .photo-select,
+  .photo-search-input {
+    width: 100%;
+  }
+
+  .photo-filter-row > .ant-space {
+    width: 100%;
+  }
+
+  .photo-grid {
+    grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+  }
+
+  .photo-batchbar {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}

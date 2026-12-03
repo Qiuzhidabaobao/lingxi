@@ -141,14 +141,15 @@ export default function App(): JSX.Element {
   }, [settings, projects.length, projectsLoading])
 
   // 项目切换导致方向变化时，把当前页纠正到新行业的可用模块：
-  // 摄影版停在「品牌资产 / 无限画布」会显示空白，统一回到文件库。
+  // 品牌版停在「图片管理」或摄影版停在「品牌资产 / 无限画布」都会显示空白，统一回到首个菜单页。
   useEffect(() => {
+    const firstMenuKey = modules.find((module) => module.key !== 'projects')?.key ?? 'projects'
     if (activeFeature === 'canvas') {
-      if (!canvasEnabled) setFeature(modules[0]?.key ?? 'files')
+      if (!canvasEnabled) setFeature(firstMenuKey)
       return
     }
     if (!modules.some((module) => module.key === activeFeature)) {
-      setFeature(modules[0]?.key ?? 'projects')
+      setFeature(firstMenuKey)
     }
   }, [activeFeature, canvasEnabled, modules, setFeature])
 

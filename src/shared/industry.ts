@@ -93,11 +93,9 @@ const BRAND_MENU_KEYS = [
   'github'
 ]
 
-/** 摄影版菜单：文件库 / 选片台 / 拍摄管理 / 报价 / 对账 / 导出 / GitHub。 */
+/** 摄影版菜单：图片管理（文件库 + 拍摄管理 + 选片台合并）/ 报价 / 对账 / 导出 / GitHub。 */
 const PHOTO_MENU_KEYS = [
-  'files',
-  'picker',
-  'sessions',
+  'photo',
   'quotation',
   'accounting',
   'export',

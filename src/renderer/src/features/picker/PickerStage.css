@@ -7,6 +7,18 @@
   min-width: 0;
 }
 
+/* 作为「图片管理」子页面时的返回条 */
+.picker-backbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 2px 2px 0;
+}
+
+.picker-backbar .ant-typography {
+  font-size: 12px;
+}
+
 /* ---------------- 顶部工具条 ---------------- */
 
 .picker-toolbar.ant-card {

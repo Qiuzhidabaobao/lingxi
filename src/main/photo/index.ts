@@ -1,5 +1,5 @@
-// 2026-12-03 · 1.0.0 摄影：EXIF / pHash / 质量分分析、拍摄参数统计、场次 IPC。
-// 分析只处理图片 / RAW；RAW 不计算 pHash 与质量分，天然标记为原片。
+// 2026-12-03 · 1.0.0 摄影：EXIF / pHash / 质量分分析、扫描期缩略图与 sha256、拍摄参数统计、场次 IPC。
+// 分析只处理图片 / RAW；RAW 不计算 pHash 与质量分，天然标记为原片，但同样产出缩略图与摘要。
 import { existsSync } from 'fs'
 import { handleIpc } from '@/util/ipc'
 import { CH } from '@shared/types'
@@ -14,10 +14,12 @@ import { fileTypeOf } from '@shared/fileTypes'
 import { store } from '@/store'
 import { readExif } from '@/media/metadata'
 import { computePhotoMetrics } from '@/media/phash'
+import { sha256File } from '@/util/fileDigest'
 import { logError } from '@/util/logger'
 import { resolveProjectFile } from '@/util/security'
 import { rebuildSessions } from './sessions'
 import { collapsePhotoPairs } from './pairs'
+import { ensurePhotoThumb, removePhotoThumb } from './thumbs'
 
 /** photo:analyze 结果。 */
 export interface PhotoAnalyzeResult {
@@ -65,10 +67,11 @@ function requireProjectRoot(projectId: string): string {
 }
 
 /**
- * 解析项目内图片的 EXIF / pHash / 质量分，并把结果写回文件记录。
+ * 解析项目内图片的 EXIF / pHash / 质量分，同时产出缩略图与 sha256 摘要，并把结果写回文件记录。
  * 供 IPC 与「项目扫描结束后台调用」共用：
  * - 不传 fileIds 时处理项目内全部图片 / RAW；
  * - 文件不存在 / offline 计入 skipped；单个文件失败计入 failed 并记日志，不中断；
+ * - 所有步骤都按文件 mtime 失效重判：mtime 不变时复用已落盘的 EXIF / 摘要 / 缩略图；
  * - 结束后若项目有照片，调用 rebuildSessions 用 EXIF 时间刷新场次。
  */
 export async function analyzeProject(
@@ -103,15 +106,40 @@ export async function analyzeProject(
       }
       // 已是当前版本且字段齐全时跳过（force 时强制重算）。
       // RAW 不解析 pHash / 质量分，用「已标记原片」作为完成标记，避免每次分析都重算。
+      // 缩略图 / 摘要同样按 mtime 判断：三者都新鲜才跳过；索引路径缺失（缓存被清理）时重生成。
       const raw = fileTypeOf(file.ext).key === 'raw'
+      const digestFresh = Boolean(file.digest) && file.digestMtime === file.mtime
+      const thumbFresh = Boolean(file.thumbnailPath) && file.thumbnailMtime === file.mtime
       const upToDate =
         file.exifMtime === file.mtime &&
+        digestFresh &&
+        thumbFresh &&
         (raw ? file.isRawOriginal === true : Boolean(file.phash && file.scores))
       if (force !== true && upToDate) {
         skipped += 1
         continue
       }
 
+      // 1) sha256 摘要：mtime 不变时复用，避免每次扫描都重读整份 RAW。
+      //    顺序执行（不并发打开大量文件），3000 张 RAW 会慢一些，但符合「扫描期产出」的要求。
+      if (force === true || file.digestMtime !== file.mtime || !file.digest) {
+        file.digest = sha256File(absPath)
+        file.digestMtime = file.mtime
+      }
+
+      // 2) 缩略图：落盘 thumbs/<fileId>.png，文件库缩略图接口可直接命中。
+      //    源文件 mtime 变了才清旧主图与各尺寸小图（避免报价单继续命中上一版 @size 缓存）；
+      //    从未生成过缩略图的新文件不扫缓存目录（3000 张首扫时避免 O(n²) 的 readdir）。
+      //    ensure 内部失败只返回 null（已记 WARN），不抛异常，本文件继续解析 EXIF / 质量分。
+      const hadThumb = Boolean(file.thumbnailPath) || file.thumbnailMtime !== undefined
+      if (hadThumb && !thumbFresh) removePhotoThumb(file.id)
+      const thumb = await ensurePhotoThumb(file, absPath, { force: force === true })
+      if (thumb) {
+        file.thumbnailPath = store.toDataRelative(thumb.thumbPath)
+        file.thumbnailMtime = file.mtime
+      }
+
+      // 3) EXIF / pHash / 质量分
       const exif = await readExif(absPath)
       file.exif = exif ?? undefined
       file.exifMtime = file.mtime
