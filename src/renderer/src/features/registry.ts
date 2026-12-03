@@ -18,7 +18,7 @@ import FileLibrary from '@/features/files/FileLibrary'
 import CategoryManager from '@/features/categories/CategoryManager'
 import QuotationPanel from '@/features/quotation/QuotationPanel'
 import AccountingPanel from '@/features/accounting/AccountingPanel'
-import ExportPanel from '@/features/export/ExportPanel'
+import ExportModule from '@/features/export/ExportModule'
 import GitHubBrowser from '@/features/github/GitHubBrowser'
 import PropertyBar from '@/features/properties/PropertyBar'
 import BrandLibrary from '@/features/brand/BrandLibrary'
@@ -76,7 +76,7 @@ const MODULES: Record<string, FeatureModule> = {
     icon: BankOutlined,
     component: AccountingPanel
   },
-  export: { key: 'export', title: '一键导出', icon: ExportOutlined, component: ExportPanel },
+  export: { key: 'export', title: '一键导出', icon: ExportOutlined, component: ExportModule },
   github: { key: 'github', title: 'GitHub 资源', icon: GithubOutlined, component: GitHubBrowser }
 }
 

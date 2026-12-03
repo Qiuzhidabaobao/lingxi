@@ -6,9 +6,11 @@ import { registerProjectsIpc } from './projects'
 import { registerLabelsIpc } from './labels'
 import { registerGroupsIpc } from './groups'
 import { registerFilesIpc } from './files'
+import { registerRawOpenIpc } from './files/rawOpen'
 import { registerExternalImportIpc } from './files/externalImport'
 import { registerAiIpc } from './ai'
 import { registerExportIpc } from './export'
+import { registerPhotoExportIpc } from './photoExport'
 import { registerPropertiesIpc } from './properties'
 import { registerGithubIpc } from './github'
 import { registerQuotationIpc } from './quotation'
@@ -26,9 +28,11 @@ export function registerAllFeatures(): void {
   registerLabelsIpc()
   registerGroupsIpc()
   registerFilesIpc()
+  registerRawOpenIpc()
   registerExternalImportIpc()
   registerAiIpc()
   registerExportIpc()
+  registerPhotoExportIpc()
   registerPropertiesIpc()
   registerGithubIpc()
   registerQuotationIpc()

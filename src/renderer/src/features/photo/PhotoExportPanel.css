@@ -1,0 +1,87 @@
+/* 2026-12-03 · 1.1.0 摄影版一键导出面板：范围 / 输出 / 水印 / 命名 / 目录 / 结果的视觉规范。 */
+
+.photo-export {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.photo-export-title {
+  font-size: 16px;
+}
+
+.photo-export-scope-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.photo-export-scope-list .ant-radio-wrapper {
+  margin-inline-end: 0;
+}
+
+.photo-export-count-tag {
+  margin-inline-end: 0;
+  font-size: 12px;
+}
+
+.photo-export-count {
+  color: #1677ff;
+  font-size: 15px;
+}
+
+.photo-export-row {
+  align-items: center;
+}
+
+.photo-export-label {
+  width: 76px;
+  color: #4b5563;
+  flex: 0 0 auto;
+}
+
+.photo-export-select {
+  width: 148px;
+}
+
+.photo-export-select-wide {
+  width: 280px;
+  max-width: 100%;
+}
+
+.photo-export-input {
+  width: 320px;
+  max-width: 100%;
+}
+
+.photo-export-naming {
+  width: 420px;
+  max-width: 100%;
+}
+
+.photo-export-slider {
+  width: 320px;
+  max-width: 100%;
+  margin-inline: 8px;
+}
+
+.photo-export-target {
+  width: 680px;
+  max-width: 100%;
+}
+
+.photo-export-hint {
+  display: block;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.photo-export-path {
+  word-break: break-all;
+}
+
+.photo-export-skipped {
+  max-height: 240px;
+  overflow: auto;
+}
