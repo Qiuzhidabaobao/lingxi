@@ -79,7 +79,7 @@ async function boot() {
   const result = await preloadAPI.invoke('app:about')
   const listing = await preloadAPI.invoke('projects:list')
   assert.equal(result.ok, true)
-  assert.equal(result.data.version, '0.32.1')
+  assert.equal(result.data.version, '0.32.2')
   assert.deepEqual(await preloadAPI.invoke('accounting:list'),
     { ok: true, data: { customers: [], orders: [] } })
   assert.deepEqual(listing, { ok: true, data: [] })
