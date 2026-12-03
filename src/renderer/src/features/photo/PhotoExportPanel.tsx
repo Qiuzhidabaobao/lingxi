@@ -306,8 +306,12 @@ export default function PhotoExportPanel({
 
   const openTarget = async (): Promise<void> => {
     if (!result) return
-    const response = await api.common.openPath(result.targetDir)
-    if (!response.ok) message.error(response.error || '打开导出目录失败')
+    try {
+      const response = await api.common.openPath(result.targetDir)
+      if (!response.ok) message.error(response.error || '打开导出目录失败')
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '打开导出目录失败')
+    }
   }
 
   if (!projectId) {
