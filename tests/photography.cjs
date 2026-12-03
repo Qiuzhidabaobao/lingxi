@@ -27,6 +27,7 @@ esbuild.buildSync({
       } from './src/main/industry/roles'
       export { compareTracks, resolutionForStrategy } from './src/main/pick/verdict'
       export { __pickImportInternals } from './src/main/pick/importPackage'
+      export { collapsePhotoPairs } from './src/main/photo/pairs'
     `,
     resolveDir: project,
     loader: 'ts'
@@ -165,4 +166,27 @@ test('选片包导入：zip-slip / 绝对路径 / 原型污染 / 版本升级都
     'window.PHOTO_MANIFEST = {"formatVersion":2,"packageId":"pk_x","projectId":"p1","photos":[]}'
   )
   assert.throws(() => internals.normalizeManifest(manifest), /升级/)
+})
+
+test('摄影模式：同目录同名 RAW + JPG 只保留一张，不同目录互不折叠', () => {
+  const base = {
+    projectId: 'p1', name: '', relativePath: '', ext: '.jpg', categoryIds: [], labelIds: [],
+    currentVersionId: null, versionCount: 0, isFinal: false, size: 1, mtime: 1
+  }
+  const files = [
+    { ...base, id: 'r1', name: 'IMG_0001.CR2', relativePath: '原片/IMG_0001.CR2', ext: '.cr2' },
+    { ...base, id: 'j1', name: 'IMG_0001.JPG', relativePath: '原片/IMG_0001.JPG' },
+    { ...base, id: 'j2', name: 'IMG_0002.jpg', relativePath: '原片/IMG_0002.jpg' },
+    { ...base, id: 'r3', name: 'IMG_0003.NEF', relativePath: '原片/IMG_0003.NEF', ext: '.nef' },
+    { ...base, id: 'r4', name: 'IMG_0004.CR2', relativePath: 'A/IMG_0004.CR2', ext: '.cr2' },
+    { ...base, id: 'j4', name: 'IMG_0004.jpg', relativePath: 'B/IMG_0004.jpg' }
+  ]
+  const collapsed = app.collapsePhotoPairs(files)
+  assert.deepEqual(collapsed.map((file) => file.id).sort(), ['j1', 'j2', 'j4', 'r3', 'r4'].sort())
+  const representative = collapsed.find((file) => file.id === 'j1')
+  assert.equal(representative.companionFileId, 'r1')
+  assert.equal(representative.companionExt, '.cr2')
+  // 原始数组与对象不被修改
+  assert.equal(files.length, 6)
+  assert.equal(files.find((file) => file.id === 'j1').companionFileId, undefined)
 })

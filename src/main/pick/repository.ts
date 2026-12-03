@@ -6,6 +6,7 @@ import { store } from '@/store'
 import { industryProfile } from '@shared/industry'
 import { projectIndustry } from '@/industry/roles'
 import { fileTypeOf } from '@shared/fileTypes'
+import { collapsePhotoPairs } from '@/photo/pairs'
 import { resolveProjectFile } from '@/util/security'
 import { sha256File } from '@/util/fileDigest'
 import type {
@@ -193,12 +194,13 @@ export function compareByPath(a: ProjectFile, b: ProjectFile): number {
   return a.relativePath.localeCompare(b.relativePath, 'zh-CN', { numeric: true, sensitivity: 'base' })
 }
 
-/** 项目内的照片文件；传 sessionId 时只取该场次。 */
+/** 项目内的照片文件；传 sessionId 时只取该场次。RAW + 同名 JPG 只返回一次。 */
 export function photoFilesOf(projectId: string, sessionId?: string): ProjectFile[] {
-  return store.data.files
+  const files = store.data.files
     .filter((file) => file.projectId === projectId && isPhotoFile(file))
     .filter((file) => !sessionId || file.sessionId === sessionId)
     .sort(compareByPath)
+  return collapsePhotoPairs(files)
 }
 
 /** 场次列表：优先项目里已重建的 sessions，缺失时按文件的 sessionId 现场归并。 */

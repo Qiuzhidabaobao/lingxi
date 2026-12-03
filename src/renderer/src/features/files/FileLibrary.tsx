@@ -631,6 +631,11 @@ const FileCard = memo(function FileCard({
           {extLabel(file.ext)}
         </Tag>
         <ColorModeTag mode={file.colorMode} />
+        {file.companionFileId && (
+          <Tooltip title={`与 RAW 原片（${file.companionExt || '.raw'}）配对，列表只显示一次`}>
+            <Tag color="gold">RAW+JPG</Tag>
+          </Tooltip>
+        )}
         {file.isFinal && <Tag color="success">{finalLabelName()}</Tag>}
         {file.offline && <Tag color="error">离线</Tag>}
         <LabelTags ids={file.labelIds} labelMap={labelMap} max={2} emptyText={null} />
@@ -750,7 +755,10 @@ const FileListRow = memo(function FileListRow({
       <Text type="secondary" style={{ fontSize: 12 }}>
         {file.versionCount ? `${file.versionCount} 版` : '—'}
       </Text>
-      <div>{file.isFinal ? <Tag color="success">{finalLabelName()}</Tag> : <Text type="secondary">—</Text>}</div>
+      <div>
+        {file.companionFileId && <Tag color="gold">RAW+JPG</Tag>}
+        {file.isFinal ? <Tag color="success">{finalLabelName()}</Tag> : <Text type="secondary">—</Text>}
+      </div>
       <Tooltip title="在资源管理器显示">
         <Button
           size="small"
@@ -995,6 +1003,11 @@ const FolderFileRow = memo(function FolderFileRow({
         <Space size={2} wrap>
           <ColorModeTag mode={file.colorMode} />
           <LabelTags ids={file.labelIds} labelMap={labelMap} max={3} emptyText={null} />
+          {file.companionFileId && (
+            <Tooltip title={`与 RAW 原片（${file.companionExt || '.raw'}）配对，列表只显示一次`}>
+              <Tag color="gold">RAW+JPG</Tag>
+            </Tooltip>
+          )}
           {file.isFinal && <Tag color="success">{finalLabelName()}</Tag>}
           {file.offline && <Tag color="error">离线</Tag>}
         </Space>

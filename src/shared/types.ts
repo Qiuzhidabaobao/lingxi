@@ -251,6 +251,13 @@ export interface ProjectFile {
   pickNote?: string
   /** 摄影：原片保护标记（删除需二次确认；RAW 天然视为原片）。 */
   isRawOriginal?: boolean
+  /**
+   * 摄影模式：同目录同名 RAW + JPG 折叠展示时，代表文件附带的配对文件 id。
+   * 仅由列表接口在返回时附带，不写入数据库。
+   */
+  companionFileId?: string
+  /** 配对文件的扩展名（通常为 .cr2/.nef/.arw 等 RAW）。 */
+  companionExt?: string
 }
 
 // ---------------- 外部文件导入 ----------------
