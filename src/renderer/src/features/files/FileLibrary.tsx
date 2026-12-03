@@ -1506,6 +1506,12 @@ export default function FileLibrary(): JSX.Element {
     [files, selectedId]
   )
 
+  // 当前选中文件被哪些 AI 引用（链接图详情里展示引用表；索引未就绪时为空）。
+  const selectedUsages = useMemo<AiLinkUsage[]>(
+    () => (selectedId ? (linkIndex?.usages[selectedId] ?? []) : []),
+    [linkIndex, selectedId]
+  )
+
   // 分支树的 antd Tree 数据：根是家族根文件，子节点按 originFileId 归属递归。
   const familyTreeData = useMemo<TreeDataNode[]>(() => {
     if (!family) return []
@@ -3351,6 +3357,47 @@ export default function FileLibrary(): JSX.Element {
                       />
                     </>
                   )}
+                </>
+              )}
+
+              {/* 引用表：这个文件被哪些 AI 链接使用（图片 / 素材详情里展示） */}
+              {selectedUsages.length > 0 && (
+                <>
+                  <Divider orientation="left" style={{ margin: '16px 0 12px' }}>
+                    引用它的 AI 文件（{selectedUsages.length}）
+                  </Divider>
+                  <List
+                    size="small"
+                    dataSource={selectedUsages}
+                    renderItem={(usage) => (
+                      <List.Item
+                        style={{ cursor: 'pointer', paddingInline: 0 }}
+                        onClick={() => openFileById(usage.fileId)}
+                        title="点击打开这个 AI 文件"
+                        actions={[
+                          usage.count > 1 ? (
+                            <Text type="secondary" key="count">
+                              ×{usage.count}
+                            </Text>
+                          ) : (
+                            <span key="count" />
+                          )
+                        ]}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <Text ellipsis style={{ display: 'block' }}>
+                            {usage.fileName}
+                          </Text>
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            {usage.relativePath}
+                          </Text>
+                        </div>
+                      </List.Item>
+                    )}
+                  />
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    删除这个文件前，这些 AI 里的链接会失效。
+                  </Text>
                 </>
               )}
 
