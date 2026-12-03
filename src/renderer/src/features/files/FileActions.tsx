@@ -14,7 +14,7 @@ import {
   TagsOutlined
 } from '@ant-design/icons'
 import { api } from '@/api'
-import type { Label, ProjectFile } from '@shared/types'
+import type { AiLinkUsage, Label, ProjectFile } from '@shared/types'
 
 const { Text } = Typography
 
@@ -167,10 +167,72 @@ export function FileActionsDialogs({
     })
   }
 
+  /**
+   * 删除被 AI 链接引用的文件：主进程默认拒绝，这里再确认一次并列出使用方。
+   * 「确认删除」走 force=true；取消则直接关掉删除弹窗，回到文件列表。
+   */
+  const confirmBlockedDelete = (target: ProjectFile, usages: AiLinkUsage[]): void => {
+    Modal.confirm({
+      title: '该文件仍被 AI 使用',
+      width: 460,
+      content: (
+        <div>
+          <div style={{ marginBottom: 8 }}>
+            删除「{target.name}」后，下列 AI 文件里的链接会失效，需要在 Illustrator 里重新链接。
+          </div>
+          <div style={{ maxHeight: 220, overflowY: 'auto' }}>
+            {usages.map((usage) => (
+              <div
+                key={usage.fileId}
+                style={{
+                  display: 'flex',
+                  alignItems: 'baseline',
+                  gap: 12,
+                  padding: '3px 0'
+                }}
+              >
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div
+                    style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                  >
+                    {usage.fileName}
+                  </div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    {usage.relativePath}
+                  </Text>
+                </div>
+                {usage.count > 1 && <Text type="secondary">×{usage.count}</Text>}
+              </div>
+            ))}
+          </div>
+        </div>
+      ),
+      okText: '确认删除',
+      cancelText: '取消删除',
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        const forced = await api.files.remove(target.id, true)
+        if (!forced.ok) {
+          message.error(forced.error || '删除文件失败')
+          return
+        }
+        message.success(`已把「${target.name}」移入回收站`)
+        onRemoved(target.id)
+        onClose()
+      },
+      onCancel: () => onClose()
+    })
+  }
+
   const deleteFile = (): void => {
     void wrap(async () => {
       const r = await api.files.remove(file.id)
       if (!r.ok) {
+        const usages = r.data?.usages
+        if (usages && usages.length > 0) {
+          confirmBlockedDelete(file, usages)
+          return
+        }
         message.error(r.error || '删除文件失败')
         return
       }

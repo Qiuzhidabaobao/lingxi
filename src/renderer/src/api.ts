@@ -13,6 +13,8 @@ import {
   type FileVersion,
   type AiParseResult,
   type AiPreviewCheck,
+  type ProjectLinkIndex,
+  type FileDeleteBlocked,
   type ExportOptions,
   type ExportResult,
   type ProjectProperties,
@@ -151,8 +153,21 @@ export const api = {
     /** 移动文件到项目目录内的另一个文件夹；不传 targetDir 时由主进程弹出目录选择。 */
     move: (id: string, targetDir?: string): Promise<IpcResult<ProjectFile | null>> =>
       invoke(CH.fileMove, { id, targetDir }),
-    /** 删除文件（移入回收站）并清理索引 / 版本记录 / 缩略图。 */
-    remove: (id: string): Promise<IpcResult<null>> => invoke(CH.fileDelete, { id }),
+    /**
+     * 删除文件（移入回收站）并清理索引 / 版本记录 / 缩略图。
+     * 被 .ai 链接引用且未传 force=true 时返回 ok=false，data.usages 列出使用方。
+     */
+    remove: (id: string, force = false): Promise<IpcResult<FileDeleteBlocked | null>> =>
+      invoke(CH.fileDelete, { id, force }),
+    /** remove 的语义化别名；参数与返回完全一致。 */
+    delete: (id: string, force = false): Promise<IpcResult<FileDeleteBlocked | null>> =>
+      invoke(CH.fileDelete, { id, force }),
+    /** 把项目外链接的源文件复制到 <项目根>/链接图（只复制，不改 .ai 链接）；返回相对项目根的路径。 */
+    copyExternal: (
+      projectId: string,
+      path: string
+    ): Promise<IpcResult<{ relativePath: string }>> =>
+      invoke(CH.filesCopyExternal, { projectId, path }),
     /** 项目目录索引（含空文件夹），用于文件库的文件夹视图 / 列表视图。 */
     dirs: (projectId: string): Promise<IpcResult<ProjectDirectory[]>> =>
       invoke(CH.fileDirs, { projectId }),
@@ -195,7 +210,13 @@ export const api = {
       id: string,
       check: AiPreviewCheck,
       mtime: number
-    ): Promise<IpcResult<null>> => invoke(CH.aiSetPreviewCheck, { id, check, mtime })
+    ): Promise<IpcResult<null>> => invoke(CH.aiSetPreviewCheck, { id, check, mtime }),
+    /**
+     * 项目级链接图索引：所有 .ai 引用了哪些文件（项目内按 fileId 聚合，项目外单独列出）。
+     * refresh=true 跳过整表内存缓存重新聚合；单份 .ai 仍按 mtime 决定是否重新解析。
+     */
+    linkIndex: (projectId: string, refresh = false): Promise<IpcResult<ProjectLinkIndex>> =>
+      invoke(CH.aiLinkIndex, { projectId, refresh })
   },
   export: {
     run: (options: ExportOptions): Promise<IpcResult<ExportResult>> =>

@@ -53,7 +53,7 @@ const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'tiff', 'tif', 'psd', '
 const FONT_EXTS = new Set(['ttf', 'otf', 'woff', 'woff2'])
 
 /** AI / PDF 元数据解析的读取上限：超过该大小不再整体读入内存（只按文件头判断兼容性）。 */
-const MAX_AI_PARSE_BYTES = 64 * 1024 * 1024
+export const MAX_AI_PARSE_BYTES = 64 * 1024 * 1024
 /** 在线预览 / Ghostscript 渲染的读取上限：超过 128MB 的同步读入会长时间卡死主进程。 */
 const MAX_READ_BYTES = 128 * 1024 * 1024
 /** 渲染端回传缩略图 dataUrl 解码后的上限，防止一张超大图把主进程内存打满。 */
@@ -73,7 +73,7 @@ const META_KEYS = [
 // PS 预览通道（对应 shared/types.ts 的 CH.aiPreviewPs）。
 const PS_PREVIEW_CHANNEL = CH.aiPreviewPs
 
-interface Ingredient {
+export interface Ingredient {
   filePath: string
   linkForm: string
 }
@@ -217,7 +217,8 @@ function scanBaseFonts(raw: string): string[] {
   return names
 }
 
-function dedupeStrings(items: string[]): string[] {
+/** 字符串去重（保持首次出现顺序）。链接路径缓存与解析结果共用同一去重口径。 */
+export function dedupeStrings(items: string[]): string[] {
   const seen = new Set<string>()
   const out: string[] = []
   for (const s of items) {
@@ -239,24 +240,40 @@ function dedupeAssets(items: LinkedAsset[]): LinkedAsset[] {
   return out
 }
 
-/** 依序尝试：绝对路径、相对文件所在目录、相对项目根目录。 */
-function resolveAsset(
+/**
+ * 链接资源候选绝对路径：绝对路径直接用；相对路径先按 .ai 所在目录解析，
+ * 再按项目根目录解析（Illustrator 两种写法都会出现）。
+ * 解析规则只在这里定义一份，parseAiFile 与项目链接图索引共用，避免两套口径漂移。
+ */
+export function linkPathCandidates(
+  filePath: string,
+  fileAbs: string,
+  projectRoot: string | null
+): string[] {
+  if (!projectRoot || isUncPath(filePath) || filePath.includes('\u0000')) return []
+  return isAbsolute(filePath)
+    ? [resolve(filePath)]
+    : [resolve(dirname(fileAbs), filePath), resolve(projectRoot, filePath)]
+}
+
+/** 依序尝试：绝对路径、相对文件所在目录、相对项目根目录；仅项目根内的普通文件算 exists。 */
+export function resolveAsset(
   filePath: string,
   fileAbs: string,
   projectRoot: string | null
 ): { exists: boolean; resolvedPath: string } {
-  if (!projectRoot || isUncPath(filePath) || filePath.includes('\u0000')) {
-    return { exists: false, resolvedPath: filePath }
-  }
-  const candidates = isAbsolute(filePath)
-    ? [resolve(filePath)]
-    : [resolve(dirname(fileAbs), filePath), resolve(projectRoot, filePath)]
-  for (const candidate of candidates) {
+  if (!projectRoot) return { exists: false, resolvedPath: filePath }
+  for (const candidate of linkPathCandidates(filePath, fileAbs, projectRoot)) {
     if (isProjectRegularFile(projectRoot, candidate)) {
       return { exists: true, resolvedPath: toPosix(candidate) }
     }
   }
   return { exists: false, resolvedPath: filePath }
+}
+
+/** XMP 里的 linkForm 是否表示「资源已内嵌」：内嵌资源不是磁盘上的链接，不参与链接图。 */
+export function isEmbeddedLinkForm(linkForm: string): boolean {
+  return linkForm.trim().toLowerCase() === 'embedded'
 }
 
 /** parseAiFile 只有绝对路径，据此反查文件所属项目的根目录（用于相对路径解析）。 */
@@ -1587,6 +1604,37 @@ async function renderDosEpsPostScript(
 // 对外导出
 // =====================================================================
 
+/**
+ * 只解析 .ai 里记录的链接资源（不做 pdf-lib 结构解析 / 颜色扫描 / 缩略图），
+ * 供项目链接图索引复用同一套 XMP / DSC 解析规则。
+ * - PDF 兼容 .ai：XMP 的 stRef:filePath（manifest 与 Ingredients 都会命中，按原始路径去重由调用方处理）；
+ * - PostScript 版 .ai：DSC 的 %%BeginDocument 引用；
+ * - 其它形态返回空数组。不抛错。
+ */
+export function collectIngredients(bytes: Buffer): Ingredient[] {
+  try {
+    const head = bytes.subarray(0, 4).toString('latin1')
+    if (head === '%PDF') {
+      const raw = bytes.toString('latin1')
+      const xmpStr = extractXmp(bytes, raw)
+      const xmpData = xmpStr ? parseXmp(xmpStr) : null
+      if (!xmpData) return []
+      const collected: Collected = { ingredients: [], fonts: [], meta: {} }
+      walk(xmpData, collected)
+      return collected.ingredients
+    }
+    if (head === '%!PS') {
+      return parsePostScript(bytes.toString('latin1')).assets.map((filePath) => ({
+        filePath,
+        linkForm: ''
+      }))
+    }
+    return []
+  } catch {
+    return []
+  }
+}
+
 export async function parseAiFile(
   absolutePath: string,
   resourceContext?: { originalPath: string; projectRoot: string }
@@ -1652,7 +1700,7 @@ export async function parseAiFile(
     // 4. linkedAssets（跳过 Embedded 内嵌，按 path 去重）
     const linkedAssets = dedupeAssets(
       collected.ingredients
-        .filter((ing) => ing.linkForm.toLowerCase() !== 'embedded')
+        .filter((ing) => !isEmbeddedLinkForm(ing.linkForm))
         .map((ing): LinkedAsset => {
           const type = detectType(ing.filePath)
           const { exists, resolvedPath } = resolveAsset(ing.filePath, originalPath, projectRoot)

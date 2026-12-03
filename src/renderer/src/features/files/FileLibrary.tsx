@@ -37,10 +37,11 @@ import {
   Spin,
   Tag,
   Tooltip,
+  Tree,
   Typography,
   message
 } from 'antd'
-import type { MenuProps } from 'antd'
+import type { MenuProps, TreeDataNode } from 'antd'
 import {
   AppstoreOutlined,
   BarsOutlined,
@@ -84,6 +85,7 @@ import { FILE_TYPE_GROUPS, fileTypeOf } from '@shared/fileTypes'
 import { isAiPlaceholderCheck } from '@shared/aiPlaceholder'
 import { EVT } from '@shared/types'
 import type {
+  AiLinkUsage,
   AiParseResult,
   Category,
   ColorMode,
@@ -95,9 +97,12 @@ import type {
   LinkedAsset,
   ProjectDirectory,
   ProjectFile,
+  ProjectLinkIndex,
   ScanProgress
 } from '@shared/types'
 import { useViewportThumbnails } from './useViewportThumbnails'
+import { buildFileFamily, type FileFamilyBranch } from './fileFamily'
+import ExternalLinksPanel from '@/features/links/ExternalLinksPanel'
 import {
   FileActionsDialogs,
   FileActionsMenu,
@@ -1025,11 +1030,20 @@ const FolderFileRow = memo(function FolderFileRow({
 
 /** 浮层内容宽度（含预览图），保持紧凑卡片形态。 */
 const HOVER_CARD_WIDTH = 300
+/** 没有链接使用方时的稳定空数组：避免每次渲染都新建数组导致浮层内容重复渲染。 */
+const NO_USAGES: AiLinkUsage[] = []
 
 interface FileHoverInfoProps {
   file: ProjectFile
   thumb?: string
   ensureThumb: (file: ProjectFile) => void
+  /** 引用该文件的 AI 文件（来自项目链接索引）；为空时不显示使用方区块。 */
+  usages: AiLinkUsage[]
+  /** 点击使用方：打开该 AI 文件的详情抽屉。 */
+  onOpenUsage: (fileId: string) => void
+  /** 使用方下拉是否展开（受控，展开时让外层浮层保持打开）。 */
+  usageOpen: boolean
+  onUsageOpenChange: (open: boolean) => void
 }
 
 /**
@@ -1038,10 +1052,54 @@ interface FileHoverInfoProps {
  * 浮层关闭后内容保持挂载（不设 destroyOnHidden），避免 antd Image 的全屏预览
  * 因为浮层收起而被卸载。
  */
-function FileHoverInfo({ file, thumb, ensureThumb }: FileHoverInfoProps): JSX.Element {
+function FileHoverInfo({
+  file,
+  thumb,
+  ensureThumb,
+  usages,
+  onOpenUsage,
+  usageOpen,
+  onUsageOpenChange
+}: FileHoverInfoProps): JSX.Element {
   useEffect(() => {
     if (!thumb) ensureThumb(file)
   }, [thumb, file, ensureThumb])
+
+  const usageItems: MenuProps['items'] = usages.map((usage) => ({
+    key: usage.fileId,
+    label: (
+      <div style={{ maxWidth: 280 }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 12 }}>
+          <span
+            style={{
+              flex: 1,
+              minWidth: 0,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap'
+            }}
+          >
+            {usage.fileName}
+          </span>
+          {usage.count > 1 && (
+            <span style={{ color: '#8c8c8c', fontSize: 12 }}>×{usage.count}</span>
+          )}
+        </div>
+        <div
+          style={{
+            color: '#8c8c8c',
+            fontSize: 12,
+            maxWidth: 280,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap'
+          }}
+        >
+          {usage.relativePath}
+        </div>
+      </div>
+    )
+  }))
 
   return (
     <div style={{ width: HOVER_CARD_WIDTH, borderRadius: 8, overflow: 'hidden' }}>
@@ -1090,6 +1148,30 @@ function FileHoverInfo({ file, thumb, ensureThumb }: FileHoverInfoProps): JSX.El
           <div>文件大小：{formatSize(file.size)}</div>
           <div>版本 {file.versionCount}</div>
         </div>
+        {usages.length > 0 && (
+          <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid #f0f0f0' }}>
+            <Dropdown
+              trigger={['click']}
+              open={usageOpen}
+              onOpenChange={onUsageOpenChange}
+              menu={{
+                items: usageItems,
+                onClick: ({ key }) => {
+                  onUsageOpenChange(false)
+                  onOpenUsage(key)
+                }
+              }}
+            >
+              <a
+                style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                被 {usages.length} 个 AI 文件使用
+                <DownOutlined style={{ fontSize: 10 }} />
+              </a>
+            </Dropdown>
+          </div>
+        )}
       </div>
     </div>
   )
@@ -1099,27 +1181,49 @@ interface FileHoverPopoverProps {
   file: ProjectFile
   thumb?: string
   ensureThumb: (file: ProjectFile) => void
+  usages: AiLinkUsage[]
+  onOpenUsage: (fileId: string) => void
   children: ReactNode
 }
 
 /**
  * 文件项的悬浮浮层：用 Popover 包住卡片 / 行（而不是改写其根节点），
  * 单击打开抽屉、双击打开文件、行内分类下拉与按钮点击的事件流保持不变。
+ * 使用方列表用点击触发，避免和浮层本身的 hover 抢事件。
  */
 function FileHoverPopover({
   file,
   thumb,
   ensureThumb,
+  usages,
+  onOpenUsage,
   children
 }: FileHoverPopoverProps): JSX.Element {
+  // 使用方下拉展开时强制保持浮层打开：下拉菜单位于独立 portal，
+  // 鼠标移过去会触发浮层的 mouseleave，不锁住就会先关掉卡片。
+  const [hoverOpen, setHoverOpen] = useState(false)
+  const [usageOpen, setUsageOpen] = useState(false)
+
   return (
     <Popover
       trigger="hover"
       mouseEnterDelay={1}
       mouseLeaveDelay={0.3}
       placement="right"
+      open={hoverOpen || usageOpen}
+      onOpenChange={setHoverOpen}
       styles={{ body: { padding: 0, width: HOVER_CARD_WIDTH } }}
-      content={<FileHoverInfo file={file} thumb={thumb} ensureThumb={ensureThumb} />}
+      content={
+        <FileHoverInfo
+          file={file}
+          thumb={thumb}
+          ensureThumb={ensureThumb}
+          usages={usages}
+          onOpenUsage={onOpenUsage}
+          usageOpen={usageOpen}
+          onUsageOpenChange={setUsageOpen}
+        />
+      }
     >
       <div style={{ minWidth: 0 }}>{children}</div>
     </Popover>
@@ -1145,6 +1249,15 @@ export default function FileLibrary(): JSX.Element {
 
   // 项目目录索引（含空文件夹）：文件夹视图 / 列表视图展示文件夹用
   const [directories, setDirectories] = useState<ProjectDirectory[]>([])
+
+  // 项目链接索引：外部链接面板与悬浮使用方列表共用。
+  // 首屏渲染后异步构建（首次可能十几秒），构建完成前面板显示「索引构建中…」；
+  // 删除拦截仍以主进程 files:remove 的返回为准，这里只用于展示。
+  const [linkIndex, setLinkIndex] = useState<ProjectLinkIndex | null>(null)
+  const [linkIndexLoading, setLinkIndexLoading] = useState(true)
+  const [linkIndexError, setLinkIndexError] = useState<string | null>(null)
+  // 链接索引请求序号：切换项目 / 连续刷新时丢弃过期响应
+  const linkIndexReqRef = useRef(0)
 
   // 筛选
   const [categoryId, setCategoryId] = useState<string | undefined>(undefined)
@@ -1277,6 +1390,11 @@ export default function FileLibrary(): JSX.Element {
     setDirectories([])
     setLoadedProjectId(null)
     dirsReqRef.current += 1
+    // 链接索引属于旧项目：清空并让面板回到「索引构建中」，旧请求的响应会被序号丢弃。
+    setLinkIndex(null)
+    setLinkIndexLoading(true)
+    setLinkIndexError(null)
+    linkIndexReqRef.current += 1
     // 汇总文件夹与批量选择都属于旧项目，一并清空；请求序号 +1 丢弃旧项目的迟到响应。
     setGroups([])
     setGroupFilter(ALL)
@@ -1391,6 +1509,33 @@ export default function FileLibrary(): JSX.Element {
     })
     return list
   }, [typeFilteredFiles, sortKey, sortOrder])
+
+  // 版本副本 / 分支的家族关系：用当前项目文件列表在渲染端计算，不新增 IPC。
+  // 关系字段由主进程复制文件时写入（originFileId / relationKind）。
+  const family = useMemo(
+    () => (selectedId ? buildFileFamily(files, selectedId) : null),
+    [files, selectedId]
+  )
+
+  // 分支树的 antd Tree 数据：根是家族根文件，子节点按 originFileId 归属递归。
+  const familyTreeData = useMemo<TreeDataNode[]>(() => {
+    if (!family) return []
+    const toNode = (node: FileFamilyBranch): TreeDataNode => ({
+      key: node.file.id,
+      title: (
+        <span>
+          {node.file.name}
+          {node.file.id === selectedId && (
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              （当前）
+            </Text>
+          )}
+        </span>
+      ),
+      children: node.children.map(toNode)
+    })
+    return [toNode(family.branches)]
+  }, [family, selectedId])
 
   // 文件夹视图分组：目录索引（含空文件夹）∪ 文件所在目录。
   // 数据不一致（文件所在目录不在索引里）时仍要建组，保证任何文件都不会丢。
@@ -1585,6 +1730,43 @@ export default function FileLibrary(): JSX.Element {
   }, [currentProjectId])
 
   /**
+   * 拉取项目链接索引（异步、不阻塞首屏）。首次建索引要在主进程解析项目里所有 .ai，
+   * 可能十几秒；这里只显示「索引构建中…」，不做轮询（主进程有整表缓存）。
+   * refresh=true 跳过整表缓存重新聚合，供面板「刷新」与复制成功后的校准使用。
+   */
+  const loadLinkIndex = useCallback(
+    async (refresh = false): Promise<void> => {
+      if (!currentProjectId) {
+        setLinkIndex(null)
+        setLinkIndexLoading(false)
+        setLinkIndexError(null)
+        return
+      }
+      // 复制成功后的异步回调可能在切换项目之后才执行：旧项目的请求直接丢弃，
+      // 避免把旧项目的外部链接写到新项目上。
+      if (projectRef.current !== currentProjectId) return
+      const reqId = linkIndexReqRef.current + 1
+      linkIndexReqRef.current = reqId
+      setLinkIndexLoading(true)
+      setLinkIndexError(null)
+      try {
+        const r = await api.ai.linkIndex(currentProjectId, refresh)
+        if (linkIndexReqRef.current !== reqId) return // 已切换项目 / 有更新的请求
+        if (projectRef.current !== currentProjectId) return
+        if (r.ok && r.data) setLinkIndex(r.data)
+        else setLinkIndexError(r.error || '读取外部链接失败')
+      } catch {
+        if (linkIndexReqRef.current === reqId && projectRef.current === currentProjectId) {
+          setLinkIndexError('读取外部链接失败')
+        }
+      } finally {
+        if (linkIndexReqRef.current === reqId) setLinkIndexLoading(false)
+      }
+    },
+    [currentProjectId]
+  )
+
+  /**
    * 拉取文件列表。
    * `silent` 用于扫描期间的节流刷新：只换数据，不切 loading（否则「刷新」按钮和空态大 Spin 会每 2s 闪一下）。
    */
@@ -1670,6 +1852,11 @@ export default function FileLibrary(): JSX.Element {
     void loadGroups()
     void loadDirs()
   }, [currentProjectId, clear, loadCategories, loadLabels, loadGroups, loadDirs])
+
+  // 链接索引在首屏渲染后异步构建，不阻塞文件列表；项目切换时重新拉取。
+  useEffect(() => {
+    void loadLinkIndex()
+  }, [loadLinkIndex])
 
   // 搜索输入防抖。
   useEffect(() => {
@@ -2050,6 +2237,25 @@ export default function FileLibrary(): JSX.Element {
     if (!r.ok) message.error(r.error || '打开文件位置失败')
   }, [currentProjectId])
 
+  /**
+   * 按 id 打开详情抽屉：悬浮使用方列表 / 家族列表点击时复用。
+   * 优先用当前列表里的对象（无需请求）；被筛选条件挡掉时再按 id 取一次。
+   */
+  const openFileById = useCallback(
+    (fileId: string): void => {
+      const local = files.find((f) => f.id === fileId)
+      if (local) {
+        setSelected(local)
+        return
+      }
+      void api.files.get(fileId).then((r) => {
+        if (r.ok && r.data) setSelected(r.data)
+        else message.error(r.error || '打开文件失败')
+      })
+    },
+    [files]
+  )
+
   // 单击：延迟打开详情，为双击判定留出窗口；若期间触发双击会被取消
   const handleOpen = useCallback((file: ProjectFile): void => {
     if (detailClickTimerRef.current) clearTimeout(detailClickTimerRef.current)
@@ -2249,6 +2455,15 @@ export default function FileLibrary(): JSX.Element {
       }
     }
   }, [currentProjectId, clear, loadCategories, loadGroups, loadDirs])
+
+  /**
+   * 外部链接复制成功：复用现有的「重新扫描」流程让复制体入库并刷新列表，
+   * 再强制刷新链接索引（.ai 里的路径没变，条目仍会显示为外部链接，等待用户重新链接）。
+   */
+  const handleExternalCopied = useCallback(async (): Promise<void> => {
+    await handleScan()
+    await loadLinkIndex(true)
+  }, [handleScan, loadLinkIndex])
 
   const handleCreateVersion = useCallback(async (): Promise<void> => {
     if (!selected) return
@@ -2520,6 +2735,8 @@ export default function FileLibrary(): JSX.Element {
                 file={row.file}
                 thumb={thumbProps(row.file)}
                 ensureThumb={ensureThumb}
+                usages={linkIndex?.usages[row.file.id] ?? NO_USAGES}
+                onOpenUsage={openFileById}
               >
                 <FileCard
                   file={row.file}
@@ -2560,6 +2777,8 @@ export default function FileLibrary(): JSX.Element {
                 file={row.file}
                 thumb={thumbProps(row.file)}
                 ensureThumb={ensureThumb}
+                usages={linkIndex?.usages[row.file.id] ?? NO_USAGES}
+                onOpenUsage={openFileById}
               >
                 <FileListRow
                   file={row.file}
@@ -2608,6 +2827,8 @@ export default function FileLibrary(): JSX.Element {
                 file={row.file}
                 thumb={thumbProps(row.file)}
                 ensureThumb={ensureThumb}
+                usages={linkIndex?.usages[row.file.id] ?? NO_USAGES}
+                onOpenUsage={openFileById}
               >
                 <FolderFileRow
                   file={row.file}
@@ -2804,6 +3025,16 @@ export default function FileLibrary(): JSX.Element {
           </Text>
         )}
       </Space>
+
+      {/* 外部链接：面板默认折叠成一行摘要，索引在首屏后异步构建 */}
+      <ExternalLinksPanel
+        projectId={currentProjectId}
+        index={linkIndex}
+        loading={linkIndexLoading}
+        error={linkIndexError}
+        onRefresh={() => loadLinkIndex(true)}
+        onCopied={handleExternalCopied}
+      />
 
       {/* 当前汇总文件夹：显示名称 / 备注，并提供重命名、移出所选、删除 */}
       {activeGroup && (
@@ -3094,6 +3325,62 @@ export default function FileLibrary(): JSX.Element {
                   </List.Item>
                 )}
               />
+
+              {/* 版本副本 / 分支：由「复制（增加版本号）/（增加分支）」产生的关联文件；
+                  两者都为空时整块不渲染，不占位。 */}
+              {family && (family.versions.length > 0 || family.branches.children.length > 0) && (
+                <>
+                  {family.versions.length > 0 && (
+                    <>
+                      <Divider orientation="left" style={{ margin: '16px 0 12px' }}>
+                        版本副本（{family.versions.length}）
+                      </Divider>
+                      <List
+                        size="small"
+                        dataSource={family.versions}
+                        renderItem={({ file: related, sourceName }) => (
+                          <List.Item
+                            style={{ cursor: 'pointer', paddingInline: 4 }}
+                            onClick={() => openFileById(related.id)}
+                          >
+                            <List.Item.Meta
+                              title={
+                                <Space size={6}>
+                                  <Text>{related.name}</Text>
+                                  {related.offline && <Tag color="error">离线</Tag>}
+                                </Space>
+                              }
+                              description={
+                                <span style={{ fontSize: 12 }}>
+                                  {formatSize(related.size)} · {formatTime(related.mtime)} · 来源：
+                                  {sourceName || '未知'}
+                                </span>
+                              }
+                            />
+                          </List.Item>
+                        )}
+                      />
+                    </>
+                  )}
+                  {family.branches.children.length > 0 && (
+                    <>
+                      <Divider orientation="left" style={{ margin: '16px 0 12px' }}>
+                        分支
+                      </Divider>
+                      <Tree
+                        key={selectedId ?? 'family'}
+                        defaultExpandAll
+                        blockNode
+                        treeData={familyTreeData}
+                        onSelect={(_keys, info) => {
+                          const fileId = String(info.node.key)
+                          if (fileId !== selectedId) openFileById(fileId)
+                        }}
+                      />
+                    </>
+                  )}
+                </>
+              )}
 
               {parseable && (
                 <>
