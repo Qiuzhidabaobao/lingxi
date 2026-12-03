@@ -3764,6 +3764,7 @@ export default function FileLibrary(): JSX.Element {
         onClose={() => setFileAction(null)}
         onChanged={refreshAfterFileAction}
         onRemoved={handleFileRemoved}
+        usagesOf={(fileId) => linkIndex?.usages[fileId] ?? []}
       />
     </div>
   )
