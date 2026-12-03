@@ -17,7 +17,7 @@ const choices = {
 exports.app = Object.assign(new EventEmitter(), {
   isPackaged: false,
   getAppPath: () => join(fixture, 'app'),
-  getVersion: () => '0.32.0',
+  getVersion: () => '0.32.1',
   getPath: (name) => name === 'exe' ? join(fixture, 'app', 'lingxi.exe') : join(fixture, name)
 })
 exports.ipcMain = {

@@ -3026,15 +3026,18 @@ export default function FileLibrary(): JSX.Element {
         )}
       </Space>
 
-      {/* 外部链接：面板默认折叠成一行摘要，索引在首屏后异步构建 */}
-      <ExternalLinksPanel
-        projectId={currentProjectId}
-        index={linkIndex}
-        loading={linkIndexLoading}
-        error={linkIndexError}
-        onRefresh={() => loadLinkIndex(true)}
-        onCopied={handleExternalCopied}
-      />
+      {/* 外部链接：没有外部引用时整块隐藏；索引未就绪时也不占位 */}
+      {linkIndex && linkIndex.external.length > 0 && (
+        <ExternalLinksPanel
+          projectId={currentProjectId}
+          index={linkIndex}
+          loading={linkIndexLoading}
+          error={linkIndexError}
+          onRefresh={() => loadLinkIndex(true)}
+          onCopied={handleExternalCopied}
+          onShowDetail={openFileById}
+        />
+      )}
 
       {/* 当前汇总文件夹：显示名称 / 备注，并提供重命名、移出所选、删除 */}
       {activeGroup && (

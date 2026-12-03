@@ -1,6 +1,6 @@
 {
   "name": "design-file-manager",
-  "version": "0.32.0",
+  "version": "0.32.1",
   "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "秋栀大宝宝",
@@ -146,5 +146,5 @@
   "engines": {
     "node": ">=22.12.0"
   },
-  "_changeNotice": "2026-12-03: Release 0.32.0 adds AI link indexing, protected deletes for linked images, external link import, and version/branch families."
+  "_changeNotice": "2026-12-03: Release 0.32.1 makes the external-link usage column interactive and hides the panel when a project has no external links."
 }
