@@ -182,19 +182,22 @@ export interface PhotoExportOptions {
   sessionId?: string
   /** 导出目录；缺省弹目录选择。 */
   targetDir?: string
-  /** 输出格式；original = 直接复制原图（仅无水印时允许）。 */
+  /**
+   * 兼容保留：高清交付图恒为原图逐字节复制，主进程只校验取值、不再据此转码。
+   * 保留是为了不破坏旧版渲染端 / 调用方的 IPC 契约。
+   */
   format: 'jpeg' | 'png' | 'original'
-  /** 长边像素；0 = 保持原尺寸。 */
+  /** 兼容保留：交付图不缩放；主进程只校验取值范围，不再使用该值。 */
   longEdge: number
-  /** JPEG 质量 60–95。 */
+  /** 预览图 JPEG 质量 60–80；只影响预览图，不影响交付图。 */
   quality: number
   /** 水印；null / 空文字 = 不加水印。 */
   watermark?: PhotoExportWatermark | null
   /** 是否生成低清带水印预览图。 */
   includePreview: boolean
-  /** 是否生成高清交付图。 */
+  /** 是否生成高清交付图（原图复制并改名，不缩放、不转码、不加水印）。 */
   includeDelivery: boolean
-  /** 是否转换为 sRGB（canvas 重编码，剥离原 ICC / EXIF）。 */
+  /** 兼容保留：交付图不做色彩转换，主进程不再使用该字段。 */
   toSrgb: boolean
   /** 文件命名模板，占位符 {project} {session} {seq} {name}。 */
   naming: string

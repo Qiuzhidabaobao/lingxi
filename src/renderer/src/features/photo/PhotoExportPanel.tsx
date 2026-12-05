@@ -1,4 +1,4 @@
-// 2026-12-03 · 1.1.0 摄影版一键导出面板：范围、预览 / 交付、水印、命名、sRGB 与交付清单。
+// 2026-12-03 · 1.1.0 摄影版一键导出面板：范围、预览 / 交付、水印、命名与交付清单。
 import { useEffect, useMemo, useState } from 'react'
 import {
   Alert,
@@ -35,25 +35,11 @@ import './PhotoExportPanel.css'
 
 const { Text } = Typography
 
-type PhotoExportFormat = PhotoExportOptions['format']
 type WatermarkPosition = PhotoExportWatermark['position']
 type PickStatus = 'selected' | 'backup' | 'rejected' | 'unmarked'
 
 /** 默认命名模板：项目_场次_序号_原文件名。 */
 const DEFAULT_NAMING = '{project}_{session}_{seq}_{name}'
-
-const FORMAT_OPTIONS: Array<{ label: string; value: PhotoExportFormat }> = [
-  { label: 'JPEG', value: 'jpeg' },
-  { label: 'PNG', value: 'png' },
-  { label: '原图', value: 'original' }
-]
-
-const LONG_EDGE_OPTIONS: Array<{ label: string; value: number }> = [
-  { label: '1600 px', value: 1600 },
-  { label: '2048 px', value: 2048 },
-  { label: '3000 px', value: 3000 },
-  { label: '原尺寸', value: 0 }
-]
 
 const WATERMARK_POSITION_OPTIONS: Array<{ label: string; value: WatermarkPosition }> = [
   { label: '居中', value: 'center' },
@@ -102,14 +88,11 @@ export default function PhotoExportPanel({
   const [sessionId, setSessionId] = useState<string | undefined>(undefined)
   const [includePreview, setIncludePreview] = useState(true)
   const [includeDelivery, setIncludeDelivery] = useState(true)
-  const [format, setFormat] = useState<PhotoExportFormat>('jpeg')
-  const [longEdge, setLongEdge] = useState(1600)
   const [quality, setQuality] = useState(80)
   const [watermarkEnabled, setWatermarkEnabled] = useState(false)
   const [watermarkText, setWatermarkText] = useState('')
   const [watermarkPosition, setWatermarkPosition] = useState<WatermarkPosition>('bottom-right')
   const [naming, setNaming] = useState(DEFAULT_NAMING)
-  const [toSrgb, setToSrgb] = useState(false)
   const [includeManifest, setIncludeManifest] = useState(true)
   const [targetDir, setTargetDir] = useState<string | null>(null)
   const [running, setRunning] = useState(false)
@@ -204,13 +187,15 @@ export default function PhotoExportPanel({
   }, [scope, sessionId, counts])
 
   const sessions = data?.sessions ?? []
+  // 水印只作用于预览图：不导出预览图时，水印开关不参与校验，也不传给主进程。
+  const watermarkActive = includePreview && watermarkEnabled
   const canRun =
     Boolean(projectId) &&
     Boolean(targetDir) &&
     expectedCount > 0 &&
     (includePreview || includeDelivery) &&
     (scope !== 'session' || Boolean(sessionId)) &&
-    (!watermarkEnabled || Boolean(watermarkText.trim())) &&
+    (!watermarkActive || Boolean(watermarkText.trim())) &&
     !running
 
   const changeScope = (next: PhotoExportScope): void => {
@@ -254,7 +239,7 @@ export default function PhotoExportPanel({
       return
     }
     const watermarkValue = watermarkText.trim()
-    if (watermarkEnabled && !watermarkValue) {
+    if (watermarkActive && !watermarkValue) {
       message.warning('请填写水印文字，或关闭水印')
       return
     }
@@ -264,16 +249,17 @@ export default function PhotoExportPanel({
       scope,
       sessionId: scope === 'session' ? sessionId : undefined,
       targetDir,
-      format,
-      longEdge,
+      // 旧契约字段照传：交付图恒为原图复制，这三个值主进程已忽略。
+      format: 'original',
+      longEdge: 0,
       quality,
       watermark:
-        watermarkEnabled && watermarkValue
+        watermarkActive && watermarkValue
           ? { text: watermarkValue, position: watermarkPosition }
           : null,
       includePreview,
       includeDelivery,
-      toSrgb,
+      toSrgb: false,
       naming: naming.trim() || DEFAULT_NAMING,
       includeManifest
     }
@@ -369,7 +355,8 @@ export default function PhotoExportPanel({
             摄影交付导出
           </Text>
           <Text type="secondary">
-            按拍摄范围导出水印预览图与高清交付图，可转 sRGB 并生成 xlsx 交付清单。
+            按拍摄范围导出水印预览图与高清交付图：预览图长边固定 1600；高清交付图 =
+            原图复制并改名，不缩放、不转码、不加水印。可生成 xlsx 交付清单。
             只读取项目内照片，不会修改原图。
           </Text>
         </Space>
@@ -439,7 +426,7 @@ export default function PhotoExportPanel({
               checked={includeDelivery}
               onChange={(event) => setIncludeDelivery(event.target.checked)}
             >
-              生成高清交付图
+              生成高清交付图（原图复制并改名）
             </Checkbox>
             {!includePreview && !includeDelivery && (
               <Text type="warning">请至少勾选一种输出（预览图或交付图）</Text>
@@ -447,42 +434,23 @@ export default function PhotoExportPanel({
           </Space>
 
           <Space wrap size={12} className="photo-export-row">
-            <Text className="photo-export-label">交付格式</Text>
-            <Select
-              className="photo-export-select"
-              value={format}
-              onChange={(value: PhotoExportFormat) => setFormat(value)}
-              options={FORMAT_OPTIONS}
-              disabled={!includeDelivery}
-            />
-            <Text className="photo-export-label">长边</Text>
-            <Select
-              className="photo-export-select"
-              value={longEdge}
-              onChange={(value: number) => setLongEdge(value)}
-              options={LONG_EDGE_OPTIONS}
-              disabled={!includeDelivery}
-            />
-          </Space>
-
-          <Space wrap size={12} className="photo-export-row">
-            <Text className="photo-export-label">质量</Text>
+            <Text className="photo-export-label">预览图质量</Text>
             <Slider
               className="photo-export-slider"
               min={60}
-              max={95}
+              max={80}
               value={quality}
               onChange={(value: number) => setQuality(value)}
-              marks={{ 60: '60', 80: '80', 95: '95' }}
+              marks={{ 60: '60', 70: '70', 80: '80' }}
             />
           </Space>
 
           <Text type="secondary" className="photo-export-hint">
-            JPEG 编码器最高 80：滑到 80 以上会按 80 输出；预览图始终不超过 80。
+            预览图长边固定 1600，质量最高 80。
           </Text>
-          {format === 'original' && includeDelivery && (
+          {includeDelivery && (
             <Text type="secondary" className="photo-export-hint">
-              原图直出：不缩放、不转码；只有开启水印或 sRGB 转换时才会改为 JPEG 重编码。
+              高清交付图 = 原图复制并改名，不缩放、不转码、不加水印，扩展名 / EXIF / ICC 原样保留。
             </Text>
           )}
         </Space>
@@ -491,8 +459,13 @@ export default function PhotoExportPanel({
       <Card title="水印" size="small">
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           <Space size={8}>
-            <Switch checked={watermarkEnabled} onChange={(checked) => setWatermarkEnabled(checked)} />
+            <Switch
+              checked={watermarkEnabled}
+              disabled={!includePreview}
+              onChange={(checked) => setWatermarkEnabled(checked)}
+            />
             <Text>添加水印</Text>
+            {!includePreview && <Text type="secondary">（未勾选预览图，水印不生效）</Text>}
           </Space>
 
           <Space wrap size={12} className="photo-export-row">
@@ -501,7 +474,7 @@ export default function PhotoExportPanel({
               className="photo-export-input"
               maxLength={80}
               showCount
-              disabled={!watermarkEnabled}
+              disabled={!watermarkActive}
               value={watermarkText}
               placeholder="例如：XX 摄影 · 仅供选片"
               onChange={(event) => setWatermarkText(event.target.value)}
@@ -515,20 +488,20 @@ export default function PhotoExportPanel({
               value={watermarkPosition}
               onChange={(value: WatermarkPosition) => setWatermarkPosition(value)}
               options={WATERMARK_POSITION_OPTIONS}
-              disabled={!watermarkEnabled}
+              disabled={!watermarkActive}
             />
           </Space>
 
           <Text type="secondary" className="photo-export-hint">
-            只有填写了文字才会加水印；预览图与重编码交付图都会加，原图直出不加。
+            只有填写了文字才会加水印；水印只作用于预览图，高清交付图始终是原图复制。
           </Text>
-          {watermarkEnabled && !watermarkText.trim() && (
+          {watermarkActive && !watermarkText.trim() && (
             <Text type="warning">请填写水印文字，或关闭水印。</Text>
           )}
         </Space>
       </Card>
 
-      <Card title="命名与色彩" size="small">
+      <Card title="命名与交付清单" size="small">
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           <Space direction="vertical" size={6} style={{ width: '100%' }}>
             <Text>文件命名模板</Text>
@@ -542,17 +515,9 @@ export default function PhotoExportPanel({
             <Text type="secondary" className="photo-export-hint">
               占位符：<code>{'{project}'}</code> 项目名、<code>{'{session}'}</code> 场次名、
               <code>{'{seq}'}</code> 序号（3 位）、<code>{'{name}'}</code> 原文件名。
-              导出时自动追加「_预览」或「_交付」。
+              导出时自动追加「_预览」或「_交付」（交付图保留原扩展名）。
             </Text>
           </Space>
-
-          <Space size={8}>
-            <Switch checked={toSrgb} onChange={(checked) => setToSrgb(checked)} />
-            <Text>转换为 sRGB</Text>
-          </Space>
-          <Text type="secondary" className="photo-export-hint">
-            重编码输出 sRGB 并剥离 ICC / EXIF；原图直出不受影响（保留原始色彩配置）。
-          </Text>
 
           <Space size={8}>
             <Switch checked={includeManifest} onChange={(checked) => setIncludeManifest(checked)} />

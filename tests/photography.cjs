@@ -28,6 +28,8 @@ esbuild.buildSync({
       export { compareTracks, resolutionForStrategy } from './src/main/pick/verdict'
       export { __pickImportInternals } from './src/main/pick/importPackage'
       export { collapsePhotoPairs } from './src/main/photo/pairs'
+      export { writeDeliveryCopy } from './src/main/photoExport/delivery'
+      export { __photoExportInternals } from './src/main/photoExport'
     `,
     resolveDir: project,
     loader: 'ts'
@@ -46,6 +48,8 @@ esbuild.buildSync({
 })
 
 const app = require(bundle)
+// 与 bundle 内 external 的 electron stub 是同一个模块实例（Node 按绝对路径缓存）。
+const { fixture } = require('./electron-stub.cjs')
 
 test('行业配置：品牌版逐项等于旧硬编码，摄影版角色名独立', (t) => {
   t.after(() => fs.rmSync(bundle, { force: true }))
@@ -197,4 +201,95 @@ test('摄影模式：同目录同名 RAW + JPG 只保留一张，不同目录互
   // 原始数组与对象不被修改
   assert.equal(files.length, 6)
   assert.equal(files.find((file) => file.id === 'j1').companionFileId, undefined)
+})
+
+test('摄影高清交付图：原图逐字节复制，按 _交付 + 原扩展名命名，重名加 (1)', (t) => {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'lingxi-delivery-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const deliveryDir = path.join(dir, '交付图')
+  fs.mkdirSync(deliveryDir)
+  const source = path.join(dir, 'IMG_0001.CR2')
+  // 含 EXIF / ICC 常见前缀字节的伪 RAW：只要复制，任何重编码都会改变内容。
+  const bytes = Buffer.from([
+    0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,
+    0xff, 0xd8, 0xff, 0xe1, 0x00, 0x2a, 0x45, 0x78,
+    0x69, 0x66, 0x00, 0x00, 0x4d, 0x4d, 0x00, 0x2a
+  ])
+  fs.writeFileSync(source, bytes)
+
+  const used = new Set()
+  const first = app.writeDeliveryCopy(source, deliveryDir, '项目_场次_001_IMG_0001', used)
+  assert.equal(first.bytes, bytes.length)
+  assert.equal(path.dirname(first.path), deliveryDir)
+  assert.ok(path.basename(first.path).endsWith('_交付.CR2'), path.basename(first.path))
+  assert.equal(path.extname(first.path), '.CR2')
+  assert.deepEqual(fs.readFileSync(first.path), bytes)
+
+  // 同一 baseName 再复制一次：交给 reserveFilePath 追加 (1)，内容仍然逐字节一致。
+  const second = app.writeDeliveryCopy(source, deliveryDir, '项目_场次_001_IMG_0001', used)
+  assert.ok(path.basename(second.path).endsWith('_交付(1).CR2'), path.basename(second.path))
+  assert.equal(second.bytes, bytes.length)
+  assert.deepEqual(fs.readFileSync(second.path), bytes)
+})
+
+test('摄影一键导出集成：勾选高清交付图写出原图副本，不缩放、不转码', async (t) => {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'lingxi-export-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+
+  app.store.init()
+  const projectRoot = path.join(dir, '项目')
+  fs.mkdirSync(projectRoot, { recursive: true })
+  // 伪 CR2：含 EXIF 头字节；只要走了 canvas 重编码或缩放，字节就不可能保持一致。
+  const sourceBytes = Buffer.from([
+    0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0xff, 0xd8, 0xff, 0xe1,
+    0x00, 0x2a, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x4d, 0x4d, 0x00, 0x2a
+  ])
+  fs.writeFileSync(path.join(projectRoot, 'IMG_0042.CR2'), sourceBytes)
+  const now = Date.now()
+  app.store.data.projects = [
+    {
+      id: 'p-export', name: '导出测试', rootPath: projectRoot,
+      createdAt: now, updatedAt: now, industry: 'photo'
+    }
+  ]
+  app.store.data.files = [
+    {
+      id: 'f-export', projectId: 'p-export', name: 'IMG_0042.CR2', ext: '.cr2',
+      relativePath: 'IMG_0042.CR2', categoryIds: [], labelIds: [], currentVersionId: null,
+      versionCount: 0, isFinal: false, size: sourceBytes.length, mtime: now
+    }
+  ]
+
+  const targetDir = path.join(dir, '导出')
+  fs.mkdirSync(targetDir)
+  fixture.choices.open = targetDir
+  const internals = app.__photoExportInternals
+  const chosen = await internals.chooseTargetDir({ sender: fixture.contents })
+  assert.equal(chosen, targetDir)
+
+  const result = await internals.runPhotoExport({
+    projectId: 'p-export',
+    scope: 'all',
+    targetDir,
+    // 故意传最容易触发重编码的旧参数：交付图仍必须是原图复制。
+    format: 'jpeg',
+    longEdge: 1600,
+    quality: 80,
+    watermark: null,
+    includePreview: false,
+    includeDelivery: true,
+    toSrgb: false,
+    naming: '{project}_{seq}_{name}',
+    includeManifest: false
+  })
+
+  assert.equal(result.success, true)
+  assert.equal(result.previewCount, 0)
+  assert.equal(result.deliveryCount, 1)
+  assert.equal(result.files.length, 1)
+  const outFile = result.files[0]
+  assert.equal(path.dirname(outFile), path.join(result.targetDir, '交付图'))
+  assert.ok(path.basename(outFile).endsWith('_交付.CR2'), path.basename(outFile))
+  assert.equal(fs.statSync(outFile).size, sourceBytes.length)
+  assert.deepEqual(fs.readFileSync(outFile), sourceBytes)
 })
