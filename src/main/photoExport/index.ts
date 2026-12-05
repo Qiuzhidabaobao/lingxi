@@ -5,11 +5,10 @@
 import {
   BrowserWindow,
   dialog,
-  nativeImage,
   type IpcMainInvokeEvent,
   type OpenDialogOptions
 } from 'electron'
-import { copyFileSync, existsSync, mkdirSync, statSync, writeFileSync } from 'fs'
+import { mkdirSync, statSync, writeFileSync } from 'fs'
 import { basename, extname, isAbsolute, join, resolve } from 'path'
 import ExcelJS from 'exceljs'
 import {
@@ -27,6 +26,8 @@ import { EXPORT_MARKER_NAME } from '@/export'
 import { collapsePhotoPairs } from '@/photo/pairs'
 import { encodeJpeg } from '@/media/encode'
 import { roleLabelIds } from '@/industry/roles'
+import { writeDeliveryCopy } from './delivery'
+import { cleanSegment, pathKey, reserveFilePath } from './naming'
 import {
   compareByPath,
   findProject,
@@ -36,7 +37,6 @@ import {
   statusOrUnmarked
 } from '@/pick/repository'
 import {
-  hasReservedDeviceName,
   isPathInside,
   isProjectRegularFile,
   resolveProjectFile,
@@ -53,8 +53,6 @@ const PREVIEW_LONG_EDGE = 1600
 const PREVIEW_QUALITY_CAP = 80
 /** 编码器允许的最大长边：0 = 原尺寸时用这个上限近似「不缩放」。 */
 const ENCODER_MAX_LONG_EDGE = 16_384
-/** 原图加水印 / 转 sRGB 后重编码时的长边上限（0 = 原尺寸时使用）。 */
-const ORIGINAL_REENCODE_MAX_LONG_EDGE = 12_000
 /** 图片编码并发数：与选片包协议一致。 */
 const ENCODE_CONCURRENCY = 2
 /** 单次导出最多处理的照片数：防止异常数据一次塞进几十万条。 */
@@ -103,7 +101,6 @@ interface PhotoRecord {
   file: ProjectFile
   preview?: OutputFile
   delivery?: OutputFile
-  deliveryType: string
   width?: number
   height?: number
 }
@@ -128,12 +125,6 @@ function cnError(err: unknown, fallback: string): string {
   return `${fallback}：${text}`
 }
 
-/** 路径比较键：Windows 下大小写不敏感，忽略末尾斜杠。 */
-function pathKey(target: string): string {
-  const normalized = resolve(target).replace(/[\\/]+/g, '/').replace(/\/+$/, '')
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
-}
-
 /** 清洗文本：去掉控制字符（含换行 / 制表符）、trim、按长度截断。 */
 function cleanText(value: unknown, maxLength: number): string {
   if (typeof value !== 'string') return ''
@@ -141,50 +132,6 @@ function cleanText(value: unknown, maxLength: number): string {
     .replace(/[\u0000-\u001f\u007f]/g, '')
     .trim()
     .slice(0, maxLength)
-}
-
-/** 清洗文件名 / 目录名片段：去掉 Windows 非法字符、控制首尾点与空格，并避开保留设备名。 */
-function cleanSegment(value: unknown, fallback: string): string {
-  const raw = typeof value === 'string' ? value : ''
-  let text = raw
-    .replace(/[<>:"/\\|?*\u0000-\u001f\u007f]/g, '')
-    .replace(/\s+/g, ' ')
-    .slice(0, 100)
-    .replace(/^[.\s]+|[.\s]+$/g, '')
-    .trim()
-  if (!text) return fallback
-  if (hasReservedDeviceName(text)) text = `_${text}`
-  return text || fallback
-}
-
-/** 扩展名白名单：只保留常见的「.字母数字」形式，避免异常数据拼出奇怪文件名。 */
-function safeFileExt(value: string): string {
-  return /^\.[A-Za-z0-9]{1,10}$/.test(value) ? value : ''
-}
-
-/** 清洗完整文件名（保留合法扩展名）。 */
-function safeFileName(fileName: string): string {
-  const ext = extname(fileName)
-  if (safeFileExt(ext)) {
-    return `${cleanSegment(basename(fileName, ext), '照片')}${ext}`
-  }
-  return cleanSegment(fileName, '照片')
-}
-
-/** 生成不与磁盘 / 本次导出已占用路径冲突的文件名：name.jpg → name(1).jpg → name(2).jpg。 */
-function reserveFilePath(dir: string, fileName: string, used: Set<string>): string {
-  const safe = safeFileName(fileName)
-  const rawExt = extname(safe)
-  const ext = safeFileExt(rawExt)
-  const stem = ext ? basename(safe, rawExt) : safe
-  let candidate = join(dir, safe)
-  let index = 1
-  while (existsSync(candidate) || used.has(pathKey(candidate))) {
-    candidate = join(dir, `${stem}(${index})${ext}`)
-    index += 1
-  }
-  used.add(pathKey(candidate))
-  return candidate
 }
 
 /** 导出文件夹时间戳：YYYYMMDD-HHmmss（本地时间）。 */
@@ -446,9 +393,7 @@ function buildManifestRows(
       exportName: basename(primary.path),
       session: sessionId ? (sessionNames.get(sessionId) ?? sessionId) : '',
       takenAt: formatDateTime(takenAtMs),
-      type: record.delivery
-        ? `交付图 · ${record.deliveryType || 'JPEG'}`
-        : '预览图 · JPEG',
+      type: record.delivery ? '交付图 · 原图' : '预览图 · JPEG',
       pixels:
         typeof width === 'number' && width > 0 && typeof height === 'number' && height > 0
           ? `${width} × ${height}`
@@ -523,8 +468,6 @@ async function runPhotoExport(raw: unknown): Promise<PhotoExportResult> {
   }
 
   const sessionNames = sessionNameMap(project)
-  const copyOriginal =
-    options.format === 'original' && options.watermark === null && !options.toSrgb
   const usedPaths = new Set<string>()
   const records = new Array<PhotoRecord | null>(photos.length).fill(null)
   const skipRecords = new Array<PhotoExportSkipped | null>(photos.length).fill(null)
@@ -564,7 +507,6 @@ async function runPhotoExport(raw: unknown): Promise<PhotoExportResult> {
 
     let preview: OutputFile | undefined
     let delivery: OutputFile | undefined
-    let deliveryType = ''
 
     if (options.includePreview) {
       try {
@@ -589,60 +531,17 @@ async function runPhotoExport(raw: unknown): Promise<PhotoExportResult> {
 
     if (options.includeDelivery) {
       try {
-        if (copyOriginal) {
-          // 原图直出：保留扩展名直接复制，最忠实；不缩放、不剥 EXIF、不转 sRGB。
-          const ext = safeFileExt(extname(sourcePath))
-          const dest = reserveFilePath(deliveryDir, `${baseName}_交付${ext}`, usedPaths)
-          const bytes = statSync(sourcePath).size
-          copyFileSync(sourcePath, dest)
-          delivery = {
-            path: dest,
-            bytes,
-            width: file.exif?.width,
-            height: file.exif?.height
-          }
-          deliveryType = '原图'
-        } else {
-          const deliveryLongEdge =
-            options.longEdge === 0
-              ? options.format === 'original'
-                ? ORIGINAL_REENCODE_MAX_LONG_EDGE
-                : ENCODER_MAX_LONG_EDGE
-              : options.longEdge
-          const encoded = await encodeJpeg({
-            srcPath: sourcePath,
-            longEdge: deliveryLongEdge,
-            quality: options.quality,
-            watermark: options.watermark ?? undefined
-          })
-          if (options.format === 'png') {
-            const image = nativeImage.createFromBuffer(encoded.buffer)
-            if (image.isEmpty()) throw new Error('PNG 编码失败')
-            const png = image.toPNG()
-            if (!png || png.length === 0) throw new Error('PNG 编码失败')
-            const dest = reserveFilePath(deliveryDir, `${baseName}_交付.png`, usedPaths)
-            writeFileSync(dest, png)
-            delivery = {
-              path: dest,
-              bytes: png.length,
-              width: encoded.width,
-              height: encoded.height
-            }
-            deliveryType = 'PNG'
-          } else {
-            const dest = reserveFilePath(deliveryDir, `${baseName}_交付.jpg`, usedPaths)
-            writeFileSync(dest, encoded.buffer)
-            delivery = {
-              path: dest,
-              bytes: encoded.buffer.length,
-              width: encoded.width,
-              height: encoded.height
-            }
-            deliveryType = 'JPEG'
-          }
+        // 高清交付图 = 原图逐字节复制并改名：不缩放、不转码、不加水印、不转 sRGB，
+        // 扩展名 / EXIF / ICC 全部原样保留。format / longEdge / toSrgb 仅为旧契约保留。
+        const copied = writeDeliveryCopy(sourcePath, deliveryDir, baseName, usedPaths)
+        delivery = {
+          path: copied.path,
+          bytes: copied.bytes,
+          width: file.exif?.width,
+          height: file.exif?.height
         }
       } catch (err) {
-        errors.push(`交付图：${cnError(err, '生成交付图失败')}`)
+        errors.push(`交付图：${cnError(err, '复制原图失败')}`)
       }
     }
 
@@ -660,7 +559,6 @@ async function runPhotoExport(raw: unknown): Promise<PhotoExportResult> {
         file,
         ...(preview ? { preview } : {}),
         ...(delivery ? { delivery } : {}),
-        deliveryType,
         ...(width !== undefined ? { width } : {}),
         ...(height !== undefined ? { height } : {})
       }
@@ -788,3 +686,6 @@ export function registerPhotoExportIpc(): void {
       wrap('导出照片失败', () => runPhotoExport(raw))
   )
 }
+
+/** 仅测试使用：暴露导出主流程，便于在 electron-stub 下做交付图回归（不注册 IPC）。 */
+export const __photoExportInternals = { chooseTargetDir, runPhotoExport }
