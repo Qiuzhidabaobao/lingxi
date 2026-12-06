@@ -1810,3 +1810,14 @@ export function registerBrandIpc(): void {
     }
   )
 }
+
+/**
+ * 项目包导入专用：把已重映射好 id 的品牌资产 / 引用追加进当前品牌库。
+ * 素材文件由导入逻辑提前写入 <数据目录>/brand/assets，这里只负责库记录落盘。
+ */
+export async function mergeImportedBrandLibrary(incoming: BrandLibrary): Promise<void> {
+  const lib = getLibrary()
+  lib.assets.push(...incoming.assets)
+  lib.references.push(...incoming.references)
+  await saveLibrary(lib)
+}

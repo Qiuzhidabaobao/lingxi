@@ -1,6 +1,6 @@
 {
   "name": "design-file-manager",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "秋栀大宝宝",
@@ -108,7 +108,7 @@
     "dist": "electron-vite build && electron-builder --config.electronDist=node_modules/electron/dist",
     "dist:mac": "electron-vite build && electron-builder --mac --config.electronDist=node_modules/electron/dist",
     "dist:win": "electron-vite build && electron-builder --win nsis --x64 --config.electronDist=node_modules/electron/dist",
-    "test": "node --test tests/regressions.cjs tests/photography.cjs",
+    "test": "node --test tests/regressions.cjs tests/photography.cjs tests/project-package-export.cjs tests/project-package-import.cjs tests/project-package-roundtrip.cjs",
     "dist:win:cross": "electron-vite build && node tools/build-windows-cross.cjs"
   },
   "dependencies": {
@@ -128,6 +128,7 @@
     "pdfjs-dist": "^4.7.76",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
+    "unzipper": "0.10.14",
     "zustand": "^4.5.5"
   },
   "devDependencies": {
@@ -147,5 +148,5 @@
   "engines": {
     "node": ">=22.12.0"
   },
-  "_changeNotice": "2026-12-06: Release 1.1.2 copies original files for photo delivery export instead of re-encoding thumbnails."
+  "_changeNotice": "2026-12-07: Release 1.2.0 adds project package export/import (zip) with drag-to-import."
 }

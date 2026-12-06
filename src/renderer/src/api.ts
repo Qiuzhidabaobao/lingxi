@@ -17,6 +17,9 @@ import {
   type FileDeleteBlocked,
   type ExportOptions,
   type ExportResult,
+  type ProjectPackageExportOptions,
+  type ProjectPackageExportResult,
+  type ProjectPackageImportResult,
   type ProjectProperties,
   type GitHubFileEntry,
   type GitHubSearchResult,
@@ -253,6 +256,16 @@ export const api = {
     run: (options: ExportOptions): Promise<IpcResult<ExportResult>> =>
       invoke(CH.exportRun, options),
     chooseDir: (): Promise<IpcResult<string | null>> => invoke(CH.exportChooseDir)
+  },
+  projectPackage: {
+    /** 导出整个项目为 zip；targetPath 缺省时主进程弹保存对话框。 */
+    export: (
+      options: ProjectPackageExportOptions
+    ): Promise<IpcResult<ProjectPackageExportResult>> =>
+      invoke(CH.projectPackageExport, options),
+    /** 导入拖入的项目包 zip；isPackage=false 表示普通 zip，调用方按普通文件处理。 */
+    import: (zipPath: string): Promise<IpcResult<ProjectPackageImportResult>> =>
+      invoke(CH.projectPackageImport, { zipPath })
   },
   photoExport: {
     run: (options: PhotoExportOptions): Promise<IpcResult<PhotoExportResult>> =>

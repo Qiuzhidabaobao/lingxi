@@ -11,6 +11,7 @@ import { registerExternalImportIpc } from './files/externalImport'
 import { registerAiIpc } from './ai'
 import { registerExportIpc } from './export'
 import { registerPhotoExportIpc } from './photoExport'
+import { registerProjectPackageIpc } from './projectPackage'
 import { registerPropertiesIpc } from './properties'
 import { registerGithubIpc } from './github'
 import { registerQuotationIpc } from './quotation'
@@ -33,6 +34,7 @@ export function registerAllFeatures(): void {
   registerAiIpc()
   registerExportIpc()
   registerPhotoExportIpc()
+  registerProjectPackageIpc()
   registerPropertiesIpc()
   registerGithubIpc()
   registerQuotationIpc()

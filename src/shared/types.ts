@@ -540,6 +540,84 @@ export interface ExportResult {
   blockedFiles?: ExportBlockedFile[]
 }
 
+// ---------------- 项目包（整项目导出 / 导入） ----------------
+/**
+ * 项目包导出范围：五类内容可任选。
+ * 项目包是「可搬家的完整项目」：解压 / 导入后应恢复文件、画布、报价、品牌引用与对账数据。
+ */
+export interface ProjectPackageScope {
+  /** 无限画布：board.json + 画布素材文件。 */
+  canvas: boolean
+  /** 文件库：项目目录全部文件 + 分类 / 标注 / 版本快照 / 汇总文件夹 / 目录索引。 */
+  files: boolean
+  /** 报价单：本项目全部报价单与行文件链接。 */
+  quotations: boolean
+  /** 品牌资产：本项目引用 / 来源的资产及其文件、预览。 */
+  brand: boolean
+  /** 客户对账：本项目的订单、客户与收款记录。 */
+  accounting: boolean
+}
+
+export interface ProjectPackageCounts {
+  files: number
+  fileBytes: number
+  versions: number
+  canvasAssets: number
+  brandAssets: number
+  quotations: number
+  orders: number
+  customers: number
+}
+
+export interface ProjectPackageExportOptions {
+  projectId: string
+  scope: ProjectPackageScope
+  /** 目标 zip 绝对路径；缺省时由主进程弹出保存对话框。 */
+  targetPath?: string
+}
+
+export interface ProjectPackageExportResult {
+  success: boolean
+  cancelled?: boolean
+  zipPath?: string
+  bytes: number
+  counts: ProjectPackageCounts
+  /** 缺失的源文件 / 素材（仍会继续导出，不中断整包）。 */
+  missing: string[]
+  warnings: string[]
+  message?: string
+}
+
+/**
+ * 项目包导入结果。
+ * isPackage=false 表示这个 zip 不是灵析管理项目包：拖放调用方应按普通文件导入处理。
+ */
+export interface ProjectPackageImportResult {
+  isPackage: boolean
+  projectId?: string
+  projectName?: string
+  rootPath?: string
+  counts?: ProjectPackageCounts
+  warnings?: string[]
+  message?: string
+}
+
+/** 包内清单文件（lingxi-project.json）的结构：只用于识别 / 版本校验，完整数据在 project/ 下。 */
+export interface ProjectPackageManifest {
+  format: 'lingxi-project-package'
+  formatVersion: 1
+  appVersion: string
+  exportedAt: number
+  project: {
+    id: string
+    name: string
+    industry?: Industry
+    description?: string
+  }
+  scope: ProjectPackageScope
+  counts: ProjectPackageCounts
+}
+
 // ---------------- 报价单 ----------------
 export interface QuotationHeader {
   projectName: string // XXXX 项目
@@ -1284,6 +1362,9 @@ export const CH = {
   // 导出
   exportRun: 'export:run',
   exportChooseDir: 'export:chooseDir',
+  /** 项目包：导出整个项目为 zip / 把拖入的项目包 zip 导入为项目。 */
+  projectPackageExport: 'projectPackage:export',
+  projectPackageImport: 'projectPackage:import',
   /** 摄影版一键导出：预览图 / 交付图 / 清单。 */
   photoExportRun: 'photoExport:run',
   photoExportChooseDir: 'photoExport:chooseDir',

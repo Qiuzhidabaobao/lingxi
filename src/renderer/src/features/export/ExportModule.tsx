@@ -1,8 +1,10 @@
-// 2026-12-03 · 1.1.0 按项目行业切换一键导出：摄影走摄影交付管线，品牌保持原导出页。
+// 2026-12-07 · 一键导出拆成「交付导出 / 项目包」两个 tab：项目包不受行业限制。
+import { Tabs } from 'antd'
 import { useAppStore } from '@/store/appStore'
 import { resolveIndustry } from '@shared/industry'
 import ExportPanel from './ExportPanel'
 import PhotoExportPanel from '@/features/photo/PhotoExportPanel'
+import ProjectPackagePanel from './ProjectPackagePanel'
 
 export default function ExportModule({
   projectId: projectIdProp
@@ -13,5 +15,26 @@ export default function ExportModule({
   const projects = useAppStore((state) => state.projects)
   const projectId = projectIdProp ?? storeProjectId
   const industry = resolveIndustry(projects.find((project) => project.id === projectId)?.industry)
-  return industry === 'photo' ? <PhotoExportPanel projectId={projectId} /> : <ExportPanel />
+  return (
+    <Tabs
+      defaultActiveKey="delivery"
+      items={[
+        {
+          key: 'delivery',
+          label: '交付导出',
+          children:
+            industry === 'photo' ? (
+              <PhotoExportPanel projectId={projectId} />
+            ) : (
+              <ExportPanel />
+            )
+        },
+        {
+          key: 'package',
+          label: '项目包',
+          children: <ProjectPackagePanel projectId={projectId} />
+        }
+      ]}
+    />
+  )
 }

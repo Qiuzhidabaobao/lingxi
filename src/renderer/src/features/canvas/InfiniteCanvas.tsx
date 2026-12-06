@@ -38,6 +38,7 @@ import {
   UngroupOutlined
 } from '@ant-design/icons'
 import { api } from '@/api'
+import { useAppStore } from '@/store/appStore'
 import { formatCanvasShortcut, matchesCanvasShortcut } from '@/utils/canvasShortcuts'
 import { DEFAULT_CANVAS_SHORTCUTS } from '@shared/canvasShortcuts'
 import { CANVAS_PROTOCOL } from '@shared/types'
@@ -1160,8 +1161,34 @@ export default function InfiniteCanvas({
       if (rejected.length) {
         message.warning(`以下文件无法获取路径或类型不支持：${rejected.join('、')}`)
       }
-      if (paths.length) {
-        await importPathsAt(paths, base, mode, targetProjectId)
+      // 拖入的 zip 先尝试按「项目包」导入：项目包会保存到「文档」并加入项目列表，
+      // 不是项目包的 zip 才继续作为画布素材（document）导入。
+      const zipPaths = paths.filter((item) => /\.zip$/i.test(item))
+      const canvasPaths = paths.filter((item) => !/\.zip$/i.test(item))
+      for (const zipPath of zipPaths.slice(0, 5)) {
+        try {
+          const result = await api.projectPackage.import(zipPath)
+          if (!result.ok) {
+            message.error(result.error || '项目包导入失败')
+            continue
+          }
+          if (result.data?.isPackage) {
+            message.success(
+              `项目包已导入：${result.data.projectName || '未命名项目'}（已加入项目列表）`
+            )
+            await useAppStore.getState().refreshProjects()
+            if (result.data.projectId) {
+              void api.projects.scan(result.data.projectId).catch(() => undefined)
+            }
+          } else {
+            canvasPaths.push(zipPath)
+          }
+        } catch (error) {
+          message.error(errorText(error, '项目包导入失败'))
+        }
+      }
+      if (canvasPaths.length) {
+        await importPathsAt(canvasPaths, base, mode, targetProjectId)
       }
       if (projectIdRef.current !== targetProjectId) return
       for (const file of imageFallbacks) {
