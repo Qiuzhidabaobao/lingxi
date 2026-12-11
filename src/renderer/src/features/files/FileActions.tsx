@@ -15,6 +15,7 @@ import {
 } from '@ant-design/icons'
 import { api } from '@/api'
 import type { AiLinkUsage, Label, ProjectFile } from '@shared/types'
+import FileCategoryPicker from './FileCategoryPicker'
 
 const { Text } = Typography
 
@@ -41,7 +42,7 @@ interface FileActionsMenuProps {
  */
 export function FileActionsMenu({ file, onAction, children }: FileActionsMenuProps): JSX.Element {
   const items: MenuProps['items'] = [
-    { key: 'labels', label: '设置标签…', icon: <TagsOutlined /> },
+    { key: 'labels', label: '设置流程标注…', icon: <TagsOutlined /> },
     { key: 'category', label: '设置分类…', icon: <FolderOutlined /> },
     { key: 'copy-version', label: '复制（增加版本号）', icon: <CopyOutlined /> },
     { key: 'copy-branch', label: '复制（增加分支）', icon: <BranchesOutlined /> },
@@ -69,6 +70,7 @@ interface FileActionsDialogsProps {
   request: { file: ProjectFile; action: FileDialogAction } | null
   labels: Label[]
   categoryOptions: ActionOption[]
+  onCreateCategory: (projectId: string, name: string, parentId: string | null) => Promise<string>
   onClose: () => void
   /** 操作成功（标签 / 分类 / 版本 / 重命名）后刷新列表。 */
   onChanged: () => void
@@ -83,6 +85,7 @@ export function FileActionsDialogs({
   request,
   labels,
   categoryOptions,
+  onCreateCategory,
   onClose,
   onChanged,
   onRemoved,
@@ -128,10 +131,10 @@ export function FileActionsDialogs({
     void wrap(async () => {
       const r = await api.files.setLabels(file.id, labelDraft)
       if (!r.ok) {
-        message.error(r.error || '设置标签失败')
+        message.error(r.error || '设置流程标注失败')
         return
       }
-      message.success('标签已更新')
+      message.success('流程标注已更新')
       onChanged()
       onClose()
     })
@@ -206,7 +209,7 @@ export function FileActionsDialogs({
   return (
     <>
       <Modal
-        title="设置文件标签"
+        title="设置流程标注"
         open={action === 'labels'}
         onOk={saveLabels}
         onCancel={onClose}
@@ -217,13 +220,14 @@ export function FileActionsDialogs({
         destroyOnHidden
       >
         <Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
-          {file.name}
+          记录工作状态和交付用途，例如待确认、定稿或印刷交付。
         </Text>
         <Select
           mode="multiple"
           allowClear
           style={{ width: '100%' }}
-          placeholder="选择标签（可多选）"
+          placeholder="选择流程标注"
+          aria-label="文件流程标注"
           optionFilterProp="label"
           value={labelDraft}
           options={labels.map((l) => ({ value: l.id, label: l.name }))}
@@ -243,19 +247,15 @@ export function FileActionsDialogs({
         destroyOnHidden
       >
         <Text type="secondary" style={{ display: 'block', marginBottom: 8 }}>
-          {file.name}
+          按内容归类，例如包装、画册或社媒物料。一个文件可以归入多个分类。
         </Text>
-        <Select
-          mode="multiple"
-          allowClear
-          showSearch
-          optionFilterProp="label"
-          maxTagCount="responsive"
-          style={{ width: '100%' }}
-          placeholder="选择分类（可多选、可清除）"
+        <FileCategoryPicker
+          key={file.id}
           value={categoryDraft}
           options={categoryOptions}
-          onChange={(v?: string[]) => setCategoryDraft(Array.isArray(v) ? v : [])}
+          loading={busy}
+          onCreate={(name, parentId) => onCreateCategory(file.projectId, name, parentId)}
+          onChange={setCategoryDraft}
         />
       </Modal>
 

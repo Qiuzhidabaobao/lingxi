@@ -17,6 +17,7 @@ import {
   type FileDeleteBlocked,
   type ExportOptions,
   type ExportResult,
+  type DeliveryBatch,
   type ProjectPackageExportOptions,
   type ProjectPackageExportResult,
   type ProjectPackageImportResult,
@@ -168,6 +169,7 @@ export const api = {
       invoke(CH.fileRestoreVersion, { fileId, versionId }),
     reveal: (id: string): Promise<IpcResult<null>> => invoke(CH.fileReveal, { id }),
     open: (id: string): Promise<IpcResult<null>> => invoke(CH.fileOpen, { id }),
+    importAdobe: (id: string): Promise<IpcResult<string | null>> => invoke(CH.fileImportAdobe, { id }),
     copy: (id: string, mode: FileCopyMode): Promise<IpcResult<ProjectFile>> =>
       invoke(CH.fileCopy, { id, mode }),
     /** 重命名磁盘文件（只改文件名，不移动目录）。 */
@@ -255,7 +257,15 @@ export const api = {
   export: {
     run: (options: ExportOptions): Promise<IpcResult<ExportResult>> =>
       invoke(CH.exportRun, options),
-    chooseDir: (): Promise<IpcResult<string | null>> => invoke(CH.exportChooseDir)
+    chooseDir: (): Promise<IpcResult<string | null>> => invoke(CH.exportChooseDir),
+    deliveryHistory: (projectId: string): Promise<IpcResult<DeliveryBatch[]>> =>
+      invoke(CH.deliveryHistory, { projectId }),
+    markDeliverySent: (projectId: string, id: string): Promise<IpcResult<DeliveryBatch>> =>
+      invoke(CH.deliveryMarkSent, { projectId, id }),
+    openDeliveryArchive: (projectId: string, id: string): Promise<IpcResult<null>> =>
+      invoke(CH.deliveryOpenArchive, { projectId, id }),
+    copyDeliverySource: (projectId: string, id: string, fileId: string): Promise<IpcResult<string | null>> =>
+      invoke(CH.deliveryCopySource, { projectId, id, fileId })
   },
   projectPackage: {
     /** 导出整个项目为 zip；targetPath 缺省时主进程弹保存对话框。 */

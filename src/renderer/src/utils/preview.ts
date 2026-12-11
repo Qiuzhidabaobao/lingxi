@@ -25,6 +25,7 @@ const RASTER_EXTENSIONS = new Set([
   '.ico',
   '.svg',
   '.psd',
+  '.psb',
   '.pdf',
   '.ai',
   '.eps'
@@ -152,7 +153,7 @@ async function renderImagePreview(mime: string, bytes: Uint8Array): Promise<Rast
  * 合成图超过 1600 先等比缩小再导出，避免长时间持有超大画布。
  */
 function renderPsdPreview(bytes: Uint8Array): RasterPreview | null {
-  const psd = readPsd(bytes.buffer as ArrayBuffer, { skipLayerImageData: true })
+  const psd = readPsd(bytes, { skipLayerImageData: true, totalMemoryLimit: 128 * 1024 * 1024 })
   // 内嵌缩略图：内存与耗时都最小，优先使用
   const thumbnail = psd.imageResources?.thumbnail
   if (thumbnail && thumbnail.width > 0 && thumbnail.height > 0) {
@@ -255,7 +256,7 @@ export async function renderRasterPreview(
   if (!RASTER_EXTENSIONS.has(normalized)) return null
   if (bytes.length > MAX_PREVIEW_BYTES) return null
   try {
-    if (normalized === '.psd') return renderPsdPreview(bytes)
+    if (normalized === '.psd' || normalized === '.psb') return renderPsdPreview(bytes)
     if (PDF_EXTENSIONS.has(normalized)) return await renderPdfPreview(bytes)
     const mime = IMAGE_MIME_BY_EXT[normalized]
     if (!mime) return null

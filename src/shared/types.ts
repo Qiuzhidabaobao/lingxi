@@ -528,7 +528,23 @@ export interface ExportBlockedFile {
   colorMode?: ColorMode
 }
 
+export interface DeliveryBatch {
+  id: string
+  projectId: string
+  name: string
+  exportedAt: number
+  deliveredAt?: number
+  files: {
+    fileId: string
+    sourcePath: string
+    versionId?: string
+    exportedPath: string
+    sha256: string
+  }[]
+}
+
 export interface ExportResult {
+  archiveWarning?: string
   success: boolean
   cancelled?: boolean
   targetDir: string
@@ -1248,6 +1264,7 @@ export interface UpdateAsset {
   name: string
   url: string
   size?: number
+  sha256?: string
 }
 
 export interface UpdateInfo {
@@ -1327,6 +1344,19 @@ export const CH = {
   fileRestoreVersion: 'files:restoreVersion',
   fileReveal: 'files:reveal',
   fileOpen: 'files:open',
+  designEditorOpen: 'designEditor:open',
+  designEditorGet: 'designEditor:get',
+  designEditorEdit: 'designEditor:edit',
+  designEditorReadPixels: 'designEditor:readPixels',
+  designEditorReplacePixels: 'designEditor:replacePixels',
+  designEditorOpenSmart: 'designEditor:openSmart',
+  designEditorApplySmart: 'designEditor:applySmart',
+  designEditorSaveAs: 'designEditor:saveAs',
+  designEditorImportSwatches: 'designEditor:importSwatches',
+  designEditorAddIcc: 'designEditor:addIcc',
+  designEditorConvertPalette: 'designEditor:convertPalette',
+  designEditorClose: 'designEditor:close',
+  fileImportAdobe: 'files:importAdobe',
   fileCopy: 'files:copy',
   fileRename: 'files:rename',
   fileMove: 'files:move',
@@ -1362,6 +1392,10 @@ export const CH = {
   // 导出
   exportRun: 'export:run',
   exportChooseDir: 'export:chooseDir',
+  deliveryHistory: 'export:deliveryHistory',
+  deliveryMarkSent: 'export:deliveryMarkSent',
+  deliveryOpenArchive: 'export:deliveryOpenArchive',
+  deliveryCopySource: 'export:deliveryCopySource',
   /** 项目包：导出整个项目为 zip / 把拖入的项目包 zip 导入为项目。 */
   projectPackageExport: 'projectPackage:export',
   projectPackageImport: 'projectPackage:import',

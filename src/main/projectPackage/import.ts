@@ -10,13 +10,14 @@ import {
   lstatSync,
   mkdirSync,
   realpathSync,
-  rmSync,
-  statSync
+  rmSync
 } from 'fs'
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'path'
+import { Transform } from 'stream'
 import { pipeline } from 'stream/promises'
 import { nanoid } from 'nanoid'
-import { Open, type UnzipFile } from 'unzipper'
+import type { UnzipFile } from 'unzipper'
+import { openZipFile, readZipEntry } from '@/util/zipEntry'
 import { resolveIndustry } from '@shared/industry'
 import type {
   BrandAsset,
@@ -244,11 +245,10 @@ async function readJsonEntry(entry: UnzipFile, label: string, maxBytes: number):
   if (declared > MAX_ENTRY_BYTES) throw new Error(`${label}超过单条目 50GB 上限`)
   let buffer: Buffer
   try {
-    buffer = await entry.buffer()
+    buffer = await readZipEntry(entry, maxBytes)
   } catch {
     throw new Error(`读取${label}失败，项目包可能已损坏`)
   }
-  if (buffer.length > maxBytes) throw new Error(`${label}超过 ${Math.round(maxBytes / MB)}MB 上限`)
   const content = buffer.toString('utf8').replace(/^\uFEFF/, '').trim()
   if (!content) throw new Error(`${label}内容为空`)
   try {
@@ -303,7 +303,7 @@ function collectEntries(rawFiles: UnzipFile[], warnings: string[]): Map<string, 
     if (isDirectory) continue
     if (isSymlinkEntry(entry)) throw new Error(`项目包包含符号链接条目（${name}），已拒绝导入`)
     const size = finite(entry.uncompressedSize, Number.NaN)
-    if (!Number.isFinite(size) || size < 0) throw new Error(`项目包条目大小信息异常：${name}`)
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error(`项目包条目大小信息异常：${name}`)
     if (size > MAX_ENTRY_BYTES) throw new Error(`项目包条目解压后超过 50GB：${name}`)
     totalBytes += size
     if (totalBytes > MAX_TOTAL_BYTES) throw new Error('项目包解压后总大小超过 100GB，已拒绝导入')
@@ -1222,18 +1222,29 @@ function pushWarning(warnings: string[], message: string): void {
 }
 
 /** 写单个 zip 条目到目标文件；父目录按需创建。 */
-async function writeEntry(entry: UnzipFile, target: string): Promise<number> {
+async function writeEntry(entry: UnzipFile, target: string, remainingBytes: number): Promise<number> {
   mkdirSync(dirname(target), { recursive: true })
+  // 同时约束实际输出和导入剩余配额，重复引用也计入配额。
+  let written = 0
+  const limit = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      written += chunk.length
+      if (written > entry.uncompressedSize || written > remainingBytes) {
+        callback(new Error('项目包条目的实际大小超过声明大小'))
+        return
+      }
+      callback(null, chunk)
+    },
+    flush(callback) {
+      callback(written === entry.uncompressedSize ? null : new Error('项目包条目大小不符'))
+    }
+  })
   try {
-    await pipeline(entry.stream(), createWriteStream(target))
+    await pipeline(entry.stream(), limit, createWriteStream(target))
   } catch {
     throw new Error(`写入项目包文件失败：${basename(target)}`)
   }
-  try {
-    return statSync(target).size
-  } catch {
-    return 0
-  }
+  return written
 }
 
 /** 记录新建的数据子目录，失败时只删这些目录，绝不动既有数据。 */
@@ -1266,7 +1277,7 @@ export async function runProjectPackageImport(raw: unknown): Promise<ProjectPack
   const zipPath = validateZipPath(raw)
   let archive
   try {
-    archive = await Open.file(zipPath)
+    archive = await openZipFile(zipPath)
   } catch {
     throw new Error('项目包无法读取或已损坏')
   }
@@ -1399,6 +1410,15 @@ export async function runProjectPackageImport(raw: unknown): Promise<ProjectPack
   const canvasProjectDir = join(dataDir, 'canvas', 'projects', project.id)
   const brandAssetsRoot = join(dataDir, 'brand', 'assets')
 
+  const metadataPaths = Object.values(PACKAGE_PATHS)
+  let remainingBytes = MAX_TOTAL_BYTES
+  for (const path of metadataPaths) remainingBytes -= entries.get(path)?.uncompressedSize ?? 0
+  async function extractEntry(entry: UnzipFile, target: string): Promise<number> {
+    const written = await writeEntry(entry, target, remainingBytes)
+    remainingBytes -= written
+    return written
+  }
+
   const counts: ProjectPackageCounts = emptyCounts()
   counts.files = files.length
   counts.versions = versions.length
@@ -1483,7 +1503,7 @@ export async function runProjectPackageImport(raw: unknown): Promise<ProjectPack
           pushWarning(warnings, `项目文件路径越界，已忽略：${name}`)
           continue
         }
-        counts.fileBytes += await writeEntry(entry, target)
+        counts.fileBytes += await extractEntry(entry, target)
         writtenFilePaths.add(projectFileRelative)
         continue
       }
@@ -1512,7 +1532,7 @@ export async function runProjectPackageImport(raw: unknown): Promise<ProjectPack
           pushWarning(warnings, `版本快照路径越界，已忽略：${name}`)
           continue
         }
-        await writeEntry(entry, target)
+        await extractEntry(entry, target)
         continue
       }
 
@@ -1524,7 +1544,7 @@ export async function runProjectPackageImport(raw: unknown): Promise<ProjectPack
           continue
         }
         rememberDir(createdDataDirs, canvasProjectDir)
-        await writeEntry(entry, target)
+        await extractEntry(entry, target)
         counts.canvasAssets += 1
         continue
       }
@@ -1549,7 +1569,7 @@ export async function runProjectPackageImport(raw: unknown): Promise<ProjectPack
           continue
         }
         rememberDir(createdDataDirs, join(brandAssetsRoot, newAssetId))
-        await writeEntry(entry, target)
+        await extractEntry(entry, target)
         continue
       }
 

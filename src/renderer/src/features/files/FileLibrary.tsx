@@ -1,3 +1,5 @@
+import { ADOBE_DESIGN_EXTENSIONS } from '@shared/designDocuments'
+import FileCategoryPicker from './FileCategoryPicker'
 // 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
 // 文件库：三类视图（网格 / 列表 / 文件夹）+ 视口驱动缩略图 + 增量渲染 + 流式扫描消费。
 // 预览能力统一来自 @/utils/preview（栅格化缩略图与 docx 渲染），本文件不直接依赖 pdfjs / docx-preview。
@@ -453,6 +455,7 @@ function labelDotStyle(color: string): CSSProperties {
 }
 
 interface InlineCategorySelectProps {
+  onCreate: (name: string, parentId: string | null) => Promise<string>
   value: string[]
   options: SelectOption[]
   loading?: boolean
@@ -464,22 +467,18 @@ function InlineCategorySelect({
   value,
   options,
   loading,
-  onChange
+  onChange,
+  onCreate
 }: InlineCategorySelectProps): JSX.Element {
   return (
-    <Select
-      mode="multiple"
+    <FileCategoryPicker
       size="small"
-      style={{ width: '100%', minWidth: 110 }}
+      style={{ minWidth: 110 }}
       value={value}
       options={options}
-      placeholder="未分类"
-      allowClear
-      showSearch
-      maxTagCount="responsive"
-      optionFilterProp="label"
       loading={loading}
-      onChange={(v?: string[]) => onChange(Array.isArray(v) ? v : [])}
+      onChange={onChange}
+      onCreate={onCreate}
     />
   )
 }
@@ -660,6 +659,7 @@ const LIST_GRID: CSSProperties = {
 }
 
 interface FileListRowProps {
+  onCreateCategory: (projectId: string, name: string, parentId: string | null) => Promise<string>
   file: ProjectFile
   thumb?: string
   labelMap: Map<string, Label>
@@ -676,6 +676,7 @@ interface FileListRowProps {
 }
 
 const FileListRow = memo(function FileListRow({
+  onCreateCategory,
   file,
   thumb,
   labelMap,
@@ -742,6 +743,7 @@ const FileListRow = memo(function FileListRow({
         {dirLabel}
       </Text>
       <InlineCategorySelect
+        onCreate={(name, parentId) => onCreateCategory(file.projectId, name, parentId)}
         value={file.categoryIds ?? []}
         options={categoryOptions}
         loading={categorySaving}
@@ -808,7 +810,7 @@ const ListHeader = memo(function ListHeader({
       <span>类型</span>
       <span>所在文件夹</span>
       <span>分类</span>
-      <span>标注</span>
+      <span>流程标注</span>
       <span style={sortable} onClick={() => onToggleSort('versionCount')}>
         版本 {arrow('versionCount')}
       </span>
@@ -916,6 +918,7 @@ const FolderGroupHeader = memo(function FolderGroupHeader({
 })
 
 interface FolderFileRowProps {
+  onCreateCategory: (projectId: string, name: string, parentId: string | null) => Promise<string>
   file: ProjectFile
   thumb?: string
   labelMap: Map<string, Label>
@@ -933,6 +936,7 @@ interface FolderFileRowProps {
 
 /** 分组视图中的一行：缩略图 / 名称 / 行内分类 / 标注 / 定稿 / 操作。 */
 const FolderFileRow = memo(function FolderFileRow({
+  onCreateCategory,
   file,
   thumb,
   labelMap,
@@ -993,6 +997,7 @@ const FolderFileRow = memo(function FolderFileRow({
       </div>
       <div style={{ flex: '0 0 150px' }}>
         <InlineCategorySelect
+          onCreate={(name, parentId) => onCreateCategory(file.projectId, name, parentId)}
           value={file.categoryIds ?? []}
           options={categoryOptions}
           loading={categoryLoading}
@@ -1642,7 +1647,7 @@ export default function FileLibrary(): JSX.Element {
   )
 
   const labelFilterOptions = useMemo<SelectOption[]>(
-    () => [{ value: ALL, label: '全部标注' }, ...labels.map((l) => ({ value: l.id, label: l.name }))],
+    () => [{ value: ALL, label: '全部流程标注' }, ...labels.map((l) => ({ value: l.id, label: l.name }))],
     [labels]
   )
 
@@ -2003,6 +2008,20 @@ export default function FileLibrary(): JSX.Element {
   // 操作
   // -------------------------------------------------------------------
 
+  const activeCategoryProject = useRef(currentProjectId)
+  activeCategoryProject.current = currentProjectId
+  const handleCreateCategory = useCallback(async (
+    projectId: string, name: string, parentId: string | null
+  ): Promise<string> => {
+    const result = await api.categories.create({ projectId, name, parentId })
+    const category = result.data
+    if (!result.ok || !category) throw new Error(result.error || '创建分类失败')
+    if (activeCategoryProject.current === projectId) {
+      setCategories(previous => previous.some(item => item.id === category.id) ? previous : [...previous, category])
+    }
+    return category.id
+  }, [])
+
   const handleSetCategory = useCallback(
     async (file: ProjectFile, nextCategoryIds: string[]): Promise<void> => {
       setCategorySavingIds((prev) => (prev.includes(file.id) ? prev : [...prev, file.id]))
@@ -2261,12 +2280,34 @@ export default function FileLibrary(): JSX.Element {
     if (!r.ok) message.error(r.error || '打开文件失败')
   }, [])
 
+  const [adobeImporting, setAdobeImporting] = useState(false)
+
+  const handleImportAdobe = useCallback(async (file: ProjectFile): Promise<void> => {
+    setAdobeImporting(true)
+    try {
+      const result = await api.files.importAdobe(file.id)
+      if (!result.ok) {
+        Modal.error({ title: '无法导入可编辑源稿', content: <div style={{ whiteSpace: 'pre-wrap' }}>{result.error}</div> })
+      } else if (result.data) {
+        message.success('已保存可编辑源稿')
+      }
+    } catch {
+      message.error('导入 Adobe 源稿失败')
+    } finally {
+      setAdobeImporting(false)
+    }
+  }, [])
+
   const handleOpenExternalFile = useCallback(
     (file: ProjectFile): void => {
       // 双击：取消待触发的单击详情，改为打开文件
       if (detailClickTimerRef.current) {
         clearTimeout(detailClickTimerRef.current)
         detailClickTimerRef.current = null
+      }
+      if (ADOBE_DESIGN_EXTENSIONS.includes(file.ext.toLowerCase())) {
+        setSelected(file)
+        return
       }
       void handleOpenExternal(file)
     },
@@ -2782,6 +2823,7 @@ export default function FileLibrary(): JSX.Element {
                   onOpen={handleOpen}
                   onOpenExternal={handleOpenExternalFile}
                   onCategoryChange={handleCategoryChange}
+                  onCreateCategory={handleCreateCategory}
                   onReveal={handleRevealFile}
                 />
               </FileHoverPopover>
@@ -2832,6 +2874,7 @@ export default function FileLibrary(): JSX.Element {
                   onOpen={handleOpen}
                   onOpenExternal={handleOpenExternalFile}
                   onCategoryChange={handleCategoryChange}
+                  onCreateCategory={handleCreateCategory}
                   onReveal={handleRevealFile}
                 />
               </FileHoverPopover>
@@ -3168,6 +3211,13 @@ export default function FileLibrary(): JSX.Element {
 
       <Drawer
         title={selected?.name ?? '文件详情'}
+        extra={selected && ADOBE_DESIGN_EXTENSIONS.includes(selectedExt) && (
+          <Space>
+            <Button onClick={() => void handleOpenExternal(selected)}>用系统程序打开</Button>
+            <Button type="primary" loading={adobeImporting}
+              onClick={() => void handleImportAdobe(selected)}>导入可编辑源稿</Button>
+          </Space>
+        )}
         width={680}
         open={Boolean(selected)}
         onClose={() => setSelected(null)}
@@ -3222,20 +3272,14 @@ export default function FileLibrary(): JSX.Element {
               <div style={{ color: '#8c8c8c', fontSize: 12, marginTop: 8 }}>
                 当前分类：{categoryNamesOf(selected).join('、') || '未分类'}
               </div>
-              <Select
-                mode="multiple"
-                allowClear
-                style={{ width: '100%', marginTop: 8 }}
-                placeholder="选择分类（可多选，可清除）"
+              <FileCategoryPicker
+                key={selected.id}
+                style={{ marginTop: 8 }}
                 value={selected.categoryIds ?? []}
                 options={categoryOptions}
-                showSearch
-                maxTagCount="responsive"
-                optionFilterProp="label"
                 loading={categorySavingIds.includes(selected.id)}
-                onChange={(v?: string[]) =>
-                  void handleSetCategory(selected, Array.isArray(v) ? v : [])
-                }
+                onCreate={(name, parentId) => handleCreateCategory(selected.projectId, name, parentId)}
+                onChange={ids => void handleSetCategory(selected, ids)}
               />
 
               <Divider orientation="left" style={{ margin: '16px 0 12px' }}>
@@ -3520,10 +3564,10 @@ export default function FileLibrary(): JSX.Element {
                   onClick={() => void handleReveal(selected)}
                 />
               </Tooltip>
-              <Tooltip title="修改文件标注" placement="left">
+              <Tooltip title="设置流程标注" placement="left">
                 <Button
                   type="text"
-                  aria-label="修改文件标注"
+                  aria-label="设置流程标注"
                   icon={<TagsOutlined />}
                   onClick={openLabelModal}
                 />
@@ -3563,7 +3607,7 @@ export default function FileLibrary(): JSX.Element {
 
       {/* 操作栏 ②：修改标注（选择 + 管理二合一） */}
       <Modal
-        title="修改文件标注"
+        title="设置流程标注"
         open={labelModalOpen}
         onOk={() => void handleSaveLabelsFromModal()}
         onCancel={() => setLabelModalOpen(false)}
@@ -3575,13 +3619,13 @@ export default function FileLibrary(): JSX.Element {
         destroyOnHidden
       >
         <Text type="secondary" style={{ display: 'block', marginBottom: 6 }}>
-          为当前文件选择标注
+          记录工作状态和交付用途，例如待确认、定稿或印刷交付。
         </Text>
         <Select
           mode="multiple"
           allowClear
           style={{ width: '100%' }}
-          placeholder="选择标注"
+          placeholder="选择流程标注"
           optionFilterProp="label"
           value={labelDraft}
           options={labels.map((l) => ({ value: l.id, label: l.name }))}
@@ -3697,7 +3741,7 @@ export default function FileLibrary(): JSX.Element {
           <Input
             size="small"
             style={{ flex: 1, minWidth: 0 }}
-            placeholder="新增自定义标注名称"
+            placeholder="新增流程标注，例如待客户确认"
             maxLength={30}
             value={labelNewName}
             onChange={(e) => setLabelNewName(e.target.value)}
@@ -3822,6 +3866,7 @@ export default function FileLibrary(): JSX.Element {
         request={fileAction}
         labels={labels}
         categoryOptions={categoryOptions}
+        onCreateCategory={handleCreateCategory}
         onClose={() => setFileAction(null)}
         onChanged={refreshAfterFileAction}
         onRemoved={handleFileRemoved}

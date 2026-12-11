@@ -31,6 +31,16 @@ export interface AboutReleaseNote {
 
 export const APP_RELEASE_NOTES: readonly AboutReleaseNote[] = [
   {
+    version: '1.3.0',
+    date: '2026-12-11',
+    items: [
+      '品牌设计项目新增交付记录，可标记已交付、打开归档文件夹，并从当时的源稿另存副本。',
+      '文件库的分类选择器可直接创建顶级分类或子分类，创建后自动选中。文件标注统一显示为「流程标注」。',
+      '新增设计文档与快照后端，扩展部分 Illustrator 和 Photoshop 源稿的可编辑导入。',
+      '加强 ZIP 导入路径检查和应用更新安装包的完整性校验。'
+    ]
+  },
+  {
     version: '1.2.0',
     date: '2026-12-07',
     items: [

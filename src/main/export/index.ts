@@ -1,5 +1,7 @@
 // 2026-12-01 · 0.28.2 校验交付版本、资源与实际文件清单。
 import { handleIpc } from '@/util/ipc'
+import { randomUUID } from 'crypto'
+import { archiveDelivery, registerDeliveryHistoryIpc } from './deliveryHistory'
 // 一键导出模块 —— 支持自定义导出范围的文件打包导出。
 // 按 scope 解析导出文件集合（定稿 / 全部 / 手动选择 / 汇总文件夹），
 // 将其链接图片 / 字体 / 版本快照整理到目标目录，可选生成清单（xlsx）并打包为 zip。
@@ -15,6 +17,7 @@ import ExcelJS from 'exceljs'
 import {
   CH,
   type IpcResult,
+  type DeliveryBatch,
   type ExportBlockedFile,
   type ExportOptions,
   type ExportResult,
@@ -335,6 +338,7 @@ async function runExport(options: ExportOptions, window: BrowserWindow): Promise
     const linkedFontKeys = new Set<string>()
     const fontReferences = new Set<string>()
     const deliveredFiles: ProjectFile[] = []
+    const archivedFiles: DeliveryBatch['files'] = []
 
     const rel = (p: string): string => relative(exportRoot, p).replace(/\\/g, '/')
     const pushMissing = (p: string): void => {
@@ -374,11 +378,19 @@ async function runExport(options: ExportOptions, window: BrowserWindow): Promise
       }
       const dest = uniquePath(mainDir, f.name)
       copyFileSync(source, dest, constants.COPYFILE_EXCL)
-      if (final && sha256File(dest) !== f.approvedVersion?.sha256) {
+      const sha256 = sha256File(dest)
+      if (final && sha256 !== f.approvedVersion?.sha256) {
         throw new Error(`定稿快照在导出期间变化：${f.name}`)
       }
       copiedFiles.push(rel(dest))
       deliveredFiles.push(f)
+      archivedFiles.push({
+        fileId: f.id,
+        sourcePath: f.relativePath,
+        versionId: final ? f.approvedVersion?.versionId : undefined,
+        exportedPath: rel(dest),
+        sha256
+      })
 
       if (forPrint) {
         const colorMode = await detectColorMode(dest)
@@ -585,6 +597,20 @@ async function runExport(options: ExportOptions, window: BrowserWindow): Promise
         zipWarning = `，ZIP 未发布：${err instanceof Error ? err.message : String(err)}`
       }
     }
+    let archiveWarning = ''
+    if (archivedFiles.length) {
+      try {
+        await archiveDelivery({
+          id: randomUUID(),
+          projectId: project.id,
+          name: basename(finalExportDir),
+          exportedAt: Date.now(),
+          files: archivedFiles
+        }, finalExportDir)
+      } catch (error) {
+        archiveWarning = `交付记录未保存：${error instanceof Error ? error.message : String(error)}`
+      }
+    }
     return {
       success: true,
       targetDir: finalExportDir,
@@ -592,6 +618,7 @@ async function runExport(options: ExportOptions, window: BrowserWindow): Promise
       tablePath: tablePath ? join(finalExportDir, basename(tablePath)) : undefined,
       exportedFiles: copiedFiles,
       missingAssets,
+      archiveWarning: archiveWarning || undefined,
       message: `已导出 ${deliveredFiles.length} 个主文件（范围：${scopeLabel}）${zipWarning}`
     }
   } finally {
@@ -600,6 +627,7 @@ async function runExport(options: ExportOptions, window: BrowserWindow): Promise
 }
 
 export function registerExportIpc(): void {
+  registerDeliveryHistoryIpc()
   handleIpc(CH.exportChooseDir, async (e): Promise<IpcResult<string | null>> => {
     try {
       const win = BrowserWindow.fromWebContents(e.sender)

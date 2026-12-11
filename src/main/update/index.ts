@@ -1,6 +1,8 @@
 // 2026-12-03 · 1.0.0 启动时从 GitHub 检查最新版本，支持打开下载页与跳过指定版本。
 import { app, shell } from 'electron'
-import { createWriteStream, existsSync, mkdirSync, statSync } from 'fs'
+import { createHash } from 'crypto'
+import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'fs'
+import { pipeline } from 'stream/promises'
 import { basename, join } from 'path'
 import type {
   IpcResult,
@@ -35,7 +37,8 @@ const GITHUB_HEADERS: Record<string, string> = {
 const ALLOWED_UPDATE_HOSTS = new Set([
   'github.com',
   'objects.githubusercontent.com',
-  'github-releases.githubusercontent.com'
+  'github-releases.githubusercontent.com',
+  'release-assets.githubusercontent.com'
 ])
 
 /** 一次 fetch 的结果：HTTP / 网络错误都转换成可读中文，不向外抛异常。 */
@@ -135,15 +138,6 @@ function isAllowedUpdateUrl(raw: string): boolean {
   }
 }
 
-/** 是否为合法 https 地址（下载资产只接受 https）。 */
-function isHttpsUrl(raw: string): boolean {
-  try {
-    return new URL(raw).protocol === 'https:'
-  } catch {
-    return false
-  }
-}
-
 /** 将 Release 的 assets 映射为 UpdateAsset[]：缺字段 / 非 https 的资产直接丢弃。 */
 function mapAssets(raw: unknown): UpdateAsset[] {
   if (!Array.isArray(raw)) return []
@@ -153,12 +147,13 @@ function mapAssets(raw: unknown): UpdateAsset[] {
     const asset = item as Record<string, unknown>
     const name = typeof asset.name === 'string' ? asset.name.trim() : ''
     const url = typeof asset.browser_download_url === 'string' ? asset.browser_download_url.trim() : ''
-    if (!name || !url || !isHttpsUrl(url)) continue
+    if (!name || !url || !isAllowedUpdateUrl(url)) continue
     const size =
-      typeof asset.size === 'number' && Number.isFinite(asset.size) && asset.size >= 0
+      typeof asset.size === 'number' && Number.isSafeInteger(asset.size) && asset.size > 0
         ? asset.size
         : undefined
-    assets.push(size === undefined ? { name, url } : { name, url, size })
+    const digest = typeof asset.digest === 'string' ? /^sha256:([a-f0-9]{64})$/i.exec(asset.digest) : null
+    assets.push({ name, url, size, sha256: digest?.[1].toLowerCase() })
   }
   return assets
 }
@@ -358,7 +353,33 @@ function checkUpdate(force: boolean): Promise<IpcResult<UpdateInfo>> {
 }
 
 /** 最近一次下载完成的安装包：updateInstall 只接受这里记录的路径。 */
-let downloadedPackage: (UpdateDownloadResult & { at: number }) | null = null
+let downloadedPackage: (UpdateDownloadResult & { sha256: string }) | null = null
+let downloadInProgress = false
+let installInProgress = false
+let downloadDirectory: string | undefined
+
+async function matchesInstallerDigest(path: string, size: number, expected: string): Promise<boolean> {
+  const hash = createHash('sha256')
+  let bytes = 0
+  for await (const chunk of createReadStream(path, { end: size })) {
+    bytes += chunk.length
+    hash.update(chunk)
+  }
+  return bytes === size && hash.digest('hex') === expected
+}
+
+async function fetchInstaller(url: string, headers: Record<string, string>, signal: AbortSignal) {
+  for (let redirects = 0; redirects <= 5; redirects++) {
+    if (!isAllowedUpdateUrl(url)) throw new Error('安装包下载地址不安全，已取消')
+    const response = await fetch(url, { headers, signal, redirect: 'manual' })
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response
+    const location = response.headers.get('location')
+    await response.body?.cancel()
+    if (!location) break
+    url = new URL(location, url).href
+  }
+  throw new Error('安装包下载重定向无效')
+}
 
 /** 从 Release assets 中挑选 Windows 安装包：优先 Setup，其次任意 Lingxi exe。 */
 function pickInstallerAsset(assets: UpdateAsset[]): UpdateAsset | null {
@@ -386,11 +407,11 @@ function sendProgress(progress: UpdateProgress): void {
 
 /** 把远程安装包流式写入临时目录，边下边报进度；支持断点续传。 */
 async function downloadInstaller(
-  asset: UpdateAsset,
+  asset: UpdateAsset & { size: number },
   destPath: string,
   version: string,
   startOffset: number
-): Promise<number> {
+): Promise<void> {
   const controller = new AbortController()
   // 空闲超时：连续 2 分钟没有任何新数据才中止；慢速但仍在下载的连接不会被误杀。
   let lastActivity = Date.now()
@@ -403,77 +424,44 @@ async function downloadInstaller(
       Accept: 'application/octet-stream'
     }
     if (startOffset > 0) headers.Range = `bytes=${startOffset}-`
-    const response = await fetch(asset.url, {
-      method: 'GET',
-      headers,
-      redirect: 'follow',
-      signal: controller.signal
-    })
-    if (!response.ok || !response.body) {
-      throw new Error(`下载安装包失败：HTTP ${response.status}`)
-    }
-    // 服务端不支持 Range 时会返回 200 + 全量内容：从头覆盖写。
+    const response = await fetchInstaller(asset.url, headers, controller.signal)
+    if (!response.ok || !response.body) throw new Error('下载安装包失败：HTTP ' + response.status)
     const append = startOffset > 0 && response.status === 206
-    const base = append ? startOffset : 0
-    const headerTotal = Number(response.headers.get('content-length') ?? '')
-    const total =
-      asset.size && asset.size > 0
-        ? asset.size
-        : Number.isFinite(headerTotal)
-          ? headerTotal + base
-          : 0
-    const file = createWriteStream(destPath, append ? { flags: 'a' } : undefined)
-    let received = base
+    const total = asset.size
+    const expectedRange = 'bytes ' + startOffset + '-' + (total - 1) + '/' + total
+    if (response.status !== 200 && (!append || response.headers.get('content-range') !== expectedRange)) {
+      if (startOffset > 0) rmSync(destPath, { force: true })
+      throw new Error('安装包续传范围无效，请重试')
+    }
+    let received = append ? startOffset : 0
     let lastSentAt = 0
-    let lastSentBytes = base
-    try {
-      const reader = (response.body as unknown as {
-        getReader(): {
-          read(): Promise<{ done: boolean; value?: Uint8Array }>
-          cancel(): Promise<void>
+    let lastSentBytes = received
+    const reader = response.body.getReader()
+    async function* chunks(): AsyncGenerator<Uint8Array> {
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          lastActivity = Date.now()
+          received += value.length
+          if (received > total) throw new Error('安装包超过发布文件大小')
+          yield value
+          const now = Date.now()
+          if (now - lastSentAt >= 200 || received - lastSentBytes >= 2 * 1024 * 1024) {
+            lastSentAt = now
+            lastSentBytes = received
+            sendProgress({ version, received, total, percent: Math.min(99, Math.round(received / total * 100)) })
+          }
         }
-      }).getReader()
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        if (!value) continue
-        lastActivity = Date.now()
-        const chunk = Buffer.from(value)
-        received += chunk.length
-        if (!file.write(chunk)) {
-          await new Promise<void>((resolve) => file.once('drain', () => resolve()))
-        }
-        const now = Date.now()
-        if (now - lastSentAt >= 200 || received - lastSentBytes >= 2 * 1024 * 1024) {
-          lastSentAt = now
-          lastSentBytes = received
-          sendProgress({
-            version,
-            received,
-            total,
-            percent: total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0
-          })
-        }
+      } finally {
+        await reader.cancel().catch(() => undefined)
       }
-    } finally {
-      await new Promise<void>((resolve, reject) => {
-        file.once('error', reject)
-        file.end(() => resolve())
-      })
     }
-    sendProgress({
-      version,
-      received,
-      total: total || received,
-      percent: 100
-    })
-    if (received <= 0) throw new Error('下载的安装包为空')
-    if (asset.size && asset.size > 0 && received !== asset.size) {
-      throw new Error('安装包下载不完整，请重试')
-    }
-    return received
+    await pipeline(chunks(), createWriteStream(destPath, { flags: append ? 'a' : 'w' }))
+    if (received !== total) throw new Error('安装包下载不完整，请重试')
   } finally {
     clearInterval(idleTimer)
+    controller.abort()
   }
 }
 
@@ -487,44 +475,31 @@ async function downloadUpdate(versionArg: unknown): Promise<IpcResult<UpdateDown
     if (!checked.ok || !checked.data) return fail(checked.error || '检查更新失败')
     info = checked.data
   }
-  if (!info.hasUpdate && info.latestVersion !== version) {
+  if (!info.hasUpdate || info.latestVersion !== version) {
     return fail('当前没有可下载的新版本')
   }
   const asset = pickInstallerAsset(info.assets)
   if (!asset) return fail('该版本没有提供 Windows 安装包，请稍后重试')
-  if (!isHttpsUrl(asset.url)) return fail('安装包下载地址不安全，已取消')
+  const { sha256, size } = asset
+  if (!sha256 || !size) return fail('发布信息缺少安装包校验值或文件大小，已取消下载')
 
-  const dir = join(app.getPath('temp'), 'lingxi-update', version)
+  downloadDirectory ??= mkdtempSync(join(app.getPath('temp'), 'lingxi-update-'))
+  const dir = join(downloadDirectory, version)
   mkdirSync(dir, { recursive: true })
-  const fileName = basename(asset.name).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+  const fileName = basename(asset.name).replace(/[^\p{L}\p{N} ._()-]/gu, '_')
   const destPath = join(dir, fileName)
-  let existingSize = 0
-  if (existsSync(destPath)) {
-    try {
-      existingSize = statSync(destPath).size
-    } catch {
-      existingSize = 0
-    }
-    if (existingSize > 0 && (!asset.size || existingSize === asset.size)) {
-      const result: UpdateDownloadResult = {
-        version,
-        fileName,
-        path: destPath,
-        size: existingSize
-      }
-      downloadedPackage = { ...result, at: Date.now() }
-      sendProgress({ version, received: existingSize, total: existingSize, percent: 100 })
-      return ok(result)
+  const existingSize = existsSync(destPath) ? statSync(destPath).size : 0
+  if (existingSize !== size || !(await matchesInstallerDigest(destPath, size, sha256))) {
+    const offset = existingSize < size ? existingSize : 0
+    await downloadInstaller({ ...asset, size }, destPath, version, offset)
+    if (!(await matchesInstallerDigest(destPath, size, sha256))) {
+      rmSync(destPath, { force: true })
+      return fail('安装包 SHA-256 校验失败，请重新下载')
     }
   }
-  // 上次未下完且大小仍然合理：从已有字节处续传；异常大小则从头覆盖。
-  const startOffset =
-    existingSize > 0 && (!asset.size || existingSize < asset.size) ? existingSize : 0
-
-  logInfo('开始下载更新包', { version, asset: asset.name, size: asset.size, startOffset })
-  const size = await downloadInstaller(asset, destPath, version, startOffset)
   const result: UpdateDownloadResult = { version, fileName, path: destPath, size }
-  downloadedPackage = { ...result, at: Date.now() }
+  downloadedPackage = { ...result, sha256 }
+  sendProgress({ version, received: size, total: size, percent: 100 })
   logInfo('更新包下载完成', { version, path: destPath, size })
   return ok(result)
 }
@@ -547,19 +522,31 @@ export function registerUpdateIpc(): void {
   handleIpc(
     CH.updateDownload,
     async (_e, args?: { version?: string }): Promise<IpcResult<UpdateDownloadResult>> => {
+      if (downloadInProgress || installInProgress) return fail('正在处理更新，请稍后重试')
+      downloadInProgress = true
+      downloadedPackage = null
       try {
         return await downloadUpdate(args?.version)
       } catch (error) {
         return fail(`下载更新包失败：${errorMessage(error)}`)
+      } finally {
+        downloadInProgress = false
       }
     }
   )
 
   // 启动已下载的安装包并退出软件；只接受本进程记录过的路径
   handleIpc(CH.updateInstall, async (): Promise<IpcResult<null>> => {
+    if (downloadInProgress || installInProgress) return fail('正在处理更新，请稍后重试')
+    installInProgress = true
     try {
       const pkg = downloadedPackage
       if (!pkg || !existsSync(pkg.path)) return fail('安装包尚未下载完成，请重新检查更新')
+      downloadedPackage = null
+      if (!(await matchesInstallerDigest(pkg.path, pkg.size, pkg.sha256))) {
+        rmSync(pkg.path, { force: true })
+        return fail('安装包 SHA-256 校验失败，请重新下载')
+      }
       const error = await shell.openPath(pkg.path)
       if (error) return fail(`启动安装程序失败：${error}`)
       logInfo('已启动更新安装包，准备退出软件', { version: pkg.version, path: pkg.path })
@@ -567,6 +554,8 @@ export function registerUpdateIpc(): void {
       return ok(null)
     } catch (error) {
       return fail(`启动安装程序失败：${errorMessage(error)}`)
+    } finally {
+      installInProgress = false
     }
   })
 

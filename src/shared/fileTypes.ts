@@ -1,3 +1,5 @@
+import { DESIGN_DOCUMENT_EXTENSIONS } from './designDocuments'
+
 // 文件类型（按扩展名划分，仅用于文件库的筛选 / 分组展示）。
 // 注意：这个维度不写入项目分类，分类仍然由用户手动维护；文件类型只做“文件分离”。
 export interface FileTypeGroup {
@@ -91,7 +93,7 @@ export const FILE_TYPE_GROUPS: readonly FileTypeGroup[] = [
   {
     key: 'design',
     label: '设计工程',
-    exts: ['.indd', '.idml', '.cdr', '.sketch', '.fig', '.xd']
+    exts: [...Object.values(DESIGN_DOCUMENT_EXTENSIONS), '.indd', '.idml', '.cdr', '.sketch', '.fig', '.xd']
   },
   {
     key: 'font',

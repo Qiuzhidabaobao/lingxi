@@ -375,6 +375,7 @@ export default function ExportPanel(): JSX.Element {
         setResultScopeText(scopeText)
         if (r.data.zipPath) message.success('导出完成')
         else message.warning(r.data.message || '文件夹已导出，ZIP 未生成')
+        if (r.data.archiveWarning) message.warning(r.data.archiveWarning)
       } else {
         message.error(r.error || '导出失败')
       }
@@ -451,6 +452,7 @@ export default function ExportPanel(): JSX.Element {
         backToExport()
         if (r.data.zipPath) message.success('导出完成')
         else message.warning(r.data.message || '文件夹已导出，ZIP 未生成')
+        if (r.data.archiveWarning) message.warning(r.data.archiveWarning)
       } else {
         message.error(r.error || '导出失败')
       }

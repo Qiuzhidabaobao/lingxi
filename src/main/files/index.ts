@@ -16,6 +16,7 @@ import {
   writeFileSync
 } from 'fs-extra'
 import { CH } from '@shared/types'
+import { ADOBE_DESIGN_EXTENSIONS } from '@shared/designDocuments'
 import type {
   FileCopyMode,
   FileDeleteBlocked,
@@ -35,7 +36,8 @@ import {
   isRealPathInside,
   isUnlinkedPath,
   isValidFileId,
-  resolveProjectFile
+  resolveProjectFile,
+  validateOutputDir
 } from '@/util/security'
 import { sha256File } from '@/util/fileDigest'
 import { encodeJpeg } from '@/media/encode'
@@ -522,6 +524,43 @@ export function registerFilesIpc(): void {
       return { ok: true, data: null }
     } catch (e) {
       return catchError(e, '打开文件失败')
+    }
+  })
+
+  handleIpc(CH.fileImportAdobe, async (event, args: { id: string }): Promise<IpcResult<string | null>> => {
+    try {
+      const file = store.data.files.find(item => item.id === args?.id)
+      const root = file && store.getProjectRoot(file.projectId)
+      if (!file || !root) return fail('项目文件不存在')
+      const source = absOf(root, file)
+      const extension = extname(source).toLowerCase()
+      if (!ADOBE_DESIGN_EXTENSIONS.includes(extension) || !isProjectRegularFile(root, source)) {
+        return fail('请选择项目内的 AI、PSD 或 PSB 普通文件')
+      }
+      const outputExtension = extension === '.ai' ? 'lxvt' : 'lxpx'
+      const parent = BrowserWindow.fromWebContents(event.sender)
+      const options = {
+        title: '导入可编辑源稿',
+        defaultPath: join(dirname(source), basename(source, extname(source)) + '.' + outputExtension),
+        filters: [{ name: '灵析源稿', extensions: [outputExtension] }]
+      }
+      const selection = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options)
+      if (selection.canceled || !selection.filePath) return { ok: true, data: null }
+      if (!isProjectRegularFile(root, source)) return fail('源稿已移动或不再属于项目')
+      const destination = extname(selection.filePath) ? selection.filePath : selection.filePath + '.' + outputExtension
+      if (extname(destination).toLowerCase() !== '.' + outputExtension) return fail('请选择有效的灵析源稿后缀')
+      const directoryError = validateOutputDir(dirname(destination))
+      if (directoryError) return fail(directoryError)
+      if (extension === '.ai') {
+        const { importIllustratorEditable } = await import('../designDocuments/illustratorImport')
+        await importIllustratorEditable(source, destination)
+      } else {
+        const { importPhotoshopEditable } = await import('../designDocuments/photoshopImport')
+        await importPhotoshopEditable(source, destination)
+      }
+      return { ok: true, data: destination }
+    } catch (error) {
+      return catchError(error, '导入 Adobe 源稿失败')
     }
   })
 

@@ -1,4 +1,4 @@
-// 2026-12-07 · 1.2.0 unzipper 0.10.14 的最小类型声明：只覆盖项目包导入用到的 Open 目录 API。
+// 2026-12-07 · 1.2.0 unzipper 0.12 的最小类型声明：只覆盖项目包导入用到的 Open 目录 API。
 declare module 'unzipper' {
   import type { Readable } from 'node:stream'
 
@@ -29,6 +29,6 @@ declare module 'unzipper' {
 
   /** 打开本地 zip 文件。 */
   export const Open: {
-    file(path: string, options?: Record<string, unknown>): Promise<UnzipDirectory>
+    custom(source: { size(): Promise<number>; stream(start: number, length?: number): Readable }): Promise<UnzipDirectory>
   }
 }

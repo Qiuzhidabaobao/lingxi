@@ -6,6 +6,7 @@ import { registerProjectsIpc } from './projects'
 import { registerLabelsIpc } from './labels'
 import { registerGroupsIpc } from './groups'
 import { registerFilesIpc } from './files'
+import { registerDesignEditorIpc } from './designDocuments/editorIpc'
 import { registerRawOpenIpc } from './files/rawOpen'
 import { registerExternalImportIpc } from './files/externalImport'
 import { registerAiIpc } from './ai'
@@ -29,6 +30,7 @@ export function registerAllFeatures(): void {
   registerLabelsIpc()
   registerGroupsIpc()
   registerFilesIpc()
+  registerDesignEditorIpc()
   registerRawOpenIpc()
   registerExternalImportIpc()
   registerAiIpc()

@@ -38,7 +38,7 @@ const MAX_ATTEMPTS = 2
 /** 主进程 nativeImage 可直接缩放的图片扩展名（与主进程 handler 的集合保持一致）。 */
 const NATIVE_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.ico', '.webp'])
 /** 文档类扩展名：先查磁盘缓存，生成成功后回写落盘（PSD 走渲染端栅格化，PS/AI/EPS 可能是主进程预览）。 */
-const DOC_RENDER_EXTENSIONS = new Set(['.psd', '.pdf', '.ai', '.eps', '.ps'])
+const DOC_RENDER_EXTENSIONS = new Set(['.psd', '.psb', '.pdf', '.ai', '.eps', '.ps'])
 /**
  * pdfjs 失败后回退到主进程预览（api.ai.previewPs）的扩展名：
  * - .ai / .eps / .ps：主进程解析内嵌位图预览（DOS-EPS 的 TIFF 预览 / %%BeginPreview），纯 JS、不依赖 Ghostscript；

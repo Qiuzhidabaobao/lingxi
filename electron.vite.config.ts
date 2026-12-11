@@ -42,7 +42,11 @@ function injectCsp(): Plugin {
 
 export default defineConfig({
   main: {
-    build: { externalizeDeps: false },
+    build: {
+      externalizeDeps: false,
+      // 保留 unzipper 的可选 S3 依赖在调用分支内，本地 ZIP 处理无需加载它。
+      commonjsOptions: { ignore: ['@aws-sdk/client-s3'] }
+    },
     resolve: {
       alias: {
         '@shared': resolve('src/shared'),

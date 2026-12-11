@@ -8,7 +8,8 @@
 // 5. 项目内文件路径一律走「项目根 + isPathInside」，绝不读项目外的文件。
 import { readFileSync, readdirSync, statSync } from 'fs'
 import { join, resolve as resolvePath, isAbsolute, extname } from 'path'
-import JSZip from 'jszip'
+import type { UnzipDirectory } from 'unzipper'
+import { openZipFile, readZipEntry } from '@/util/zipEntry'
 import { nanoid } from 'nanoid'
 import type {
   PickDiffItem,
@@ -57,6 +58,8 @@ const MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
 const MAX_ENTRIES = 5000
 /** 单个 .lxpick / selections.json 的大小上限。 */
 const MAX_SELECTION_BYTES = 16 * 1024 * 1024
+/** 清单与所有结果候选共用的解压预算。 */
+const MAX_METADATA_BYTES = 32 * 1024 * 1024
 /** 预览令牌有效期：10 分钟。 */
 const PREVIEW_TTL_MS = 10 * 60 * 1000
 /** 同时保留的预览数量上限。 */
@@ -174,13 +177,6 @@ function classifyEntry(name: string): EntryKind {
 function isJunkEntry(name: string): boolean {
   return name.startsWith('__MACOSX/') || name === '.DS_Store' || /(^|\/)\.DS_Store$/.test(name) ||
     /(^|\/)Thumbs\.db$/i.test(name) || /(^|\/)desktop\.ini$/i.test(name)
-}
-
-/** zip 条目声明的解压后大小（JSZip 内部字段；拿不到时返回 null，读取后再校验）。 */
-function declaredSize(entry: JSZip.JSZipObject): number | null {
-  const internals = entry as unknown as { _data?: { uncompressedSize?: unknown } }
-  const size = internals._data?.uncompressedSize
-  return typeof size === 'number' && Number.isFinite(size) && size >= 0 ? size : null
 }
 
 // ---------------------------------------------------------------------
@@ -454,26 +450,26 @@ async function readZipPackage(abs: string): Promise<PackageReadResult> {
   }
   if (size > MAX_PACKAGE_BYTES) throw new Error('选片包超过 2GB，已拒绝导入')
 
-  let zip: JSZip
+  let zip: UnzipDirectory
   try {
-    zip = await JSZip.loadAsync(readFileSync(abs))
+    zip = await openZipFile(abs)
   } catch (err) {
     throw new Error(`选片包已损坏：无法解压（${msg(err, '不是有效的 zip 文件')}）`)
   }
 
-  const names = Object.keys(zip.files)
-  if (names.length > MAX_ENTRIES) {
+  if (zip.files.length > MAX_ENTRIES) {
     throw new Error(`选片包内文件数量超过 ${MAX_ENTRIES}，已拒绝导入`)
   }
 
   const warnings: string[] = []
   let manifestText: string | null = null
   let totalDeclared = 0
+  let metadataBytes = 0
   const selectionCandidates: Array<{ name: string; text: string }> = []
 
-  for (const name of names) {
-    const entry = zip.files[name]
-    if (!entry || entry.dir) continue
+  for (const entry of zip.files) {
+    if (entry.type === 'Directory') continue
+    const name = entry.path
     const safeName = safeEntryName(name)
     if (!safeName) throw new Error(`选片包已损坏：包含不安全的文件路径（${name}）`)
     const kind = classifyEntry(safeName)
@@ -481,26 +477,21 @@ async function readZipPackage(abs: string): Promise<PackageReadResult> {
       if (!isJunkEntry(safeName)) warnings.push(`已忽略选片包中的非协议文件：${safeName}`)
       continue
     }
-    const declared = declaredSize(entry)
-    if (declared !== null) {
-      if (declared > MAX_ENTRY_BYTES) {
-        throw new Error(`选片包已损坏：${safeName} 解压后超过 ${MAX_ENTRY_BYTES / 1024 / 1024}MB`)
-      }
-      totalDeclared += declared
-      if (totalDeclared > MAX_TOTAL_BYTES) {
-        throw new Error('选片包解压后总体积超过 4GB，已拒绝导入')
-      }
+    const declared = entry.uncompressedSize
+    if (!Number.isSafeInteger(declared) || declared < 0 || declared > MAX_ENTRY_BYTES) {
+      throw new Error('选片包条目大小异常或超过上限')
     }
+    totalDeclared += declared
+    if (totalDeclared > MAX_TOTAL_BYTES) throw new Error('选片包解压后总体积超过 4GB，已拒绝导入')
     if (kind === 'thumb' || kind === 'index' || kind === 'readme') continue
 
     let buffer: Buffer
     try {
-      buffer = await entry.async('nodebuffer')
+      const limit = Math.min(MAX_SELECTION_BYTES, MAX_METADATA_BYTES - metadataBytes)
+      buffer = await readZipEntry(entry, limit)
+      metadataBytes += buffer.length
     } catch (err) {
       throw new Error(`选片包已损坏：无法读取 ${safeName}（${msg(err, '解压失败')}）`)
-    }
-    if (buffer.length > MAX_ENTRY_BYTES) {
-      throw new Error(`选片包已损坏：${safeName} 解压后超过 ${MAX_ENTRY_BYTES / 1024 / 1024}MB`)
     }
     const text = readEntryText(buffer, safeName)
     if (kind === 'manifest') {

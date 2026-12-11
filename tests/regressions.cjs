@@ -5,6 +5,8 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { createRequire } = require('node:module')
+const { createHash } = require('node:crypto')
+const { Readable } = require('node:stream')
 const { test } = require('node:test')
 const ExcelJS = require('exceljs')
 const esbuild = createRequire(require.resolve('vite'))('esbuild')
@@ -136,6 +138,8 @@ esbuild.buildSync({
     contents: `
       export { store } from './src/main/store'
       export { setIpcOwner } from './src/main/util/ipc'
+      export { readZipEntry } from './src/main/util/zipEntry'
+      export { registerUpdateIpc } from './src/main/update'
       export { isProjectRegularFile } from './src/main/util/security'
       export { closeAllPropertiesWatch } from './src/main/properties'
       export { registerAllFeatures } from './src/main/features'
@@ -186,6 +190,49 @@ test('历史库、既有交付与 0.29.0 客户对账回归', async (t) => {
   }
 
   // 0.32.0：项目链接图索引 / 删除保护 / 项目外链接复制
+  await t.test('文件库可从项目 PSD 和 PSB 导入可编辑源稿', async () => {
+    const { writePsdBuffer } = require('ag-psd')
+    const pixels = { width: 1, height: 1, data: new Uint8ClampedArray([10, 20, 30, 255]) }
+    for (const psb of [false, true]) {
+      const extension = psb ? '.psb' : '.psd'
+      const relativePath = 'adobe-import' + extension
+      const id = psb ? 'adobeimportpsb' : 'adobeimportpsd'
+      const input = path.join(legacyProject, relativePath)
+      const bytes = writePsdBuffer({ width: 1, height: 1,
+        children: [{ name: '图层', imageData: pixels }]
+      }, { psb })
+      write(input, bytes)
+      app.store.data.files.push({ id, projectId: 'p1', relativePath, name: relativePath,
+        ext: extension, size: bytes.length, mtime: fs.statSync(input).mtimeMs, labelIds: [], versions: [] })
+      fixture.choices.save = path.join(root, relativePath + '.lxpx')
+      try {
+        const imported = await invoke('files:importAdobe', { id })
+        assert.equal(imported.ok, true, imported.error)
+        assert.ok(fs.existsSync(fixture.choices.save))
+        assert.deepEqual(fs.readFileSync(input), bytes)
+        const opened = await invoke('designEditor:open', id)
+        assert.equal(opened.ok, true, opened.error)
+        const layer = opened.data.document.layers[0]
+        const edited = await invoke('designEditor:edit', opened.data.sessionId, opened.data.revision,
+          { type: 'layer', id: layer.id, name: '已编辑' })
+        assert.equal(edited.ok, true, edited.error)
+        fixture.choices.save = path.join(root, relativePath + '.edited.lxpx')
+        const saved = await invoke('designEditor:saveAs', opened.data.sessionId, edited.data.revision)
+        assert.equal(saved.ok, true, saved.error)
+        assert.ok(fs.existsSync(fixture.choices.save))
+        await invoke('designEditor:close', opened.data.sessionId)
+        fixture.choices.save = imported.data
+        const conflict = await invoke('files:importAdobe', { id })
+        assert.equal(conflict.ok, false)
+        assert.match(conflict.error, /已存在/)
+      } finally {
+        fixture.choices.save = null
+        app.store.data.files = app.store.data.files.filter(file => file.id !== id)
+        fs.rmSync(input)
+      }
+    }
+  })
+
   await t.test('链接图索引按项目内外聚合，删除被引用文件返回使用方', async () => {
     const addFile = (id, fileName, relativePath, ext) => {
       const st = fs.statSync(path.join(legacyProject, relativePath))
@@ -324,6 +371,33 @@ test('历史库、既有交付与 0.29.0 客户对账回归', async (t) => {
     fixture.choices.confirm = true
     assert.equal(cancel.data.cancelled, true)
     assert.equal(fs.existsSync(path.join(legacyProject, '已取消交付')), false)
+
+    const history = await invoke('export:deliveryHistory', { projectId: 'p1' })
+    assert.equal(history.ok, true, history.error)
+    assert.equal(history.data.length, 1)
+    const [batch] = history.data
+    assert.equal(batch.deliveredAt, undefined)
+    assert.equal(batch.files[0].versionId, approval.versionId)
+    const marked = await invoke('export:deliveryMarkSent', { projectId: 'p1', id: batch.id })
+    assert.equal(marked.ok, true, marked.error)
+    assert.ok(marked.data.deliveredAt)
+    const reopened = await invoke('export:deliveryHistory', { projectId: 'p1' })
+    assert.equal(reopened.data[0].deliveredAt, marked.data.deliveredAt)
+    const exportedSource = path.join(reply.data.targetDir, '定稿文件', name)
+    write(exportedSource, '导出后被修改')
+    const copy = path.join(legacyProject, '续改.eps')
+    fixture.choices.save = copy
+    try {
+      const request = { projectId: 'p1', id: batch.id, fileId: 'artwork' }
+      const recovered = await invoke('export:deliveryCopySource', request)
+      assert.equal(recovered.ok, true, recovered.error)
+      assert.equal(read(copy), eps)
+      assert.equal((await invoke('export:deliveryCopySource', request)).ok, false)
+      assert.equal(read(copy), eps)
+    } finally {
+      fixture.choices.save = null
+      write(exportedSource, eps)
+    }
   })
 
   await t.test('旧属性存档迁移到文本并保持读写', async () => {
@@ -693,4 +767,62 @@ test('安装包主程序名为 ASCII 且版本号与「关于」页首条一致'
   assert.match(pkg.version, /^\d+\.\d+\.\d+$/)
   const about = fs.readFileSync(path.join(project, 'src/shared/about.ts'), 'utf8')
   assert.equal(about.includes(`version: '${pkg.version}'`), true)
+})
+
+test('ZIP 条目读取验证输出大小并停止读取超限的流', async () => {
+  const valid = { uncompressedSize: 3, stream: () => Readable.from([Buffer.from('abc')]) }
+  assert.equal((await app.readZipEntry(valid, 3)).toString(), 'abc')
+  await assert.rejects(() => app.readZipEntry(valid, 2), /上限/)
+  const truncated = { ...valid, uncompressedSize: 4 }
+  await assert.rejects(() => app.readZipEntry(truncated, 4), /大小不符/)
+  const stream = Readable.from([Buffer.from('ab'), Buffer.from('cd')])
+  await assert.rejects(() => app.readZipEntry({ ...valid, stream: () => stream }, 3), /上限/)
+  assert.equal(stream.destroyed, true)
+})
+
+test('更新包校验：拒绝不符的摘要，缓存复用和安装前均重新验证', async (t) => {
+  app.setIpcOwner(fixture.contents, (url) => url === 'file:///lingxi/index.html')
+  app.registerUpdateIpc()
+  const original = Buffer.from('update fixture')
+  const changed = Buffer.alloc(original.length, 42)
+  const sha256 = createHash('sha256').update(original).digest('hex')
+  const name = 'Lingxi-Setup-9.0.0.exe'
+  const url = 'https://github.com/Qiuzhidabaobao/lingxi/releases/download/v9.0.0/' + name
+  const { app: electron, shell } = require('./electron-stub.cjs')
+  t.mock.method(electron, 'getPath', () => path.join(root, 'temp'))
+  const updateTemp = electron.getPath('temp')
+  fs.mkdirSync(updateTemp, { recursive: true })
+  t.after(() => fs.rmSync(updateTemp, { recursive: true, force: true }))
+  let digest
+  let payload = changed
+  let downloadCount = 0
+  t.mock.method(globalThis, 'fetch', async (target) => {
+    if (target === url) {
+      downloadCount++
+      return new Response(payload)
+    }
+    return Response.json({ tag_name: 'v9.0.0', assets: [{
+      name, browser_download_url: url, size: original.length, digest
+    }] })
+  })
+  const open = t.mock.method(shell, 'openPath', async () => '')
+  const request = () => invoke('update:download', { version: '9.0.0' })
+  assert.match((await request()).error, /缺少安装包校验值/)
+  assert.equal(downloadCount, 0)
+  digest = 'sha256:' + sha256
+  assert.equal((await invoke('update:check', { force: true })).ok, true)
+  assert.match((await request()).error, /SHA-256/)
+  assert.equal((await invoke('update:install')).ok, false)
+  payload = original
+  const downloaded = await request()
+  assert.equal(downloaded.ok, true, downloaded.error)
+  assert.equal((await request()).ok, true)
+  assert.equal(downloadCount, 2)
+  fs.writeFileSync(downloaded.data.path, changed)
+  const replacement = await request()
+  assert.equal(replacement.ok, true, replacement.error)
+  assert.equal(downloadCount, 3)
+  fs.writeFileSync(replacement.data.path, changed)
+  assert.match((await invoke('update:install')).error, /SHA-256/)
+  assert.equal(open.mock.callCount(), 0)
 })
