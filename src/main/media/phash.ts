@@ -4,11 +4,11 @@ import { nativeImage, type NativeImage } from 'electron'
 import type { PhotoScores } from '@shared/types'
 
 /** 感知哈希固定采样到 32×32，再取 DCT 左上 8×8 低频。 */
-const HASH_SAMPLE = 32
+export const HASH_SAMPLE = 32
 /** 低频矩阵边长。 */
 const LOW_FREQ = 8
 /** 质量体检缩放后的长边（只缩不放）。 */
-const SCORE_LONG_EDGE = 800
+export const SCORE_LONG_EDGE = 800
 /** 过曝判定阈值（亮度 >= 250）。 */
 const OVEREXPOSED_LEVEL = 250
 /** 欠曝判定阈值（亮度 <= 5）。 */
@@ -26,7 +26,7 @@ const COS_TABLE: Float64Array = (() => {
 })()
 
 /** BGRA 位图 → 32×32 灰度采样。 */
-function sampleGray32(bitmap: Buffer, width: number, height: number): Float64Array | null {
+function sampleGray32(bitmap: Uint8Array, width: number, height: number): Float64Array | null {
   if (!bitmap || width <= 0 || height <= 0) return null
   if (bitmap.length < width * height * 4) return null
   const gray = new Float64Array(HASH_SAMPLE * HASH_SAMPLE)
@@ -50,7 +50,7 @@ function sampleGray32(bitmap: Buffer, width: number, height: number): Float64Arr
  * 流程：缩放到 32×32 → 灰度 → 二维 DCT → 左上 8×8 低频（去掉 DC）→ 与中位数比较。
  * 返回 16 位小写十六进制字符串（64 bit）；输入非法时返回 null。
  */
-export function dctPhashFromBitmap(bitmap: Buffer, width: number, height: number): string | null {
+export function dctPhashFromBitmap(bitmap: Uint8Array, width: number, height: number): string | null {
   try {
     const gray = sampleGray32(bitmap, width, height)
     if (!gray) return null
@@ -104,7 +104,7 @@ interface ScoreMetrics {
 
 /** BGRA 位图 → 灰度数组 + 过曝 / 欠曝占比。 */
 function analyzeGray(
-  bitmap: Buffer,
+  bitmap: Uint8Array,
   width: number,
   height: number
 ): { gray: Float64Array; overexposed: number; underexposed: number } | null {
@@ -190,9 +190,13 @@ function scoresFromImage(image: NativeImage): PhotoScores | null {
   } catch {
     return null
   }
-  const analyzed = analyzeGray(bitmap, targetSize.width, targetSize.height)
+  return scoresFromBitmap(bitmap, targetSize.width, targetSize.height)
+}
+
+export function scoresFromBitmap(bitmap: Uint8Array, width: number, height: number): PhotoScores | null {
+  const analyzed = analyzeGray(bitmap, width, height)
   if (!analyzed) return null
-  const sharpness = laplacianVariance(analyzed.gray, targetSize.width, targetSize.height)
+  const sharpness = laplacianVariance(analyzed.gray, width, height)
   return {
     sharpness: Math.round(sharpness * 100) / 100,
     overexposed: Math.round(analyzed.overexposed * 10000) / 10000,

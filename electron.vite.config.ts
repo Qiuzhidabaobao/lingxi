@@ -16,7 +16,7 @@ const CSP = [
   "default-src 'none'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob: lingxi-canvas: lingxi-brand:",
+  "img-src 'self' data: blob: lingxi-canvas: lingxi-brand: lingxi-photo:",
   "font-src 'self' data: blob: lingxi-brand:",
   "media-src 'self' data: blob: lingxi-canvas: lingxi-brand:",
   "worker-src 'self' blob:",
@@ -31,8 +31,9 @@ function injectCsp(): Plugin {
   return {
     name: 'lingxi-inject-csp',
     apply: 'build',
-    transformIndexHtml(html: string): string {
-      const meta = `    <meta http-equiv="Content-Security-Policy" content="${CSP}" />\n`
+    transformIndexHtml(html, context) {
+      const policy = context.filename.endsWith('thumbnails.html') ? CSP.replace("connect-src 'self'", "connect-src 'self' lingxi-photo:") : CSP
+      const meta = `    <meta http-equiv="Content-Security-Policy" content="${policy}" />\n`
       // CSP meta 必须放在 head 最前面：放在 </head> 前时，Vite 注入的入口 script/link
       // 已经排在 meta 之前，策略对它们不生效。
       return html.replace('<head>', `<head>\n${meta}`)
@@ -44,6 +45,9 @@ export default defineConfig({
   main: {
     build: {
       externalizeDeps: false,
+      rollupOptions: {
+        input: { index: resolve('src/main/index.ts'), mediaWorker: resolve('src/main/media/worker.ts') }
+      },
       // 保留 unzipper 的可选 S3 依赖在调用分支内，本地 ZIP 处理无需加载它。
       commonjsOptions: { ignore: ['@aws-sdk/client-s3'] }
     },
@@ -55,6 +59,11 @@ export default defineConfig({
     }
   },
   preload: {
+    build: {
+      rollupOptions: {
+        input: { index: resolve('src/preload/index.ts'), photo: resolve('src/preload/photo.ts') }
+      }
+    },
     resolve: {
       alias: {
         '@shared': resolve('src/shared')
@@ -62,6 +71,11 @@ export default defineConfig({
     }
   },
   renderer: {
+    build: {
+      rollupOptions: {
+        input: { index: resolve('src/renderer/index.html'), thumbnails: resolve('src/renderer/thumbnails.html') }
+      }
+    },
     resolve: {
       alias: {
         '@shared': resolve('src/shared'),

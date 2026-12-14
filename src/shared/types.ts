@@ -44,13 +44,26 @@ export interface Label {
 }
 
 // ---------------- 分类（树形，用户自定义） ----------------
+export const CATEGORY_MODES = ['folder', 'mixed', 'type', 'manual'] as const
+export type CategoryMode = (typeof CATEGORY_MODES)[number]
+
+export interface CategoryPlan {
+  current: CategoryMode
+  mode: CategoryMode
+  changed: number
+  created: number
+  manual: number
+  offline: number
+  examples: { path: string; before: string; after: string }[]
+}
+
 export interface Category {
   id: string
   projectId: string
   name: string
   parentId: string | null
   order: number
-  /** system = 扫描时按文件类型自动创建的分类；custom = 用户手动创建。 */
+  /** system = 自动创建的分类；custom = 用户手动创建。 */
   kind?: 'system' | 'custom'
 }
 
@@ -138,7 +151,7 @@ export interface FileDeleteBlocked {
 
 /**
  * 主进程缩略图生成结果。
- * 图片类由主进程用 nativeImage 缩放生成（dataUrl 很小），避免把原图整块传进渲染进程；
+ * 图片在独立的离屏进程中缩放（dataUrl 很小），避免把原图整块传进渲染进程；
  * unsupported=true 表示主进程不支持该格式（如 PSD/PDF/SVG/TIFF），需渲染端自行处理。
  */
 export interface ThumbResult {
@@ -148,11 +161,9 @@ export interface ThumbResult {
   unsupported?: boolean
 }
 
-/** 选片台全屏预览：按长边生成的 JPEG data URL（已剥离 EXIF）。 */
+/** 选片台原图的本地只读地址。 */
 export interface PhotoPreviewResult {
-  dataUrl: string
-  width: number
-  height: number
+  url: string
 }
 
 /** 打开 RAW 的结果：app = ask 时返回 needsChoice，由渲染端弹选择框。 */
@@ -256,7 +267,7 @@ export interface ProjectFile {
   /**
    * 用户是否手动设置过分类。
    * true 时重新扫描项目也不会覆盖 categoryIds（包括用户主动选择「不分类」）；
-   * 缺省 / false 表示仍按文件夹自动分类。
+   * false 表示按项目方案自动分类。缺省时兼容旧版手动自定义分类。
    */
   categoryManual?: boolean
   labelIds: string[]
@@ -334,6 +345,8 @@ export interface ProjectFile {
   companionFileId?: string
   /** 配对文件的扩展名（通常为 .cr2/.nef/.arw 等 RAW）。 */
   companionExt?: string
+  /** 只用于折叠后的图片筛选，不改变代表文件本身的分类。 */
+  companionCategoryIds?: string[]
 }
 
 // ---------------- 外部文件导入 ----------------
@@ -366,6 +379,8 @@ export interface Project {
   updatedAt: number
   /** 项目所属行业；缺省 / 非法值按 'brand' 解析，保证存量数据零迁移。 */
   industry?: Industry
+  /** 缺省沿用一级文件夹，切换方案不移动磁盘文件。 */
+  categoryMode?: CategoryMode
   /** 摄影：拍摄场次（按目录 + EXIF 时间自动归组，可手动改名 / 调整）。 */
   sessions?: PhotoSession[]
   /** 摄影：选片与套餐额度配置（项目级，缺省取行业默认值）。 */
@@ -481,9 +496,46 @@ export interface ScanProgress {
   files: ProjectFile[] // 本批次处理过的文件（新增或更新）
 }
 
+export interface DesignThumb { placeholder: boolean; dataUrl?: string }
+export type DesignRender = (url: string, ext: string, checkOnly: boolean) => Promise<DesignThumb>
+
+/** 仅用于离屏窗口，主窗口没有这两个 IPC 入口。 */
+export interface PhotoRenderJob {
+  source: string | Uint8Array
+  thumbnail: boolean
+  metrics: boolean
+  width?: number
+  maxHeight?: number
+  sampleColors?: boolean
+  design?: { ext: string; checkOnly: boolean }
+}
+
+export interface PhotoRenderResult {
+  png?: Uint8Array
+  width?: number
+  height?: number
+  bitmap?: Uint8Array
+  design?: DesignThumb
+  phash?: string
+  scores?: PhotoScores
+  metricsMs: number
+  error?: string
+}
+
+export interface PhotoProgress {
+  projectId: string
+  ready: string[]
+  analyzed: number
+  skipped: number
+  failed: number
+  total: number
+  done: boolean
+}
+
 /** 主进程主动推送的事件通道（渲染端用 window.api.on 订阅）。 */
 export const EVT = {
   scanProgress: 'scan:progress',
+  photoProgress: 'photo:progress',
   propertiesChanged: 'properties:changed',
   /** 截图覆盖层确认后，主进程把裁剪结果推给主窗口。 */
   screenshotResult: 'screenshot:result',
@@ -1060,6 +1112,7 @@ export interface PickRoundRecord {
 /** 选片台一次性取数结果：照片 + 场次 + 项目配置 + 批次。 */
 export interface PickerData {
   projectId: string
+  categories: Category[]
   files: ProjectFile[]
   sessions: PhotoSession[]
   config: PickProjectConfig
@@ -1314,6 +1367,7 @@ export const CH = {
   projectScan: 'projects:scan',
   // 分类
   categoryList: 'categories:list',
+  categoryPlan: 'categories:plan',
   categoryCreate: 'categories:create',
   categoryUpdate: 'categories:update',
   categoryRemove: 'categories:remove',
@@ -1371,13 +1425,14 @@ export const CH = {
   fileImportExternal: 'files:importExternal',
   fileThumbDataUrl: 'files:thumbDataUrl',
   fileThumbSmall: 'files:thumbSmall',
-  /** 选片台全屏预览：按长边 2000 生成 JPEG（支持 RAW 内嵌预览，剥离 EXIF）。 */
+  /** 选片台获取原图协议地址，RAW 使用相机内嵌预览。 */
   filePreview: 'files:previewDataUrl',
   /** 用 PS / LR / 系统默认程序打开 RAW（JPG 自动找同名 RAW）。 */
   fileOpenRaw: 'files:openRaw',
   /** 修改单张照片的拍摄场次（sessionId=null 表示取消归组）。 */
   fileSetSession: 'files:setSession',
   imageThumb: 'files:imageThumb',
+  designThumb: 'files:designThumb',
   // AI 解析
   aiParse: 'ai:parse',
   aiReadBytes: 'ai:readBytes',

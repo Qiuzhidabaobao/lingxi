@@ -205,9 +205,7 @@ function ImagePreview({ asset }: { asset: BrandAsset }): JSX.Element {
   return (
     <div style={PREVIEW_BOX}>
       <img
-        src={`lingxi-brand://asset/${asset.id}@${asset.currentVersion}${
-          asset.kind === 'logo' ? '?preview=1' : ''
-        }`}
+        src={`lingxi-brand://asset/${asset.id}@${asset.currentVersion}?preview=1`}
         alt={asset.name}
         loading="lazy"
         decoding="async"

@@ -20,23 +20,18 @@ import type { ProjectFile } from '@shared/types'
 import { isAiPlaceholderCheck } from '@shared/aiPlaceholder'
 import type { AiPreviewCheck } from '@shared/aiPlaceholder'
 import { api } from '@/api'
-import {
-  detectAiPlaceholderPage,
-  isRasterPreviewable,
-  renderAiPreview,
-  renderRasterPreview
-} from '@/utils/preview'
+import { isRasterPreviewable } from '@/utils/preview'
 
 /** 缩略图 LRU 缓存条数上限：超过后淘汰最久未使用的条目。 */
 const CACHE_LIMIT = 800
-/** 同时生成缩略图的任务数（图片走主进程读盘快速路径，可适当提高；仍有队列兜底防卡死）。 */
+/** 同时生成缩略图的任务数（图片走独立的缓存进程，可适当提高；仍有队列兜底防卡死）。 */
 const CONCURRENCY = 4
 /** 文件行提前 400px 进入视口就开始生成，滚动时不容易看到空白卡片。 */
 const ROOT_MARGIN = '400px'
 /** 单个文件最多尝试次数：磁盘上没有缩略图时先重新生成一次，仍失败才放弃。 */
 const MAX_ATTEMPTS = 2
-/** 主进程 nativeImage 可直接缩放的图片扩展名（与主进程 handler 的集合保持一致）。 */
-const NATIVE_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.ico', '.webp'])
+/** 离屏进程原生支持的图片。 */
+const NATIVE_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.jfif', '.gif', '.bmp', '.ico', '.webp', '.avif'])
 /** 文档类扩展名：先查磁盘缓存，生成成功后回写落盘（PSD 走渲染端栅格化，PS/AI/EPS 可能是主进程预览）。 */
 const DOC_RENDER_EXTENSIONS = new Set(['.psd', '.psb', '.pdf', '.ai', '.eps', '.ps'])
 /**
@@ -48,47 +43,6 @@ const DOC_RENDER_EXTENSIONS = new Set(['.psd', '.psb', '.pdf', '.ai', '.eps', '.
 const PS_PREVIEW_FALLBACK_EXTENSIONS = new Set(['.ai', '.eps', '.ps', '.pdf'])
 
 /** 把图片 dataUrl 解码成 Image，失败时 reject（调用方统一 try/catch）。 */
-function decodeDataUrlImage(dataUrl: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    img.onload = () => {
-      img.onload = null
-      img.onerror = null
-      resolve(img)
-    }
-    img.onerror = () => {
-      img.onload = null
-      img.onerror = null
-      reject(new Error('图片解码失败'))
-    }
-    img.src = dataUrl
-  })
-}
-
-/**
- * 主进程的内嵌预览只保证是「浏览器能显示的图片」（BMP / JPEG / PNG，例如 XMP 内嵌预览是 JPEG），
- * 但缩略图缓存约定是 `thumbs/<id>.png`。落盘前统一转成 PNG，保证缓存文件内容与扩展名 / MIME 一致；
- * 转换失败则沿用原 dataUrl（不影响显示）。
- */
-async function normalizePreviewDataUrl(dataUrl: string): Promise<string> {
-  if (dataUrl.startsWith('data:image/png')) return dataUrl
-  try {
-    const img = await decodeDataUrlImage(dataUrl)
-    const width = img.naturalWidth
-    const height = img.naturalHeight
-    if (width <= 0 || height <= 0) return dataUrl
-    const canvas = document.createElement('canvas')
-    canvas.width = width
-    canvas.height = height
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return dataUrl
-    ctx.drawImage(img, 0, 0, width, height)
-    return canvas.toDataURL('image/png')
-  } catch {
-    return dataUrl
-  }
-}
-
 // 模块级队列：所有实例共享同一份并发额度，避免多个组件各自拉起渲染任务。
 const taskQueue: Array<() => Promise<void>> = []
 let taskRunning = 0
@@ -135,7 +89,7 @@ async function loadXmpThumb(id: string): Promise<string> {
   try {
     const rt = await api.ai.xmpThumbnail(id)
     if (!rt.ok || !rt.data || !rt.data.dataUrl) return ''
-    return await normalizePreviewDataUrl(rt.data.dataUrl)
+    return rt.data.dataUrl
   } catch {
     return ''
   }
@@ -272,7 +226,7 @@ export function useViewportThumbnails(
     const ext = (file.ext || '').toLowerCase()
     // .ps 不在渲染端可栅格化列表里（pdfjs 不认），但能靠主进程内嵌预览出图，单独放行。
     const psFallback = PS_PREVIEW_FALLBACK_EXTENSIONS.has(ext)
-    if (!isRasterPreviewable(ext) && !psFallback) return
+    if (!NATIVE_IMAGE_EXTENSIONS.has(ext) && !isRasterPreviewable(ext) && !psFallback) return
     if (
       sharedCache.has(key) ||
       inflightRef.current.has(key) ||
@@ -294,7 +248,7 @@ export function useViewportThumbnails(
       let untrustedDiskThumb = ''
       try {
         // 1) 磁盘上已落盘的缩略图：命中就直接用（不再判断 thumbnailPath 字段）。
-        //    图片类走主进程的 imageThumb 快速路径，它内部同样先查缓存、没有再解码原图并落盘。
+        //    普通图片只走独立进程。坏图不回退到读取整份原文件。
         //    .ai 例外：旧版本可能把占位页存成了缩略图，只有确认过（aiPreviewCheck=ok/占位页用内嵌预览）
         //    的缓存才可信，否则先做一次「第一页文字」判定，验证通过再沿用。
         if (NATIVE_IMAGE_EXTENSIONS.has(ext)) {
@@ -308,46 +262,22 @@ export function useViewportThumbnails(
           if (cached.ok && cached.data && cached.data.dataUrl) untrustedDiskThumb = cached.data.dataUrl
         }
         // 2) 磁盘上没有可信缩略图（缓存被清理 / 旧版本的占位页 / 从没生成过）→ 重新生成一次。
-        if (!dataUrl) {
+        if (!dataUrl && !NATIVE_IMAGE_EXTENSIONS.has(ext)) {
           if (isAi && isAiPlaceholderCheck(check)) {
             // 已知是占位页：绝不再解析 PDF 页面（否则又会渲染出假页面），直接用内嵌 XMP 预览。
             dataUrl = await loadXmpThumb(id)
             if (dataUrl) check = await markAiCheck(key, id, 'aiNoPdfCompatXmp', mtime)
-          } else if (isAi) {
-            const rb = await api.ai.readBytes(id)
-            if (rb.ok && rb.data) {
-              if (untrustedDiskThumb) {
-                // 有旧缩略图：只判定第一页文字（不渲染）。不是占位页就沿用旧图，省一次栅格化。
-                const placeholder = await detectAiPlaceholderPage(rb.data.bytes)
-                if (!placeholder) {
-                  dataUrl = untrustedDiskThumb
-                  check = await markAiCheck(key, id, 'ok', mtime)
-                } else {
-                  check = await markAiCheck(key, id, 'aiNoPdfCompat', mtime)
-                  dataUrl = await loadXmpThumb(id)
-                  if (dataUrl) check = await markAiCheck(key, id, 'aiNoPdfCompatXmp', mtime)
-                }
+          } else if (ext !== '.ps') {
+            const result = await api.files.designThumb(id, Boolean(untrustedDiskThumb))
+            if (result.ok && result.data) {
+              if (isAi && result.data.placeholder) {
+                check = await markAiCheck(key, id, 'aiNoPdfCompat', mtime)
+                dataUrl = await loadXmpThumb(id)
+                if (dataUrl) check = await markAiCheck(key, id, 'aiNoPdfCompatXmp', mtime)
               } else {
-                const rendered = await renderAiPreview(rb.data.bytes)
-                if (rendered.placeholder) {
-                  // 占位页：先落盘判定并清掉旧版本存下的假页面缩略图，再尝试 XMP 内嵌预览。
-                  check = await markAiCheck(key, id, 'aiNoPdfCompat', mtime)
-                  dataUrl = await loadXmpThumb(id)
-                  if (dataUrl) check = await markAiCheck(key, id, 'aiNoPdfCompatXmp', mtime)
-                } else if (rendered.preview) {
-                  dataUrl = rendered.preview.dataUrl
-                  check = await markAiCheck(key, id, 'ok', mtime)
-                  void api.ai.saveThumbnail(id, dataUrl).catch(() => undefined)
-                }
-              }
-            }
-          } else {
-            const rb = await api.ai.readBytes(id)
-            if (rb.ok && rb.data) {
-              const rendered = await renderRasterPreview(ext, rb.data.bytes)
-              if (rendered && rendered.dataUrl) {
-                dataUrl = rendered.dataUrl
-                if (DOC_RENDER_EXTENSIONS.has(ext)) {
+                dataUrl = untrustedDiskThumb || result.data.dataUrl || ''
+                if (dataUrl && isAi) check = await markAiCheck(key, id, 'ok', mtime)
+                if (dataUrl && !untrustedDiskThumb && DOC_RENDER_EXTENSIONS.has(ext)) {
                   void api.ai.saveThumbnail(id, dataUrl).catch(() => undefined)
                 }
               }
@@ -365,7 +295,7 @@ export function useViewportThumbnails(
           const ps = await api.ai.previewPs(id)
           if (ps.ok && ps.data && ps.data.dataUrl) {
             // 内嵌预览可能是 BMP / JPEG；缩略图缓存是 .png，落盘前统一转成 PNG（保证 MIME 一致）
-            dataUrl = await normalizePreviewDataUrl(ps.data.dataUrl)
+            dataUrl = ps.data.dataUrl
             if (dataUrl) void api.ai.saveThumbnail(id, dataUrl).catch(() => undefined)
             // 内嵌预览是真画面：记为可渲染，下次可信磁盘缓存，不必重复解析。
             if (dataUrl && isAi && !check) check = await markAiCheck(key, id, 'ok', mtime)

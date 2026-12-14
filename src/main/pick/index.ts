@@ -62,10 +62,11 @@ function buildPickerData(raw: unknown): PickerData {
   const sessionId = cleanText(args.sessionId, 200) || undefined
   const files = photoFilesOf(project.id, sessionId)
   // 场次下拉始终给全项目的场次，方便在选片台里切换；照片列表才按场次过滤
-  const sessions = sessionsOf(project, photoFilesOf(project.id))
+  const sessions = sessionsOf(project, sessionId ? photoFilesOf(project.id) : files)
   const config = projectPickConfig(project.id)
   return {
     projectId: project.id,
+    categories: store.data.categories.filter(c => c.projectId === project.id),
     files,
     sessions,
     config,

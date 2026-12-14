@@ -1,6 +1,7 @@
 // 2026-12-03 · 1.0.0 纯 JS 读取图片尺寸与 EXIF 摘要（JPEG APP1 / TIFF 系 RAW / PNG / HEIC）。
 // 约束：零第三方依赖、所有读取都限长、任何坏偏移 / 越界 / 解析异常一律返回 null，绝不 crash。
 import { closeSync, openSync, readSync, statSync } from 'fs'
+import { open } from 'fs/promises'
 import type { ExifData } from '@shared/types'
 
 export interface ImageSize {
@@ -9,9 +10,9 @@ export interface ImageSize {
 }
 
 /** JPEG 头部最多解析 8MB：EXIF / SOF 都在文件最前面。 */
-const JPEG_MAX_SCAN = 8 * 1024 * 1024
+export const JPEG_MAX_SCAN = 8 * 1024 * 1024
 /** TIFF 系 RAW 最多读取 4MB：IFD0 / ExifIFD 通常位于文件头部。 */
-const TIFF_MAX_BYTES = 4 * 1024 * 1024
+export const TIFF_MAX_BYTES = 4 * 1024 * 1024
 /** HEIC / AVIF 的 ispe box 最多在头部 4MB 内查找。 */
 const ISOBMFF_MAX_BYTES = 4 * 1024 * 1024
 /** 单个 IFD 的最大条目数，防御异常文件。 */
@@ -359,14 +360,16 @@ function isSofMarker(marker: number): boolean {
 }
 
 /** 扫描 JPEG 头部段，取 SOF 尺寸与 APP1 EXIF。 */
-function scanJpeg(fd: number, fileSize: number): JpegScanResult {
+function scanJpeg(source: number | Buffer, fileSize: number): JpegScanResult {
+  const read = (offset: number, length: number): Buffer | null =>
+    typeof source === 'number' ? readAt(source, offset, length) : source.subarray(offset, offset + length)
   const result: JpegScanResult = { exifBuffer: null }
   const limit = Math.min(fileSize, JPEG_MAX_SCAN)
   let pos = 2 // 跳过 SOI
   let segments = 0
   while (pos + 2 <= fileSize && pos < limit && segments < 512) {
     segments += 1
-    const head = readAt(fd, pos, 2)
+    const head = read(pos, 2)
     if (!head || head.length < 2) break
     if (head[0] !== 0xff) {
       // 非标记字节：JPEG 头部理论上不会出现，防御性跳过
@@ -385,7 +388,7 @@ function scanJpeg(fd: number, fileSize: number): JpegScanResult {
     }
     // SOS / EOI 之后不再有头部信息
     if (marker === 0xd9 || marker === 0xda) break
-    const lengthBytes = readAt(fd, pos, 2)
+    const lengthBytes = read(pos, 2)
     if (!lengthBytes || lengthBytes.length < 2) break
     const segmentLength = lengthBytes.readUInt16BE(0)
     if (segmentLength < 2) break
@@ -393,13 +396,13 @@ function scanJpeg(fd: number, fileSize: number): JpegScanResult {
     const payloadLength = segmentLength - 2
 
     if (marker === 0xe1 && !result.exifBuffer && payloadLength > 6) {
-      const payload = readAt(fd, payloadStart, Math.min(payloadLength, 0xffff))
+      const payload = read(payloadStart, Math.min(payloadLength, 0xffff))
       if (payload && payload.length >= 6 && payload.toString('latin1', 0, 6) === 'Exif\u0000\u0000') {
         result.exifBuffer = payload.subarray(6)
       }
     }
     if (isSofMarker(marker) && payloadLength >= 5 && result.width === undefined) {
-      const sof = readAt(fd, payloadStart, 5)
+      const sof = read(payloadStart, 5)
       if (sof && sof.length === 5) {
         const height = sof.readUInt16BE(1)
         const width = sof.readUInt16BE(3)
@@ -523,42 +526,38 @@ export async function readImageSize(filePath: string): Promise<ImageSize | null>
  * 任何异常 / 越界 / 坏偏移都返回 null，绝不 crash。
  */
 export async function readExif(filePath: string): Promise<ExifData | null> {
-  let fd = -1
+  let handle
   try {
-    if (typeof filePath !== 'string' || !filePath) return null
-    const stat = statSync(filePath)
-    if (!stat.isFile() || stat.size <= 0) return null
-    fd = openSync(filePath, 'r')
-    const head = readAt(fd, 0, 32)
-    if (!head) return null
-
-    if (isJpeg(head)) {
-      const scan = scanJpeg(fd, stat.size)
-      if (!scan.exifBuffer) return null
-      const exif = parseTiffBuffer(scan.exifBuffer)
-      if (!exif) return null
-      // APP1 里缺少尺寸时，用 SOF 的实际像素补齐
-      if (exif.width === undefined && scan.width !== undefined) exif.width = scan.width
-      if (exif.height === undefined && scan.height !== undefined) exif.height = scan.height
-      return exif
+    handle = await open(filePath, 'r')
+    const stat = await handle.stat()
+    if (!stat.isFile() || !stat.size) return null
+    const head = Buffer.alloc(32)
+    await handle.read(head, 0, head.length, 0)
+    const jpeg = isJpeg(head)
+    if (!jpeg && !isTiff(head)) return null
+    const bytes = Buffer.allocUnsafe(Math.min(stat.size, jpeg ? JPEG_MAX_SCAN : TIFF_MAX_BYTES))
+    let pos = 0
+    while (pos < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, pos, bytes.length - pos, pos)
+      if (!bytesRead) break
+      pos += bytesRead
     }
-
-    if (isTiff(head)) {
-      const buf = readAt(fd, 0, Math.min(stat.size, TIFF_MAX_BYTES))
-      if (!buf) return null
-      return parseTiffBuffer(buf)
-    }
-
-    return null
+    return parseExifHeader(bytes.subarray(0, pos))
   } catch {
     return null
   } finally {
-    if (fd >= 0) {
-      try {
-        closeSync(fd)
-      } catch {
-        /* 忽略关闭失败 */
-      }
-    }
+    await handle?.close().catch(() => undefined)
   }
+}
+
+/** 复用摘要计算时读取的头部。JPEG 的 EXIF 缺少尺寸时取 SOF，TIFF 保持原有 4 MiB 上限。 */
+export function parseExifHeader(header: Buffer): ExifData | null {
+  if (!isJpeg(header)) return parseTiffBuffer(header.subarray(0, TIFF_MAX_BYTES))
+  const scan = scanJpeg(header, header.length)
+  if (!scan.exifBuffer) return null
+  const exif = parseTiffBuffer(scan.exifBuffer)
+  if (!exif) return null
+  if (exif.width === undefined && scan.width !== undefined) exif.width = scan.width
+  if (exif.height === undefined && scan.height !== undefined) exif.height = scan.height
+  return exif
 }

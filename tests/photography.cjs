@@ -27,6 +27,11 @@ esbuild.buildSync({
       } from './src/main/industry/roles'
       export { compareTracks, resolutionForStrategy } from './src/main/pick/verdict'
       export { __pickImportInternals } from './src/main/pick/importPackage'
+      export { inspectPhotoSource, extractEmbeddedJpeg } from './src/main/media/rawPreview'
+      export { planCategories } from './src/main/projects/classification'
+      export { handlePhotoProtocol, withImageSource } from './src/main/files/photoProtocol'
+      export { jobs } from './src/main/media/jobs'
+      export { photoUrl } from './src/shared/photoSource'
       export { collapsePhotoPairs } from './src/main/photo/pairs'
       export { writeDeliveryCopy } from './src/main/photoExport/delivery'
       export { __photoExportInternals } from './src/main/photoExport'
@@ -186,7 +191,7 @@ test('摄影模式：同目录同名 RAW + JPG 只保留一张，不同目录互
     currentVersionId: null, versionCount: 0, isFinal: false, size: 1, mtime: 1
   }
   const files = [
-    { ...base, id: 'r1', name: 'IMG_0001.CR2', relativePath: '原片/IMG_0001.CR2', ext: '.cr2' },
+    { ...base, id: 'r1', categoryIds: ['raw'], name: 'IMG_0001.CR2', relativePath: '原片/IMG_0001.CR2', ext: '.cr2' },
     { ...base, id: 'j1', name: 'IMG_0001.JPG', relativePath: '原片/IMG_0001.JPG' },
     { ...base, id: 'j2', name: 'IMG_0002.jpg', relativePath: '原片/IMG_0002.jpg' },
     { ...base, id: 'r3', name: 'IMG_0003.NEF', relativePath: '原片/IMG_0003.NEF', ext: '.nef' },
@@ -198,6 +203,8 @@ test('摄影模式：同目录同名 RAW + JPG 只保留一张，不同目录互
   const representative = collapsed.find((file) => file.id === 'j1')
   assert.equal(representative.companionFileId, 'r1')
   assert.equal(representative.companionExt, '.cr2')
+  assert.deepEqual(representative.companionCategoryIds, ['raw'])
+  assert.deepEqual(representative.categoryIds, [])
   // 原始数组与对象不被修改
   assert.equal(files.length, 6)
   assert.equal(files.find((file) => file.id === 'j1').companionFileId, undefined)
@@ -292,4 +299,116 @@ test('摄影一键导出集成：勾选高清交付图写出原图副本，不�
   assert.ok(path.basename(outFile).endsWith('_交付.CR2'), path.basename(outFile))
   assert.equal(fs.statSync(outFile).size, sourceBytes.length)
   assert.deepEqual(fs.readFileSync(outFile), sourceBytes)
+})
+
+test('分类预览与应用一致，手动清空、旧自定义、离线及其他项目不受影响', () => {
+  const project = { id: 'test' }
+  const categories = [{ id: 'own', projectId: 'test', kind: 'custom', name: '文档', parentId: null }]
+  const base = { projectId: project.id, categoryIds: [], relativePath: '说明.txt', ext: '.txt' }
+  const files = [
+    { ...base }, { ...base, relativePath: '设计/样张.ARW', ext: '.ARW' },
+    { ...base, categoryManual: true }, { ...base, categoryIds: ['own'] },
+    { ...base, offline: true }, { ...base, projectId: 'other' }
+  ]
+  const plan = (mode, apply) => app.planCategories(project, categories, files, mode, apply)
+  const before = structuredClone({ project, categories, files })
+  const preview = plan('mixed', false)
+  assert.deepEqual({ project, categories, files }, before)
+  assert.deepEqual([preview.current, preview.changed, preview.created, preview.manual, preview.offline],
+    ['folder', 2, 1, 2, 1])
+  assert.deepEqual(plan('mixed', true), preview)
+  assert.equal(plan('mixed', true).changed, 0)
+  assert.equal(files[0].categoryIds[0], 'own')
+  assert.equal(categories.find(c => c.id === files[1].categoryIds[0]).name, '设计')
+  assert.equal(plan('type', true).changed, 1)
+  assert.equal(categories.find(c => c.id === files[1].categoryIds[0]).name, 'RAW 原片')
+  assert.equal(plan('manual', true).changed, 0)
+  assert.equal(project.categoryMode, 'manual')
+  assert.equal(plan('folder', true).changed, 2)
+  assert.deepEqual(files[0].categoryIds, [])
+  assert.deepEqual(files.slice(2), before.files.slice(2))
+})
+
+test('RAW 跨块、嵌套 JPEG 与摘要共用异步读取，坏图不会误用数据', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lingxi-preview-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'test.ARW')
+  const block = 1024 * 1024
+  const bytes = Buffer.alloc(3 * block)
+  const start = block - 1
+  bytes.set([255,216,255,225], start)
+  bytes.set([255,216,255,224], start + 20)
+  bytes.set([255,217], start + 11000)
+  bytes.set([255,217], 2 * block - 1)
+  fs.writeFileSync(file, bytes)
+  let yielded = false
+  const pending = app.inspectPhotoSource(file, { digest: true, preview: true, exif: true })
+  setImmediate(() => { yielded = true })
+  const result = await pending
+  assert.ok(yielded)
+  assert.deepEqual(result.preview, bytes.subarray(start, 2 * block + 1))
+  assert.equal(result.digest, require('node:crypto').createHash('sha256').update(bytes).digest('hex'))
+  assert.deepEqual(await app.extractEmbeddedJpeg(file), result.preview)
+  fs.writeFileSync(file, Buffer.alloc(50))
+  assert.equal(await app.extractEmbeddedJpeg(file), null)
+})
+
+test('本地大图协议逐字节返回原图并拒绝非图片、离线和越界文件', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lingxi-original-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const original = Buffer.concat([Buffer.from('Exif and untampered source'), Buffer.alloc(200000, 37)])
+  fs.writeFileSync(path.join(dir, 'source.jpg'), original)
+  fs.writeFileSync(path.join(dir, 'note.txt'), 'text')
+  const file = { projectId: 'photo', id: 'first', relativePath: 'source.jpg', mtime: 1, size: original.length }
+  app.store.data.projects = [{ id: 'photo', rootPath: dir }]
+  app.store.data.files = [file]
+  const get = () => app.handlePhotoProtocol(new Request(app.photoUrl(file)))
+  const response = await get()
+  assert.equal(response.headers.get('content-type'), 'image/jpeg')
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), original)
+  file.offline = true
+  assert.equal((await get()).status, 404)
+  file.offline = false
+  file.relativePath = 'note.txt'
+  assert.equal((await get()).status, 404)
+  file.relativePath = '../outside.jpg'
+  assert.equal((await get()).status, 404)
+})
+
+test('摄影与品牌共享缩略图缓存，只读取 PNG，批量失效不误删其他文件', async t => {
+  const dir = fs.mkdtempSync(path.join(root, 'media-cache-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+  const names = ['logo.png', 'logo@120.png', 'logo@400.png', 'raw.png', 'logo2@120.png', 'logo@private.txt']
+  for (const name of names) fs.writeFileSync(path.join(dir, name), png)
+  const bad = path.join(dir, 'bad.png')
+  fs.writeFileSync(bad, 'file contents')
+  assert.equal(await app.jobs.readCache(dir, [bad, path.join(dir, 'logo@private.txt')], false), null)
+  assert.equal(await app.jobs.readCache(dir, [bad, path.join(dir, 'logo.png')], false), 'data:image/png;base64,' + png.toString('base64'))
+  assert.deepEqual(await app.jobs.readCache(dir, [path.join(dir, 'raw.png')], true), png)
+  assert.equal(await app.jobs.readCache(path.join(dir, 'other'), [path.join(dir, 'raw.png')], true), null)
+  await app.jobs.removeCache(dir, ['logo'], true)
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['bad.png', 'logo.png', 'logo2@120.png', 'logo@private.txt', 'raw.png'])
+  await app.jobs.removeCache(dir, ['raw', 'logo'], false)
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['bad.png', 'logo2@120.png', 'logo@private.txt'])
+})
+
+test('离屏设计稿任务结束或发生异常时立即撤销临时读取地址', async t => {
+  const dir = fs.mkdtempSync(path.join(root, 'design-source-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const source = path.join(dir, 'document.pdf')
+  fs.writeFileSync(source, '%PDF-test')
+  let temporary
+  const get = () => app.handlePhotoProtocol(new Request(temporary))
+  await app.withImageSource(source, async url => {
+    temporary = url
+    assert.ok(!url.includes('document.pdf'))
+    assert.equal(await (await get()).text(), '%PDF-test')
+  })
+  assert.equal((await get()).status, 404)
+  await assert.rejects(app.withImageSource(source, async url => {
+    temporary = url
+    throw new Error('decoder failed')
+  }), /decoder failed/)
+  assert.equal((await get()).status, 404)
 })

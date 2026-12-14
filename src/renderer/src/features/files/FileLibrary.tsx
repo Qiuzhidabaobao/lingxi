@@ -1,4 +1,6 @@
+import { photoMime, photoUrl } from '@shared/photoSource'
 import { ADOBE_DESIGN_EXTENSIONS } from '@shared/designDocuments'
+import CategoryPlanButton from '@/features/categories/CategoryPlanButton'
 import FileCategoryPicker from './FileCategoryPicker'
 // 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
 // 文件库：三类视图（网格 / 列表 / 文件夹）+ 视口驱动缩略图 + 增量渲染 + 流式扫描消费。
@@ -1116,7 +1118,7 @@ function FileHoverInfo({
           src={thumb}
           alt={file.name}
           width={HOVER_CARD_WIDTH}
-          preview={{ mask: '点击查看大图' }}
+          preview={{ mask: '点击查看大图', src: photoMime(file.ext) ? photoUrl(file) : thumb }}
           style={{
             display: 'block',
             maxHeight: 260,
@@ -2887,6 +2889,15 @@ export default function FileLibrary(): JSX.Element {
 
   const renderPreview = (): JSX.Element => {
     if (!selected) return <span />
+    if (photoMime(selected.ext)) {
+      return (
+        <div style={{ textAlign: 'center' }}>
+          <Image key={selected.id} src={photoUrl(selected)} alt={selected.name}
+            style={{ maxWidth: '100%', maxHeight: 360, objectFit: 'contain' }} />
+          <div><Button type="link" onClick={() => handleOpenExternalFile(selected)}>打开原图</Button></div>
+        </div>
+      )
+    }
     if (isDocx(selected.ext)) {
       return (
         <div style={{ width: '100%' }}>
@@ -2990,6 +3001,12 @@ export default function FileLibrary(): JSX.Element {
           options={categoryFilterOptions}
           onChange={(v: string) => setCategoryId(v === ALL ? undefined : v)}
         />
+        <CategoryPlanButton key={currentProjectId} projectId={currentProjectId} disabled={scanning}
+          onApplied={() => {
+            setCategoryId(undefined)
+            void loadCategories()
+            if (!categoryId) void loadFiles({ silent: true })
+          }} />
         <Select
           style={{ width: 150 }}
           value={fileTypeKey}

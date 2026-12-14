@@ -38,8 +38,11 @@ import {
   StarOutlined,
   SwapOutlined
 } from '@ant-design/icons'
+import { openOriginal } from '@/features/photo/openOriginal'
+import { fileTypeOf } from '@shared/fileTypes'
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
+import { EVT, type PhotoProgress } from '@shared/types'
 import type {
   PickEntry,
   PickImportPreview,
@@ -50,6 +53,7 @@ import type {
 import PickPackageDialog from './PickPackageDialog'
 import ImportPreviewDialog from './ImportPreviewDialog'
 import PickRoundDrawer from './PickRoundDrawer'
+import { compareDrop, dragPhoto, PhotoViewport } from './PhotoViewport'
 import CompareViewer from '@/features/photo/CompareViewer'
 import DiffHeatmap from '@/features/photo/DiffHeatmap'
 import './PickerStage.css'
@@ -171,6 +175,7 @@ interface PickCardProps {
   onActivate: (fileId: string) => void
   onToggleCheck: (fileId: string) => void
   onZoom: (fileId: string) => void
+  onCompare: (left: string, right: string) => void
 }
 
 const PickCard = memo(function PickCard({
@@ -181,13 +186,17 @@ const PickCard = memo(function PickCard({
   thumb,
   onActivate,
   onToggleCheck,
-  onZoom
+  onZoom,
+  onCompare
 }: PickCardProps): JSX.Element {
   const status = statusOf(file)
   const meta = STATUS_META[status]
   return (
     <div
       data-picker-file-id={file.id}
+      draggable
+      onDragStart={event => dragPhoto(event, file.id)}
+      {...compareDrop(id => onCompare(file.id, id))}
       className={`pick-card${active ? ' is-active' : ''}`}
       style={{ borderTopColor: meta.color }}
       onClick={() => onActivate(file.id)}
@@ -230,9 +239,10 @@ const PickCard = memo(function PickCard({
 export interface PickerStageProps {
   /** 可选：不传时回退到全局当前项目，方便菜单注册表统一渲染。 */
   projectId?: string | null
-  /** 从图片管理双击进入时，直接定位到这张照片。 */
+  initialCompareIds?: string[]
+  /** 从图片管理进入时，直接定位到这张照片。 */
   initialFileId?: string
-  /** 从图片管理双击进入时直接打开全屏选片；关闭全屏即返回图片管理。 */
+  /** 从图片管理进入时直接打开全屏选片；关闭全屏即返回图片管理。 */
   initialFullscreen?: boolean
   /** 作为图片管理子页面时的返回入口；不传则独立页面显示。 */
   onExit?: () => void
@@ -241,6 +251,7 @@ export interface PickerStageProps {
 export default function PickerStage({
   projectId: projectIdProp,
   initialFileId,
+  initialCompareIds,
   initialFullscreen = false,
   onExit
 }: PickerStageProps): JSX.Element {
@@ -317,6 +328,9 @@ export default function PickerStage({
     setCheckedIds(new Set())
     setActiveId(null)
     setZoomOpen(false)
+    setCompareIds(null)
+    setDiffPending(false)
+    setDiffOpen(false)
     setNoteDraft('')
     setThumbs({})
     setBigImages({})
@@ -421,16 +435,8 @@ export default function PickerStage({
       return next
     })
     try {
-      // 全屏预览优先按长边 2000 现生成（支持 RAW 内嵌预览 / 剥离 EXIF）；
-      // 失败时回落到文件库已有缩略图缓存，至少能看到画面。
-      let url = ''
       const preview = await api.files.preview(fileId)
-      if (preview.ok && preview.data?.dataUrl) {
-        url = preview.data.dataUrl
-      } else {
-        const result = await api.files.thumbDataUrl(fileId)
-        if (result.ok && result.data && result.data.dataUrl) url = result.data.dataUrl
-      }
+      const url = preview.ok ? preview.data?.url : undefined
       if (!aliveRef.current) return
       if (url) {
         bigCacheRef.current.set(fileId, url)
@@ -459,14 +465,18 @@ export default function PickerStage({
   const sessions = data?.sessions ?? []
   const config = data?.config ?? {}
 
-  // 图片管理双击带进来的照片：数据就绪后定位一次（之后仍可自由翻页）。
+  // 图片管理带进来的照片：数据就绪后定位一次（之后仍可自由翻页）。
   useEffect(() => {
     if (!initialFileId || initialFileAppliedRef.current) return
     if (!files.some((file) => file.id === initialFileId)) return
     initialFileAppliedRef.current = true
     setActiveId(initialFileId)
+    if (initialCompareIds) {
+      const valid = initialCompareIds.filter(id => files.some(file => file.id === id))
+      if (valid.length >= 2) setCompareIds(valid.slice(0, 4))
+    }
     setPreviewOpen(true)
-  }, [initialFileId, files])
+  }, [initialFileId, initialCompareIds, files])
 
   const sessionCounts = useMemo(() => {
     const counts = new Map<string, number>()
@@ -508,6 +518,16 @@ export default function PickerStage({
     [files, activeId]
   )
   const activeFileId = activeFile?.id ?? null
+
+  const activeIndex = activeId ? filtered.findIndex((file) => file.id === activeId) : -1
+  const strip = useMemo(() => {
+    const start = Math.max(0, Math.min(activeIndex - 4, filtered.length - 9))
+    return filtered.slice(start, start + 9)
+  }, [activeIndex, filtered])
+  const startComparison = useCallback((left: string, right: string): void => {
+    if (left === right || !files.some(file => file.id === right)) return
+    setCompareIds([left, right])
+  }, [files])
 
   // 当前照片被筛选 / 删除后自动退出全屏，避免停在一张空白大图上。
   useEffect(() => {
@@ -564,10 +584,20 @@ export default function PickerStage({
     }
   }, [zoomOpen])
 
-  // 可见批次变化才请求缩略图：首次 60 张，滚到底再追加 60 张。
+  // 全屏只取底部胶片条。后台分析尚未完成时，等对应图片就绪再补取缩略图。
+  const thumbBatch = zoomOpen || initialFullscreen ? strip : visible
   useEffect(() => {
-    for (const file of visible) requestThumb(file.id)
-  }, [visible, requestThumb])
+    if (initialFullscreen && !activeFileId) return
+    const ids = new Set(thumbBatch.map(file => file.id))
+    for (const id of ids) requestThumb(id)
+    return window.api.on(EVT.photoProgress, raw => {
+      const progress = raw as PhotoProgress
+      if (progress.projectId !== projectId) return
+      for (const id of progress.ready) {
+        if (ids.has(id)) requestThumb(id)
+      }
+    })
+  }, [projectId, thumbBatch, requestThumb, initialFullscreen, activeFileId])
 
   // 大图按需加载（右侧预览 / 放大 / 对比共用一份缓存）。
   useEffect(() => {
@@ -623,9 +653,9 @@ export default function PickerStage({
   // 键盘导航 / 打标：焦点在输入框或弹层里时不拦截，避免和表单控件抢按键。
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
-      const target = event.target as HTMLElement | null
-      if (target) {
+      if (compareIds || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+      const target = event.target
+      if (target instanceof HTMLElement) {
         const tagName = target.tagName.toLowerCase()
         // 输入类控件永远不抢键；按钮 / 链接只在非全屏时跳过，
         // 否则点过底部快捷键按钮后 1/2/3/0 会失效。
@@ -645,9 +675,6 @@ export default function PickerStage({
           event.preventDefault()
           setZoomOpen(false)
           if (initialFullscreen) onExit?.()
-        } else if (compareIds) {
-          event.preventDefault()
-          setCompareIds(null)
         } else if (previewOpen) {
           event.preventDefault()
           setPreviewOpen(false)
@@ -782,7 +809,7 @@ export default function PickerStage({
     if (initialFullscreen) onExit?.()
   }, [initialFullscreen, onExit])
 
-  // 图片管理双击：数据就绪后直接进入全屏选片。
+  // 图片管理入口在数据就绪后打开全屏选片。
   useEffect(() => {
     if (!initialFullscreen || !initialFileId || !data) return
     if (!files.some((file) => file.id === initialFileId)) return
@@ -899,8 +926,12 @@ export default function PickerStage({
     ? activeFile.picks?.local?.status ?? statusOf(activeFile)
     : 'unmarked'
   const activeExif = activeFile ? exifItems(activeFile) : []
-  const activeIndex = activeId ? filtered.findIndex((file) => file.id === activeId) : -1
-  const activeBig = activeFile ? bigImages[activeFile.id] : undefined
+  const handleImageError = (): void => {
+    if (!activeFile) return
+    bigCacheRef.current.delete(activeFile.id)
+    setBigErrors(previous => ({ ...previous, [activeFile.id]: true }))
+  }
+  const activeBig = activeFile && !bigErrors[activeFile.id] ? bigImages[activeFile.id] : undefined
   const activeBigPending = activeFile ? Boolean(bigPending[activeFile.id]) : false
   const activeBigError = activeFile ? Boolean(bigErrors[activeFile.id]) : false
   const compareFiles = (compareIds ?? [])
@@ -1097,6 +1128,7 @@ export default function PickerStage({
                       onActivate={setActiveId}
                       onToggleCheck={toggleChecked}
                       onZoom={openZoom}
+                      onCompare={startComparison}
                     />
                   ))}
                 </div>
@@ -1120,7 +1152,7 @@ export default function PickerStage({
             )}
           </div>
 
-          {previewOpen && (
+          {previewOpen && !zoomOpen && !compareIds && (
             <aside className="picker-preview">
               <div className="picker-preview-head">
                 <Text strong>大图预览</Text>
@@ -1140,7 +1172,7 @@ export default function PickerStage({
                     onDoubleClick={() => setZoomOpen(true)}
                   >
                     {activeBig ? (
-                      <img src={activeBig} alt={activeFile.name} draggable={false} />
+                      <img key={activeFile.id} src={activeBig} alt={activeFile.name} onError={handleImageError} draggable={false} />
                     ) : activeBigError ? (
                       <div className="picker-image-fallback">大图加载失败</div>
                     ) : (
@@ -1271,6 +1303,8 @@ export default function PickerStage({
               </Text>
             </div>
             <div className="picker-fs-top-actions">
+              {fileTypeOf(activeFile.ext).key === 'raw' && <span>相机内嵌预览</span>}
+              <Button size="small" onClick={() => openOriginal(activeFile.id)}>打开原图</Button>
               <span
                 className="picker-fs-status"
                 style={{ background: STATUS_META[statusOf(activeFile)].color }}
@@ -1302,25 +1336,17 @@ export default function PickerStage({
             <LeftOutlined />
           </button>
 
-          <div className="picker-fs-stage" onDoubleClick={closeFullscreen}>
-            {activeBig ? (
-              <img
-                className="picker-fs-img"
-                src={activeBig}
-                alt={activeFile.name}
-                draggable={false}
-              />
-            ) : activeBigError ? (
-              <Empty
-                image={Empty.PRESENTED_IMAGE_SIMPLE}
-                description="大图加载失败，请检查源文件是否仍在项目目录"
-              />
+          <PhotoViewport key={activeFile.id} file={activeFile} src={activeBig}
+            onClose={closeFullscreen} onError={handleImageError}
+            onCompare={id => startComparison(activeFile.id, id)}
+            fallback={activeBigError ? (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description="无法在选片台显示，请点击「打开原图」使用系统应用查看" />
             ) : (
               <Spin spinning={activeBigPending} tip="正在加载大图…">
                 <span className="picker-fs-placeholder" />
               </Spin>
-            )}
-          </div>
+            )} />
 
           <button
             type="button"
@@ -1334,6 +1360,27 @@ export default function PickerStage({
           </button>
 
           <div className="picker-fs-bottom">
+            <div className="picker-filmstrip">
+              {strip.map(file => (
+                <button key={file.id} type="button" draggable
+                  aria-pressed={file.id === activeFile.id}
+                  title={file.name + ' · 拖到大图上对比'}
+                  onDragStart={event => dragPhoto(event, file.id)}
+                  {...compareDrop(id => startComparison(file.id, id))}
+                  onClick={() => setActiveId(file.id)}>
+                  {thumbs[file.id] ? <img draggable={false} src={thumbs[file.id]} alt={file.name} /> : file.name}
+                </button>
+              ))}
+              <button className="picker-compare-target" type="button" disabled={filtered.length < 2}
+                {...compareDrop(id => startComparison(activeFile.id, id))}
+                onClick={() => {
+                  const next = filtered[activeIndex + 1] ?? filtered[activeIndex - 1]
+                  if (next) startComparison(activeFile.id, next.id)
+                }}
+                title="拖入另一张照片，或点击与相邻照片对比">
+                <SwapOutlined /> 拖入对比
+              </button>
+            </div>
             <div className="picker-fs-exif">
               {activeExif.map((item) => (
                 <span key={item.label} title={`${item.label}：${item.value}`}>
@@ -1394,21 +1441,29 @@ export default function PickerStage({
               </button>
             </div>
             <div className="picker-fs-tip">
-              按 1 / 2 / 3 / 0 标注，← / → 翻页；双击图片也可退出全屏
+              滚轮缩放 · 左键拖动 · 拖入另一张照片对比 · 双击复位或退出
             </div>
           </div>
         </div>
       ), document.body)}
 
       <CompareViewer
-        open={compareIds !== null}
+        open={compareIds !== null && !diffOpen}
         items={compareFiles.map((file) => ({
           id: file.id,
           name: file.name,
+          status: STATUS_META[file.picks?.local?.status ?? statusOf(file)].label,
+          failed: bigErrors[file.id],
           src: bigImages[file.id] ?? ''
         }))}
+        onMark={(id, key) => {
+          const file = compareFiles.find(item => item.id === id)
+          const status = KEY_STATUS[key]
+          if (file && status) void setSingleStatus(file, status, id === activeId ? noteDraft : localNoteOf(file), false)
+        }}
         onClose={() => {
           setCompareIds(null)
+          setDiffPending(false)
           setDiffOpen(false)
         }}
       />

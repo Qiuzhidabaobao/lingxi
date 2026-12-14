@@ -3,7 +3,7 @@
 .cmp-root {
   position: fixed;
   inset: 0;
-  z-index: 2000;
+  z-index: 2050;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -160,6 +160,7 @@
 
 .cmp-image {
   display: block;
+  flex: none;
   transform-origin: center center;
   user-select: none;
   -webkit-user-drag: none;
@@ -200,10 +201,74 @@
   gap: 6px 18px;
   padding: 8px 18px;
   font-size: 11px;
-  color: #6b7280;
+  justify-content: center;
+  color: #a0abba;
   background: rgba(15, 18, 22, 0.96);
   border-top: 1px solid #1b2129;
 }
+
+.cmp-grid.is-split {
+  position: relative;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+.cmp-grid.is-split .cmp-panel { grid-area: 1 / 1; border: 0; border-radius: 0; }
+.cmp-grid.is-split .cmp-panel-head { display: none; }
+.cmp-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 30px;
+  transform: translateX(-50%);
+  display: grid;
+  place-items: center;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+.cmp-divider::before {
+  content: '';
+  position: absolute;
+  inset: 0 14px;
+  background: white;
+  box-shadow: 0 0 5px #0009;
+}
+.cmp-divider span {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 40px;
+  border-radius: 18px;
+  background: #fff;
+  font-size: 18px;
+  color: #141a20;
+}
+.cmp-selection {
+  display: flex;
+  background: #101419;
+  border-top: 1px solid #252b34;
+}
+.cmp-selection button {
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  color: #a8b1bf;
+}
+.cmp-selection button[aria-pressed="true"] { color: #fff; background: #1c252d; }
+.cmp-selected-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cmp-mark { color: #baccdd; flex: none; font-size: 12px; }
+.cmp-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; }
+.cmp-selection [aria-pressed="true"] .cmp-dot { background: #46e487; box-shadow: 0 0 0 3px #46e48722; }
 
 @media (max-width: 960px) {
   .cmp-grid[data-count='3'],

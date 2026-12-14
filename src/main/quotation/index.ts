@@ -2,10 +2,15 @@
 // 2026-12-01 · 0.28.2 隔离报价附件并增加发布前确认。
 import { handleIpc } from '@/util/ipc'
 // 报价单模块 —— 报价单的增删查（持久化到 store）与 Excel 导出。
-import { dialog, BrowserWindow, nativeImage } from 'electron'
+import { dialog, BrowserWindow } from 'electron'
+import { readFile } from 'fs/promises'
+import { renderPhoto } from '@/photo/thumbs'
+import { withImageSource } from '@/files/photoProtocol'
+import { thumbnail } from '@/files/thumbnails'
+import { photoUrl } from '@shared/photoSource'
 import { join, extname, basename, dirname, isAbsolute } from 'path'
 import { constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'fs'
-import { existsSync, readFileSync } from 'fs-extra'
+import { existsSync } from 'fs-extra'
 import { nanoid } from 'nanoid'
 import ExcelJS from 'exceljs'
 import {
@@ -27,7 +32,6 @@ import { isPickedPath } from '@/util/pickedPaths'
 import { confirmExport } from '@/util/exportConfirmation'
 import {
   isDangerousRealFile,
-  isPathInside,
   isProjectRegularFile,
   isUnlinkedPath,
   isRealPathInside,
@@ -219,14 +223,14 @@ function uniqueAttachmentName(fileName: string, used: Set<string>): string {
  * <数据目录>/branding/my-logo.png，不按 settings.myLogoPath 解析任意路径。
  * 符号链接 / 目录联接、越界真实路径、超过 5MB、非 PNG 一律返回 null。
  */
-function getMyLogoDataUrl(): string | null {
+async function getMyLogoDataUrl(): Promise<string | null> {
   const absPath = join(store.getDataDir(), MY_LOGO_RELATIVE_PATH)
   try {
     const stats = lstatSync(absPath)
     if (stats.isSymbolicLink() || !stats.isFile()) return null
     if (!isRealPathInside(store.getDataDir(), absPath)) return null
     if (stats.size > MY_LOGO_MAX_BYTES) return null
-    const buffer = readFileSync(absPath)
+    const buffer = await readFile(absPath)
     if (buffer.length === 0 || buffer.length > MY_LOGO_MAX_BYTES) return null
     if (!buffer.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) return null
     // 上传时已统一转成 PNG，这里直接编码成 data URL 即可
@@ -237,11 +241,11 @@ function getMyLogoDataUrl(): string | null {
 }
 
 /** 第 1 行右上角浮动公司 logo（data URL，支持 png / jpeg / webp 等常见图片格式）。 */
-function addLogo(
+async function addLogo(
   workbook: ExcelJS.Workbook,
   worksheet: ExcelJS.Worksheet,
   logoDataUrl?: string
-): void {
+): Promise<void> {
   if (!logoDataUrl) return
   // 超长 / 非图片 data URL 一律不处理，避免把任意内容交给 ExcelJS 解码
   if (logoDataUrl.length > MAX_LOGO_DATA_URL_LENGTH) return
@@ -258,11 +262,12 @@ function addLogo(
       worksheet.addImage(imageId, position)
       return
     }
-    // 其它图片（webp / bmp / gif 等）：exceljs 不认，先用 nativeImage 转成 PNG
-    const image = nativeImage.createFromDataURL(logoDataUrl)
-    if (image.isEmpty()) return
-    const png = image.toPNG()
-    if (png.length === 0) return
+    const prefix = /^data:image\/(?:webp|bmp|gif);base64,/i.exec(logoDataUrl)
+    if (!prefix) return
+    const source = Buffer.from(logoDataUrl.slice(prefix[0].length), 'base64')
+    const rendered = await renderPhoto({ source, thumbnail: true, metrics: false })
+    if (!rendered.png) return
+    const png = Buffer.from(rendered.png)
     const imageId = workbook.addImage({
       buffer: png as unknown as ExcelImageBuffer,
       extension: 'png'
@@ -275,16 +280,15 @@ function addLogo(
 
 /**
  * 在「缩略图」列（E）浮动放置缩略图。
- * 优先用缩略图缓存 thumbs/<fileId>.png，其次用数据里记录的 thumbnailPath（必须仍在缩略图目录内），
- * 最后用 nativeImage 从源图生成。缩略图属于装饰内容，任何一步失败都静默跳过。
+ * 使用与文件库相同的缓存和离屏解码器。已确认的旧稿必须单独使用其快照。
  */
-function addRowThumbnail(
+async function addRowThumbnail(
   workbook: ExcelJS.Workbook,
   worksheet: ExcelJS.Worksheet,
   quotation: Quotation,
   row: QuotationRow,
   rowNumber: number
-): void {
+): Promise<void> {
   const anchor: ExcelJS.ImagePosition = {
     tl: { col: 4, row: rowNumber - 1 },
     ext: { width: 56, height: 56 }
@@ -301,52 +305,21 @@ function addRowThumbnail(
     const editedSinceApproval = Boolean(approval &&
       (file.mtime !== approval.sourceMtime || file.size !== approval.size))
 
-    // 1) 应用缓存的缩略图：缓存文件名固定为 thumbs/<fileId>.png
-    const thumbsDir = store.getThumbsDir()
-    const cachedPaths = [join(thumbsDir, `${row.fileId}.png`)]
-    if (!cachedPaths.every((p) => isPathInside(thumbsDir, p))) return
-    // 记录里的缩略图路径是相对数据目录的：解析后必须仍在缩略图目录内，避免读到任意文件
-    if (file?.thumbnailPath) {
-      const resolved = store.resolveDataPath(file.thumbnailPath)
-      if (resolved && isPathInside(thumbsDir, resolved)) cachedPaths.push(resolved)
-    }
-    for (const cachedPath of editedSinceApproval ? [] : cachedPaths) {
-      if (!isProjectRegularFile(store.getDataDir(), cachedPath)) continue
-      try {
-        const buffer = readFileSync(cachedPath)
-        if (buffer.length === 0) continue
-        const imageId = workbook.addImage({
-          buffer: buffer as unknown as ExcelImageBuffer,
-          extension: 'png'
-        })
+    if (!editedSinceApproval) {
+      const cached = await thumbnail(file.id, 'cached')
+      if (cached.dataUrl) {
+        const imageId = workbook.addImage({ base64: cached.dataUrl, extension: 'png' })
         worksheet.addImage(imageId, anchor)
         return
-      } catch {
-        // 缓存不可读：继续尝试下一个候选 / 源文件
       }
     }
-
-    // 2) 回落到源文件：仅图片类型，用 nativeImage 生成小图
-    if (!file || !file.relativePath) return
     if (!NATIVE_IMAGE_EXTENSIONS.has(extname(file.relativePath).toLowerCase())) return
-
-    const root = store.getProjectRoot(quotation.projectId)
-    if (!root) return
-    // 源图路径同样走安全解析，禁止直接 join(root, relativePath)
-    const absPath = editedSinceApproval
-      ? approvedSnapshot(file)
-      : resolveProjectFile(root, file.relativePath)
-    if (!absPath || !isUnlinkedPath(absPath, 'file')) return
-
-    const source = nativeImage.createFromPath(absPath)
-    if (source.isEmpty()) return
-    const size = source.getSize()
-    const resized =
-      size.width >= size.height
-        ? source.resize({ width: 112, quality: 'good' })
-        : source.resize({ height: 112, quality: 'good' })
-    const png = (resized.isEmpty() ? source : resized).toPNG()
-    if (png.length === 0) return
+    const decode = (source: string) => renderPhoto({ source, thumbnail: true, metrics: false, width: 112, maxHeight: 112 })
+    const snapshot = editedSinceApproval ? approvedSnapshot(file) : null
+    if (editedSinceApproval && !snapshot) return
+    const rendered = snapshot ? await withImageSource(snapshot, decode) : await decode(photoUrl(file))
+    if (!rendered.png) return
+    const png = Buffer.from(rendered.png)
 
     const imageId = workbook.addImage({
       buffer: png as unknown as ExcelImageBuffer,
@@ -391,7 +364,7 @@ async function writeQuotationXlsx(
   titleCell.alignment = { horizontal: 'center', vertical: 'middle' }
   worksheet.getRow(1).height = 56
   // 报价单没设置 logo 时，自动使用软件级「我的 LOGO」；只影响本次导出，不回写数据库
-  addLogo(workbook, worksheet, header.logoDataUrl || getMyLogoDataUrl() || undefined)
+  await addLogo(workbook, worksheet, header.logoDataUrl || await getMyLogoDataUrl() || undefined)
 
   const rows = Array.isArray(quotation.rows) ? quotation.rows : []
   // 摄影版报价列：套系 / 拍摄时长 / 精修张数 / 服装造型 / 出片量；品牌版保持原布局。
@@ -436,7 +409,7 @@ async function writeQuotationXlsx(
   ]
 
   let totalFen = 0
-  rows.forEach((row, index) => {
+  for (const [index, row] of rows.entries()) {
     const rowNumber = 3 + index
     const dataRow = worksheet.getRow(rowNumber)
     dataRow.height = 60
@@ -508,8 +481,8 @@ async function writeQuotationXlsx(
       cell.border = fullBorder()
       cell.alignment = { vertical: 'middle', wrapText: true }
     }
-    addRowThumbnail(workbook, worksheet, quotation, row, rowNumber)
-  })
+    await addRowThumbnail(workbook, worksheet, quotation, row, rowNumber)
+  }
 
   // 合计行：数据行下一行
   const totalRowNumber = 3 + rows.length

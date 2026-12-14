@@ -22,11 +22,12 @@ import { finalLabelIds, projectIndustry } from '@/industry/roles'
 import { closePropertiesWatch } from '@/properties'
 import { logError, logPerf, logWarn } from '@/util/logger'
 import { hasReservedDeviceName, isPathInside, isUnlinkedPath, isValidFileId, validateProjectRoot } from '@/util/security'
-import { detectColorMode } from '@/ai'
+import { runMedia } from '@/media/process'
 import { toPosix } from '@/util/paths'
 import { EXPORT_MARKER_NAME } from '@/export'
-import { removeThumbCache } from '@/files'
+import { removeThumbCache } from '@/files/thumbnails'
 import { analyzeProject } from '@/photo'
+import { createClassifier, currentMode, isCategoryMode, planCategories } from './classification'
 import { rebuildSessions } from '@/photo/sessions'
 
 // ---------- 结果包装 ----------
@@ -360,7 +361,10 @@ export function registerProjectsIpc(): void {
     }
   })
 
+  const scanning = new Set<string>()
   handleIpc(CH.projectScan, async (e, args: { id: string }) => {
+    if (scanning.has(args?.id)) return fail('当前项目正在扫描，请稍后重试')
+    scanning.add(args?.id)
     const startedAt = Date.now()
     try {
       const id = args?.id
@@ -391,37 +395,8 @@ export function registerProjectsIpc(): void {
       // 距上次让出事件循环后已处理的文件数
       let sinceYield = 0
 
-      // 惰性分类缓存：分类名 → 分类 id（预填已存在的根级分类，避免重名重复创建）
-      const autoCategoryIds = new Map<string, string>()
-      for (const c of store.data.categories) {
-        if (c.projectId === id && c.parentId === null) autoCategoryIds.set(c.name, c.id)
-      }
-
-      /** 取某根级分类 id（仅用于一级文件夹自动分类）；不存在则创建并缓存。 */
-      const ensureRootCategory = (name: string, order: number): string => {
-        const cached = autoCategoryIds.get(name)
-        if (cached) return cached
-        const cat: Category = {
-          id: nanoid(),
-          projectId: id,
-          name,
-          parentId: null,
-          order,
-          kind: 'system'
-        }
-        store.data.categories.push(cat)
-        autoCategoryIds.set(name, cat.id)
-        return cat.id
-      }
-
-      /** 取相对路径的第一段目录名；文件在项目根目录时返回空串。 */
-      const firstLevelFolder = (rel: string): string => {
-        const idx = rel.indexOf('/')
-        return idx > 0 ? rel.slice(0, idx) : ''
-      }
-
-      /** 文件夹 → 自动分类 id。 */
-      const categoryIdForFolder = (folder: string): string => ensureRootCategory(folder, 0)
+      const mode = currentMode(p)
+      const classify = createClassifier(id, mode, store.data.categories)
 
       /**
        * 按时间节流推送进度：距上次推送不足 SCAN_PROGRESS_PUSH_MS 且非强制时跳过，
@@ -444,6 +419,7 @@ export function registerProjectsIpc(): void {
         lastPushAt = now
       }
 
+      const invalidated: string[] = []
       /** 处理单个文件：异步 stat 后按 relativePath 做 O(1) upsert。 */
       const handleFile = async (full: string): Promise<void> => {
         const rel = toPosix(relative(rootPath, full))
@@ -464,16 +440,20 @@ export function registerProjectsIpc(): void {
         const name = basename(full)
         const ext = extname(name).toLowerCase()
         // 扫描时顺带探测 CMYK / RGB（PDF 会解析内容流），让文件列表不用打开详情就能显示标签
-        const colorMode = COLOR_MODE_EXTS.has(ext) ? await detectColorMode(full) : undefined
-        // 文件所在的第一层文件夹；根目录下的文件为空串
-        const folder = firstLevelFolder(rel)
+        const colorMode = COLOR_MODE_EXTS.has(ext) ? await runMedia('color', full).catch(() => undefined) : undefined
         const prev = byRel.get(rel)
         let record: ProjectFile
         if (prev) {
           // 内容变化（mtime 变了）时清掉旧缩略图，避免磁盘缓存一直显示旧图
           if (prev.mtime !== st.mtimeMs || prev.size !== st.size) {
-            removeThumbCache(prev.id)
+            invalidated.push(prev.id)
             prev.thumbnailPath = undefined
+            prev.thumbnailMtime = undefined
+            prev.digest = undefined
+            prev.digestMtime = undefined
+            prev.exifMtime = undefined
+            prev.phash = undefined
+            prev.scores = undefined
           }
           // 保留 id / labelIds / currentVersionId / versionCount / thumbnailPath
           prev.projectId = id
@@ -486,21 +466,6 @@ export function registerProjectsIpc(): void {
           prev.offline = false
           if (colorMode && colorMode !== 'UNKNOWN') prev.colorMode = colorMode
           prev.isFinal = prev.labelIds.some((labelId) => finalIds.has(labelId))
-          // 用户手动设置过分类（含主动选择「不分类」）时完全保留，重新扫描不得覆盖。
-          // 其余情况：已有分类里含自定义分类则保留并补写手动标记，否则按一级文件夹重算。
-          if (prev.categoryManual !== true) {
-            const currentIds = Array.isArray(prev.categoryIds) ? prev.categoryIds : []
-            const hasCustom = currentIds.some(
-              (cid) => store.data.categories.find((c) => c.id === cid)?.kind === 'custom'
-            )
-            if (hasCustom) {
-              // 用户手动创建的分类：保留原分类，兼容旧数据补写手动标记
-              prev.categoryManual = true
-            } else {
-              // 没有分类 / 只有文件夹自动分类：按当前一级文件夹重算（根目录文件不分类）
-              prev.categoryIds = folder ? [categoryIdForFolder(folder)] : []
-            }
-          }
           record = prev
         } else {
           record = {
@@ -509,7 +474,7 @@ export function registerProjectsIpc(): void {
             name,
             relativePath: rel,
             ext,
-            categoryIds: folder ? [categoryIdForFolder(folder)] : [],
+            categoryIds: [],
             labelIds: [],
             currentVersionId: null,
             versionCount: 0,
@@ -522,6 +487,13 @@ export function registerProjectsIpc(): void {
           byRel.set(rel, record)
         }
 
+        const targets = classify(record)
+        if (targets) {
+          record.categoryIds = targets.map(c => c.id)
+          record.categoryManual = false
+        } else if (mode !== 'manual') {
+          record.categoryManual = true
+        }
         pending.push(record)
         scanned += 1
         sinceYield += 1
@@ -579,6 +551,7 @@ export function registerProjectsIpc(): void {
 
       await walk(rootPath)
       // 扫描结束强制 flush 剩余的节流进度
+      await removeThumbCache(invalidated)
       pushProgress(true)
 
       // 扫描不完整（有目录 / 文件读取失败）时，绝不能把未扫到的记录当 stale 删除：
@@ -640,11 +613,9 @@ export function registerProjectsIpc(): void {
       if (resolveIndustry(p.industry) === 'photo') {
         try {
           rebuildSessions(id)
-          void analyzeProject(id)
-            .then(() => {
-              rebuildSessions(id)
-              store.save()
-            })
+          void analyzeProject(id, undefined, false, (progress) => {
+            if (!e.sender.isDestroyed()) e.sender.send(EVT.photoProgress, progress)
+          })
             .catch((err: unknown) => logWarn('摄影元数据后台解析失败', { projectId: id, error: msg(err) }))
         } catch (err) {
           logWarn('摄影场次归组失败', { projectId: id, error: msg(err) })
@@ -661,6 +632,8 @@ export function registerProjectsIpc(): void {
     } catch (err) {
       logError('扫描项目失败', { projectId: args?.id, error: msg(err) })
       return fail(`扫描项目失败：${msg(err)}`)
+    } finally {
+      scanning.delete(args?.id)
     }
   })
 
@@ -674,6 +647,18 @@ export function registerProjectsIpc(): void {
   })
 
   // ---------------- 分类 ----------------
+  handleIpc(CH.categoryPlan, async (_e, args: { projectId: string; mode?: unknown; apply?: boolean }) => {
+    const project = store.data.projects.find(p => p.id === args?.projectId)
+    if (!project) return fail('项目不存在')
+    if (scanning.has(project.id)) return fail('项目正在扫描，请在扫描结束后设置分类')
+    const apply = args.apply === true
+    const mode = !apply && args.mode === undefined ? currentMode(project) : args.mode
+    if (!isCategoryMode(mode)) return fail('分类方案无效')
+    const plan = planCategories(project, store.data.categories, store.data.files, mode, apply)
+    if (apply) store.save()
+    return ok(plan)
+  })
+
   handleIpc(CH.categoryList, async (_e, args: { projectId: string }) => {
     try {
       const list = store.data.categories

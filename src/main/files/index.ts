@@ -1,19 +1,17 @@
 // 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
 import { handleIpc } from '@/util/ipc'
-import { BrowserWindow, dialog, nativeImage, shell } from 'electron'
+import { BrowserWindow, dialog, shell } from 'electron'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path'
 import { constants, copyFileSync } from 'fs'
+import { registerThumbnailIpc, removeThumbCache } from './thumbnails'
 import { nanoid } from 'nanoid'
 import {
   copySync,
   ensureDirSync,
   existsSync,
-  readFileSync,
-  readdirSync,
   removeSync,
   renameSync,
-  statSync,
-  writeFileSync
+  statSync
 } from 'fs-extra'
 import { CH } from '@shared/types'
 import { ADOBE_DESIGN_EXTENSIONS } from '@shared/designDocuments'
@@ -22,8 +20,7 @@ import type {
   FileDeleteBlocked,
   FileVersion,
   IpcResult,
-  ProjectFile,
-  ThumbResult
+  ProjectFile
 } from '@shared/types'
 import { store } from '@/store'
 import { hasRoleLabel, projectIndustry, roleLabelId } from '@/industry/roles'
@@ -31,7 +28,7 @@ import { toPosix } from '@/util/paths'
 import {
   hasReservedDeviceName,
   isDangerousRealFile,
-  isPathInside,
+  regularImagePath,
   isProjectRegularFile,
   isRealPathInside,
   isUnlinkedPath,
@@ -40,7 +37,7 @@ import {
   validateOutputDir
 } from '@/util/security'
 import { sha256File } from '@/util/fileDigest'
-import { encodeJpeg } from '@/media/encode'
+import { photoMime, photoUrl } from '@shared/photoSource'
 import { lookupFileLinkUsage, registerAiLinkIpc } from '@/ai/links'
 import { collapsePhotoPairs } from '@/photo/pairs'
 import { approvedSnapshot, hasFinalLabel, versionSnapshotPath } from './approvedVersion'
@@ -51,21 +48,11 @@ const BRANCH_LABEL_NAME = '分支稿'
 /** 生成不重名文件名的最大尝试次数，防御异常情况下死循环。 */
 const COPY_NAME_MAX_ATTEMPTS = 10000
 
-/** 主进程可直接用 nativeImage 缩放的图片扩展名（PSD / PDF / TIFF 等交给渲染端处理）。 */
-const NATIVE_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.ico', '.webp'])
-/** 主进程缩略图的目标宽度（nativeImage 保持宽高比）。 */
-const IMAGE_THUMB_WIDTH = 400
-
 /** 归一化扩展名：去空白、转小写、补前导点。 */
 function normalizeExt(ext: string): string {
   const lower = (ext || '').trim().toLowerCase()
   if (!lower) return ''
   return lower.startsWith('.') ? lower : `.${lower}`
-}
-
-/** 主进程不支持的格式统一回 unsupported，交给渲染端自行栅格化。 */
-function unsupported(): { ok: true; data: ThumbResult } {
-  return { ok: true, data: { unsupported: true } }
 }
 
 /** 根据 labelIds 重算 isFinal（是否含当前项目行业 final 角色的标注）。 */
@@ -188,22 +175,6 @@ function hasPathConflict(projectId: string, relPath: string, excludeId: string):
   return store.data.files.some(
     (f) => f.id !== excludeId && f.projectId === projectId && toPosix(f.relativePath) === target
   )
-}
-
-/** 删除某文件的缩略图缓存（原图缩略图 + 各尺寸小图）。 */
-export function removeThumbCache(fileId: string): void {
-  if (!isValidFileId(fileId)) return
-  try {
-    const dir = store.getThumbsDir()
-    if (!existsSync(dir)) return
-    for (const name of readdirSync(dir)) {
-      if (name === `${fileId}.png` || name.startsWith(`${fileId}@`)) {
-        removeSync(join(dir, name))
-      }
-    }
-  } catch {
-    /* 缩略图只是缓存：删除失败忽略 */
-  }
 }
 
 /** 删除某文件的版本快照目录。 */
@@ -477,7 +448,7 @@ export function registerFilesIpc(): void {
         file.mtime = st.mtimeMs
         file.size = st.size
         if (file.approvedVersion?.versionId === version.id) file.approvedVersion.sourceMtime = st.mtimeMs
-        removeThumbCache(file.id)
+        await removeThumbCache([file.id])
         file.thumbnailPath = undefined
         file.currentVersionId = version.id
         file.offline = false
@@ -628,7 +599,7 @@ export function registerFilesIpc(): void {
           // 一个文件可属于多个分类：复制体完整继承源文件的分类数组
           categoryIds: [...file.categoryIds],
           // 手动分类随复制体保留；自动分类的新副本仍可被扫描按规则重算
-          categoryManual: file.categoryManual === true ? true : undefined,
+          categoryManual: file.categoryManual,
           labelIds,
           owners: file.owners ? [...file.owners] : undefined,
           versionCount: 0,
@@ -837,7 +808,7 @@ export function registerFilesIpc(): void {
         }
 
         removeVersionSnapshots(file.id)
-        removeThumbCache(file.id)
+        await removeThumbCache([file.id])
         store.data.files = store.data.files.filter((f) => f.id !== file.id)
         store.data.versions = store.data.versions.filter((v) => v.fileId !== file.id)
         store.data.groups = store.data.groups.map((g) =>
@@ -853,37 +824,9 @@ export function registerFilesIpc(): void {
     }
   )
 
-  // 读取已落盘的缩略图：优先 file.thumbnailPath，其次约定命名 thumbs/<id>.png。
-  // 两者都没有则返回空 dataUrl，让渲染端决定是否现渲染。
-  handleIpc(CH.fileThumbDataUrl, async (_e, args: { id: string }) => {
-    try {
-      const file = store.data.files.find((f) => f.id === args.id)
-      if (!file) return fail('文件不存在')
-      // 缩略图按源文件 mtime 失效：扫描后文件被改动过就忽略旧缓存（绝不返回旧图），
-      // 由渲染端 / 下次 photo:analyze 重新生成；旧数据没有 thumbnailMtime 时按未标记处理。
-      if (file.thumbnailMtime !== undefined && file.thumbnailMtime !== file.mtime) {
-        return { ok: true, data: { dataUrl: '' } }
-      }
-      const thumbsDir = store.getThumbsDir()
-      const candidates: string[] = []
-      // 索引里存的是相对数据目录的路径，读取前先解析；旧数据（绝对路径）也兼容
-      if (file.thumbnailPath) candidates.push(store.resolveDataPath(file.thumbnailPath))
-      candidates.push(join(thumbsDir, `${args.id}.png`))
-      for (const p of candidates) {
-        // 只认 thumbs 目录内的文件：越界（被篡改 / 手工编辑过 db）直接跳过
-        if (!isPathInside(thumbsDir, p)) continue
-        if (!existsSync(p)) continue
-        const buf = readFileSync(p)
-        return { ok: true, data: { dataUrl: `data:image/png;base64,${buf.toString('base64')}` } }
-      }
-      return { ok: true, data: { dataUrl: '' } }
-    } catch (e) {
-      return catchError(e, '读取缩略图失败')
-    }
-  })
+  registerThumbnailIpc()
 
-  // 选片台全屏预览：按长边 2000 转成 JPEG（canvas 重绘，天然剥离 EXIF/GPS）。
-  // 不写缓存：单张按需生成，避免为整项目预生成大图占用数据目录。
+  // 选片台按 id 取得本机原图地址，仅在实际显示时读取。
   handleIpc(CH.filePreview, async (_e, args: { id?: string }) => {
     try {
       const fileId = typeof args?.id === 'string' ? args.id : ''
@@ -893,217 +836,14 @@ export function registerFilesIpc(): void {
       if (file.offline) return fail('文件当前离线，无法预览')
       const root = rootOf(file)
       if (!root) return fail('项目目录不存在')
-      const abs = absOf(root, file)
-      if (!existsSync(abs)) return fail('源文件不存在')
-      if (!isProjectRegularFile(root, abs)) return fail('源文件不是项目内的普通文件')
-      const image = await encodeJpeg({ srcPath: abs, longEdge: 2000, quality: 80 })
-      return {
-        ok: true as const,
-        data: {
-          dataUrl: `data:image/jpeg;base64,${image.buffer.toString('base64')}`,
-          width: image.width,
-          height: image.height
-        }
-      }
+      const abs = await regularImagePath(root, file.relativePath)
+      if (!abs) return fail('源文件不存在或不在项目目录内')
+      if (!photoMime(extname(abs))) return fail('不支持的图片格式')
+      return { ok: true as const, data: { url: photoUrl(file) } }
     } catch (e) {
       return catchError(e, '生成预览图失败')
     }
   })
-
-  // 主进程缩略图：直接用 nativeImage 读原图并缩放，只把很小的 PNG dataUrl 传给渲染进程，
-  // 避免整张原图（可能几十 MB）跨 IPC 传输后在渲染进程里再解码。
-  // 快速路径：缩略图已落盘时直接读 PNG，跳过原图解码 + 缩放。
-  handleIpc(CH.imageThumb, async (_e, args: { id: string }) => {
-    try {
-      const fileId = typeof args?.id === 'string' ? args.id : ''
-      // id 参与缓存文件名：先过白名单，避免 ../../x 之类的路径穿越
-      if (!isValidFileId(fileId)) return unsupported()
-      const file = store.data.files.find((f) => f.id === fileId)
-      if (!file) return unsupported()
-      const ext = normalizeExt(file.ext || extname(file.relativePath))
-      if (!NATIVE_IMAGE_EXTENSIONS.has(ext)) return unsupported()
-
-      const cachedPath = join(store.getThumbsDir(), `${fileId}.png`)
-      // 缓存按源文件 mtime 失效：文件被改动过时忽略旧 PNG，从原图重新生成并覆盖，
-      // 避免文件库 / 选片台继续显示旧图；旧数据没有 thumbnailMtime 时保持兼容。
-      const thumbStale =
-        file.thumbnailMtime !== undefined && file.thumbnailMtime !== file.mtime
-      if (!thumbStale && existsSync(cachedPath)) {
-        try {
-          const buf = readFileSync(cachedPath)
-          if (buf.length > 0) {
-            return { ok: true, data: { dataUrl: `data:image/png;base64,${buf.toString('base64')}` } }
-          }
-        } catch {
-          // 缓存读失败：回落到解码原图重新生成
-        }
-      }
-
-      const root = store.getProjectRoot(file.projectId)
-      if (!root) return unsupported()
-      const absPath = absOf(root, file)
-      if (!existsSync(absPath)) return unsupported()
-
-      const img = nativeImage.createFromPath(absPath)
-      if (img.isEmpty()) return unsupported()
-      // resize 只给 width，Electron 自动按宽高比缩放
-      const resized = img.resize({ width: IMAGE_THUMB_WIDTH, quality: 'good' })
-      if (resized.isEmpty()) return unsupported()
-      const size = resized.getSize()
-      if (size.width <= 0 || size.height <= 0) return unsupported()
-      const png = resized.toPNG()
-
-      // 缩略图落盘缓存失败不影响本次返回（磁盘满 / 权限问题等）
-      try {
-        const thumbsDir = store.getThumbsDir()
-        ensureDirSync(thumbsDir)
-        writeFileSync(cachedPath, png)
-        // 主图已按新 mtime 重建：旧 @size 小图同样失效，先删掉，
-        // 避免报价单等入口继续命中上一版的小图缓存。
-        if (thumbStale) {
-          try {
-            for (const name of readdirSync(thumbsDir)) {
-              if (!name.startsWith(`${fileId}@`) || !name.toLowerCase().endsWith('.png')) continue
-              try {
-                removeSync(join(thumbsDir, name))
-              } catch {
-                // 单个小图删不掉忽略
-              }
-            }
-          } catch {
-            // 目录读取失败忽略：旧小图最多在下次重建时被覆盖
-          }
-        }
-        // 索引里存相对数据目录的路径：重启 / 迁移数据目录后仍能命中缓存。
-        // save() 是防抖落盘，这里只是标记脏数据，不会让每张缩略图都同步写 db.json。
-        file.thumbnailPath = store.toDataRelative(cachedPath)
-        // 记录缩略图对应的源文件 mtime：下次读取 / 扫描据此判断缓存是否过期。
-        file.thumbnailMtime = file.mtime
-        store.save()
-      } catch {
-        // 忽略缓存写入失败
-      }
-
-      return {
-        ok: true,
-        data: {
-          dataUrl: `data:image/png;base64,${png.toString('base64')}`,
-          width: size.width,
-          height: size.height
-        }
-      }
-    } catch {
-      // 任何失败都回 unsupported，让渲染端回落到 readBytes + 栅格化
-      return unsupported()
-    }
-  })
-
-  // 小尺寸缩略图：供报价单等「一屏几十张图」的密集列表使用。
-  // 直接把 PNG 缩到 120px 宽再传 dataUrl（通常只有几 KB），避免渲染端一次拉几十 MB 的 400px 图。
-  // 结果按尺寸落盘缓存（thumbs/<id>@<size>.png），同一文件重复打开时直接读盘。
-  // 契约：任何异常 / 文件不存在都返回空 dataUrl，绝不抛错。
-  handleIpc(
-    CH.fileThumbSmall,
-    async (
-      _e,
-      args: { id: string; size?: number }
-    ): Promise<{ ok: true; data: { dataUrl: string } }> => {
-      try {
-        const fileId = typeof args?.id === 'string' ? args.id : ''
-        // id 直接参与缩略图缓存文件名：先过白名单并确认文件记录存在，否则一律空结果
-        if (!isValidFileId(fileId)) return { ok: true, data: { dataUrl: '' } }
-        const file = store.data.files.find((f) => f.id === fileId)
-        if (!file) return { ok: true, data: { dataUrl: '' } }
-
-        const requested = args?.size
-        const size =
-          typeof requested === 'number' && Number.isFinite(requested)
-            ? Math.min(400, Math.max(32, Math.round(requested)))
-            : 120
-        const thumbsDir = store.getThumbsDir()
-        const toDataUrl = (buf: Buffer): string =>
-          `data:image/png;base64,${buf.toString('base64')}`
-
-        // 小图路径必须位于 thumbs 目录内，越界直接当没有缓存
-        const smallPath = join(thumbsDir, `${fileId}@${size}.png`)
-        if (!isPathInside(thumbsDir, smallPath)) return { ok: true, data: { dataUrl: '' } }
-
-        // 缓存按源文件 mtime 失效：文件被改动过时连 @size 小图 / 400px 主图一起忽略，
-        // 从原图重新生成并覆盖小图缓存（RAW / HEIC 等非 native 格式交由 photo 分析重建）。
-        const thumbStale =
-          file.thumbnailMtime !== undefined && file.thumbnailMtime !== file.mtime
-
-        // 1) 小图磁盘缓存：命中直接返回，跳过解码与缩放
-        if (!thumbStale && existsSync(smallPath)) {
-          try {
-            const buf = readFileSync(smallPath)
-            if (buf.length > 0) return { ok: true, data: { dataUrl: toDataUrl(buf) } }
-          } catch {
-            // 小图缓存读失败：继续走下面的常规路径
-          }
-        }
-
-        // 2) 已有缓存 thumbs/<id>.png（通常是 400px 宽）：能直接用就直接用
-        let png: Buffer | null = null
-        const cachedPath = join(thumbsDir, `${fileId}.png`)
-        if (!thumbStale && existsSync(cachedPath)) {
-          try {
-            const buf = readFileSync(cachedPath)
-            const img = buf.length > 0 ? nativeImage.createFromBuffer(buf) : null
-            if (img && !img.isEmpty()) {
-              const sizeInfo = img.getSize()
-              if (sizeInfo.width > 0 && sizeInfo.width <= size) {
-                // 原图已经足够小：不缩放、不落盘小图，直接把缓存 PNG 发回去
-                return { ok: true, data: { dataUrl: toDataUrl(buf) } }
-              }
-              const resized = img.resize({ width: size, quality: 'good' })
-              if (!resized.isEmpty()) png = resized.toPNG()
-            }
-          } catch {
-            // 缓存解码失败：回落到源文件
-          }
-        }
-
-        // 3) 没有可用缓存（或缓存已过期）：图片类型从项目根目录读源图
-        if (!png) {
-          const ext = normalizeExt(file.ext || extname(file.relativePath))
-          if (!NATIVE_IMAGE_EXTENSIONS.has(ext)) return { ok: true, data: { dataUrl: '' } }
-          const root = store.getProjectRoot(file.projectId)
-          if (!root) return { ok: true, data: { dataUrl: '' } }
-          const absPath = absOf(root, file)
-          if (!existsSync(absPath)) return { ok: true, data: { dataUrl: '' } }
-
-          const img = nativeImage.createFromPath(absPath)
-          if (img.isEmpty()) return { ok: true, data: { dataUrl: '' } }
-          const sizeInfo = img.getSize()
-          if (sizeInfo.width <= 0 || sizeInfo.height <= 0) {
-            return { ok: true, data: { dataUrl: '' } }
-          }
-          if (sizeInfo.width <= size) {
-            // 源图本身不宽于目标尺寸：直接用原 PNG，不做缩放、不落盘小图
-            const sourcePng = img.toPNG()
-            if (sourcePng.length === 0) return { ok: true, data: { dataUrl: '' } }
-            return { ok: true, data: { dataUrl: toDataUrl(sourcePng) } }
-          }
-          const resized = img.resize({ width: size, quality: 'good' })
-          png = (resized.isEmpty() ? img : resized).toPNG()
-        }
-
-        if (!png || png.length === 0) return { ok: true, data: { dataUrl: '' } }
-
-        // 小图落盘缓存失败不影响本次返回（磁盘满 / 权限问题等）
-        try {
-          ensureDirSync(thumbsDir)
-          writeFileSync(smallPath, png)
-        } catch {
-          // 忽略缓存写入失败
-        }
-        return { ok: true, data: { dataUrl: toDataUrl(png) } }
-      } catch {
-        return { ok: true, data: { dataUrl: '' } }
-      }
-    }
-  )
 
   // 读取项目的目录索引（扫描时记录了含空文件夹在内的全部子目录）。
   handleIpc(CH.fileDirs, async (_e, args: { projectId: string }) => {

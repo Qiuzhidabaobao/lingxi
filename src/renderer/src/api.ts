@@ -8,6 +8,8 @@ import {
   type Project,
   type ProjectStats,
   type Category,
+  type CategoryMode,
+  type CategoryPlan,
   type Label,
   type ProjectFile,
   type FileVersion,
@@ -100,6 +102,8 @@ export const api = {
     scan: (id: string): Promise<IpcResult<ProjectStats>> => invoke(CH.projectScan, { id })
   },
   categories: {
+    plan: (projectId: string, mode?: CategoryMode, apply = false): Promise<IpcResult<CategoryPlan>> =>
+      invoke(CH.categoryPlan, { projectId, mode, apply }),
     list: (projectId: string): Promise<IpcResult<Category[]>> =>
       invoke(CH.categoryList, { projectId }),
     create: (input: {
@@ -210,7 +214,7 @@ export const api = {
     /** 小尺寸缩略图（默认 120px 宽）：供报价单等密集图片列表使用，dataUrl 很小。 */
     thumbSmall: (id: string, size?: number): Promise<IpcResult<{ dataUrl: string }>> =>
       invoke(CH.fileThumbSmall, { id, size }),
-    /** 选片台全屏预览：长边 2000 的 JPEG，支持 RAW 内嵌预览并剥离 EXIF。 */
+    /** 选片台直接读取原图。RAW 原样读取内嵌预览。 */
     preview: (id: string): Promise<IpcResult<PhotoPreviewResult>> =>
       invoke(CH.filePreview, { id }),
     /** 用 PS / LR / 系统默认程序打开 RAW；JPG 会自动找同目录同名 RAW。 */
@@ -221,6 +225,8 @@ export const api = {
     /** 修改单张照片的拍摄场次；sessionId=null 表示取消归组。 */
     setSession: (id: string, sessionId: string | null): Promise<IpcResult<ProjectFile>> =>
       invoke(CH.fileSetSession, { id, sessionId }),
+    designThumb: (id: string, checkOnly = false): Promise<IpcResult<import('@shared/types').DesignThumb>> =>
+      invoke(CH.designThumb, { id, checkOnly }),
     imageThumb: (id: string): Promise<IpcResult<ThumbResult>> => invoke(CH.imageThumb, { id })
   },
   ai: {

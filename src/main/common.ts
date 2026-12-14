@@ -1,8 +1,10 @@
 // 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
 import { handleIpc } from '@/util/ipc'
-import { dialog, BrowserWindow, app, shell, nativeImage } from 'electron'
+import { dialog, BrowserWindow, app, shell } from 'electron'
+import { renderPhoto } from '@/photo/thumbs'
+import { withImageSource } from '@/files/photoProtocol'
 import { dirname, join, resolve } from 'path'
-import { lstatSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs'
+import { lstatSync, promises as fs } from 'fs'
 import { ensureDirSync, removeSync } from 'fs-extra'
 import { CH, type AppAboutInfo, type IpcResult } from '@shared/types'
 import { APP_COPYRIGHT, APP_LICENSE, APP_NAME, APP_REPO_URL } from '@shared/about'
@@ -43,12 +45,12 @@ function resolvedMyLogoPath(): string | null {
 }
 
 /** 读取固定位置的「我的 LOGO」：仅接受 ≤5MB 的真实 PNG，异常一律按未设置处理。 */
-function readMyLogoBuffer(): Buffer | null {
+async function readMyLogoBuffer(): Promise<Buffer | null> {
   const abs = resolvedMyLogoPath()
   if (!abs) return null
   try {
-    if (statSync(abs).size > MY_LOGO_MAX_BYTES) return null
-    const buffer = readFileSync(abs)
+    if ((await fs.stat(abs)).size > MY_LOGO_MAX_BYTES) return null
+    const buffer = await fs.readFile(abs)
     if (buffer.length === 0 || buffer.length > MY_LOGO_MAX_BYTES) return null
     if (!buffer.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) return null
     return buffer
@@ -162,7 +164,7 @@ export function registerCommonIpc(): void {
     CH.appGetMyLogo,
     async (): Promise<IpcResult<{ dataUrl: string } | null>> => {
       try {
-        const buffer = readMyLogoBuffer()
+        const buffer = await readMyLogoBuffer()
         if (!buffer) return { ok: true, data: null }
         return {
           ok: true,
@@ -188,17 +190,16 @@ export function registerCommonIpc(): void {
         if (r.canceled || !r.filePaths[0]) return { ok: true, data: null }
 
         const sourcePath = r.filePaths[0]
-        const stats = statSync(sourcePath)
+        const stats = await fs.stat(sourcePath)
         if (!stats.isFile()) return { ok: false, error: '请选择图片文件' }
         if (stats.size > MY_LOGO_MAX_BYTES) return { ok: false, error: '图片不能超过 5MB' }
 
         // 统一转成 PNG：兼容 jpg / webp，同时保证后续导出能直接按 png 写入
-        const image = nativeImage.createFromPath(sourcePath)
-        if (image.isEmpty()) {
-          return { ok: false, error: '无法识别该图片，请选择有效的 PNG / JPG / WEBP 文件' }
-        }
-        const png = image.toPNG()
-        if (png.length === 0) return { ok: false, error: '图片转换失败，请更换图片重试' }
+        const { png: bytes } = await withImageSource(sourcePath, source =>
+          renderPhoto({ source, thumbnail: true, metrics: false, width: Number.MAX_SAFE_INTEGER, maxHeight: Number.MAX_SAFE_INTEGER }))
+        if (!bytes?.length) return { ok: false, error: '无法识别该图片，请选择有效的 PNG / JPG / WEBP 文件' }
+        if (bytes.length > MY_LOGO_MAX_BYTES) return { ok: false, error: '转换 PNG 后超过 5MB，请选择较小的图片' }
+        const png = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 
         const target = myLogoAbsPath()
         ensureDirSync(dirname(target))
@@ -206,8 +207,8 @@ export function registerCommonIpc(): void {
         // 临时名带 pid + 时间戳且用 wx 独占创建，防止被预置符号链接 / 同名文件干扰
         const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
         try {
-          writeFileSync(tmp, png, { flag: 'wx' })
-          renameSync(tmp, target)
+          await fs.writeFile(tmp, png, { flag: 'wx' })
+          await fs.rename(tmp, target)
         } catch (err) {
           try {
             removeSync(tmp)

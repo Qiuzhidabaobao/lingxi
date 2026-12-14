@@ -2,7 +2,7 @@
 import { useMemo } from 'react'
 import { Button, Card, Input, Segmented, Select, Space, Typography } from 'antd'
 import { ClearOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons'
-import type { PhotoSession, PickStatus, ProjectFile } from '@shared/types'
+import type { Category, PhotoSession, PickStatus, ProjectFile } from '@shared/types'
 import { cameraLabelOf } from './PhotoGrid'
 
 const { Text } = Typography
@@ -17,6 +17,7 @@ export type QuickFilter = 'all' | 'lowSharpness' | 'overexposed' | 'underexposed
 
 /** 「图片」页的全部筛选条件；项目切换时 Reset 回 DEFAULT_PHOTO_FILTERS。 */
 export interface PhotoFilterState {
+  categoryId: string
   sessionId: string
   status: StatusFilter
   search: string
@@ -27,6 +28,7 @@ export interface PhotoFilterState {
 }
 
 export const DEFAULT_PHOTO_FILTERS: PhotoFilterState = {
+  categoryId: ALL_VALUE,
   sessionId: ALL_VALUE,
   status: 'all',
   search: '',
@@ -106,6 +108,7 @@ function buildCountOptions(
 export interface PhotoFilterBarProps {
   /** 项目全部照片：用于统计机身 / 镜头 / 焦段选项与计数。 */
   files: ProjectFile[]
+  categories: Category[]
   sessions: PhotoSession[]
   filters: PhotoFilterState
   /** 筛选后的照片数。 */
@@ -118,6 +121,7 @@ export interface PhotoFilterBarProps {
 
 export default function PhotoFilterBar({
   files,
+  categories,
   sessions,
   filters,
   matchedCount,
@@ -126,6 +130,20 @@ export default function PhotoFilterBar({
   onReset,
   onRefresh
 }: PhotoFilterBarProps): JSX.Element {
+  const categoryOptions = useMemo(() => {
+    const names = new Map(categories.map(c => [c.id, c.name]))
+    const counts = new Map<string, number>()
+    for (const file of files) {
+      for (const id of new Set([...file.categoryIds, ...(file.companionCategoryIds ?? [])])) {
+        counts.set(id, (counts.get(id) ?? 0) + 1)
+      }
+    }
+    return [
+      { value: ALL_VALUE, label: '全部分类' },
+      ...Array.from(counts, ([value, count]) => ({ value, label: `${names.get(value) ?? '未命名'}（${count}）` }))
+    ]
+  }, [files, categories])
+
   const sessionOptions = useMemo<SelectOption[]>(() => {
     const counts = new Map<string, number>()
     for (const file of files) {
@@ -168,6 +186,7 @@ export default function PhotoFilterBar({
   }, [files])
 
   const dirty =
+    filters.categoryId !== ALL_VALUE ||
     filters.sessionId !== ALL_VALUE ||
     filters.status !== 'all' ||
     filters.search.trim() !== '' ||
@@ -180,6 +199,15 @@ export default function PhotoFilterBar({
     <Card size="small" className="photo-filter-bar" styles={{ body: { padding: 12 } }}>
       <div className="photo-filter-row">
         <Space wrap size={8} className="photo-filter-group">
+          <Select<string>
+            className="photo-select"
+            aria-label="按分类筛选"
+            value={filters.categoryId}
+            options={categoryOptions}
+            onChange={categoryId => onChange({ categoryId })}
+            showSearch
+            optionFilterProp="label"
+          />
           <Select<string>
             className="photo-select-session"
             value={filters.sessionId}

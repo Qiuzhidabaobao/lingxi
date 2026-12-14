@@ -73,7 +73,7 @@ test('项目包往返：导出后导入为新项目，文件与五类数据完�
     id: 'cat-old', projectId: 'p-old', name: '设计', parentId: null, order: 0, kind: 'system'
   }
   app.store.data.projects = [
-    { id: 'p-old', name: '往返测试', rootPath: projectRoot, createdAt: now, updatedAt: now, industry: 'brand' }
+    { id: 'p-old', name: '往返测试', rootPath: projectRoot, createdAt: now, updatedAt: now, industry: 'brand', categoryMode: 'mixed' }
   ]
   app.store.data.categories = [category]
   app.store.data.files = [
@@ -214,6 +214,7 @@ test('项目包往返：导出后导入为新项目，文件与五类数据完�
   assert.ok(newProject)
   assert.equal(newProject.name, '往返测试')
   assert.equal(newProject.industry, 'brand')
+  assert.equal(newProject.categoryMode, 'mixed')
 
   // 物理文件逐字节一致；导出跳过项没有被带过来
   assert.deepEqual(fs.readFileSync(path.join(imported.rootPath, '设计', '主视觉.ai')), mainBytes)

@@ -10,7 +10,7 @@ import { extname } from 'path'
 import { fileTypeOf } from '@shared/fileTypes'
 import { logWarn } from '@/util/logger'
 import { createQueue } from './queue'
-import { extractEmbeddedJpeg } from './rawPreview'
+import { runMedia } from './process'
 
 export interface EncodePreviewOptions {
   srcPath: string
@@ -211,7 +211,8 @@ async function loadSourceImage(srcPath: string): Promise<SourceImage> {
   if (!stat.isFile() || stat.size <= 0) throw new Error('源文件不存在或为空')
 
   if (fileTypeOf(ext).key === 'raw') {
-    const embedded = await extractEmbeddedJpeg(srcPath)
+    const { preview } = await runMedia('inspect', srcPath, { digest: false, preview: true, exif: false })
+    const embedded = preview && Buffer.from(preview.buffer, preview.byteOffset, preview.byteLength)
     if (!embedded || embedded.length === 0) {
       throw new Error('无法从 RAW 中提取内嵌预览图')
     }
@@ -373,10 +374,9 @@ async function runEncode(
       return parsePageResult(raw, source.ext)
     } catch (err) {
       lastError = err
-      // 窗口可能已损坏 / 卡死：销毁后重试一次
-      destroyWindowSync()
-      // 解码失败是确定性错误，重建窗口也不会成功
+      // 图片自身解码失败不应销毁正常的窗口，下一张可直接复用。
       if (err instanceof EncodeError && !err.retryable) throw err
+      destroyWindowSync()
     }
   }
   throw lastError instanceof Error ? lastError : new Error('图片编码失败')

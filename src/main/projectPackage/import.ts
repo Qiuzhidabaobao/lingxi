@@ -18,6 +18,7 @@ import { pipeline } from 'stream/promises'
 import { nanoid } from 'nanoid'
 import type { UnzipFile } from 'unzipper'
 import { openZipFile, readZipEntry } from '@/util/zipEntry'
+import { CATEGORY_MODES } from '@shared/types'
 import { resolveIndustry } from '@shared/industry'
 import type {
   BrandAsset,
@@ -426,6 +427,8 @@ function buildProject(
     updatedAt,
     industry: resolveIndustry(raw.industry ?? manifest.industry)
   }
+  const mode = CATEGORY_MODES.find((key) => key === raw.categoryMode)
+  if (mode) project.categoryMode = mode
   const description = text(raw.description, 2000)
   if (description) project.description = description
   const sessions = sanitizeSessions(raw.sessions)

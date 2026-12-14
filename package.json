@@ -1,6 +1,6 @@
 {
   "name": "design-file-manager",
-  "version": "1.3.0",
+  "version": "1.4.1",
   "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "秋栀大宝宝",
@@ -168,5 +168,5 @@
   "engines": {
     "node": ">=22.12.0"
   },
-  "_changeNotice": "2026-12-07: Release 1.2.0 adds project package export/import (zip) with drag-to-import."
+  "_changeNotice": "2026-12-14: Release 1.4.0 adds asynchronous photo processing and project classification presets."
 }

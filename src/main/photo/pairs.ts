@@ -52,12 +52,12 @@ export function collapsePhotoPairs<T extends ProjectFile>(files: T[]): T[] {
   }
 
   const hidden = new Set<string>()
-  const companions = new Map<string, { id: string; ext: string }>()
+  const companions = new Map<string, T>()
   for (const group of groups.values()) {
     // 只有两边都在时才需要折叠；单独存在的 RAW / JPG 不动
     if (!group.raw || !group.jpeg) continue
     hidden.add(group.raw.id)
-    companions.set(group.jpeg.id, { id: group.raw.id, ext: group.raw.ext })
+    companions.set(group.jpeg.id, group.raw)
   }
   if (hidden.size === 0) return files
 
@@ -66,7 +66,7 @@ export function collapsePhotoPairs<T extends ProjectFile>(files: T[]): T[] {
     if (hidden.has(file.id)) continue
     const companion = companions.get(file.id)
     out.push(companion
-      ? { ...file, companionFileId: companion.id, companionExt: companion.ext }
+      ? { ...file, companionFileId: companion.id, companionExt: companion.ext, companionCategoryIds: [...companion.categoryIds] }
       : file)
   }
   return out

@@ -11,6 +11,8 @@ import { migrateLegacyDataDir, migrateLegacyPointer } from './config'
 import { runAutoCleanIfDue } from './settings'
 import { closeAllPropertiesWatch } from './properties'
 import { handleCanvasProtocol } from './canvas'
+import { PHOTO_PROTOCOL } from '@shared/photoSource'
+import { handlePhotoProtocol } from './files/photoProtocol'
 import { handleBrandProtocol } from './brand'
 import { registerScreenshotIpc } from './screenshot'
 import { refreshGlobalCanvasShortcuts, registerShortcutIpc, unregisterGlobalCanvasShortcuts } from './shortcuts'
@@ -28,6 +30,10 @@ protocol.registerSchemesAsPrivileged([
   {
     scheme: CANVAS_PROTOCOL,
     privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true }
+  },
+  {
+    scheme: PHOTO_PROTOCOL,
+    privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true }
   },
   {
     scheme: BRAND_PROTOCOL,
@@ -217,6 +223,7 @@ if (gotSingleInstanceLock) {
     // 画布 / 品牌资产的自定义协议：只允许读取当前数据目录内的素材
     protocol.handle(CANVAS_PROTOCOL, handleCanvasProtocol)
     protocol.handle(BRAND_PROTOCOL, handleBrandProtocol)
+    protocol.handle(PHOTO_PROTOCOL, handlePhotoProtocol)
     registerCommonIpc()
     registerWindowIpc()
     registerAllFeatures()

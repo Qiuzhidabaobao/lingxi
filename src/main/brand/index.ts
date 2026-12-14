@@ -3,7 +3,7 @@ import { handleIpc } from '@/util/ipc'
 // 品牌资产库模块 —— LOGO / 色值 / 字体 / 标准版式的版本管理、项目引用与 PDF 规范导出。
 // 品牌库独立存放在 <数据目录>/brand/library.json，文件按资产 + 版本分目录保存，
 // 旧版本只追加不覆盖，避免项目引用绑定到被就地改坏的文件。
-import { app, BrowserWindow, dialog, nativeImage, net } from 'electron'
+import { app, BrowserWindow, dialog, net } from 'electron'
 import {
   copyFileSync,
   existsSync,
@@ -19,7 +19,7 @@ import type { Stats } from 'fs'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path'
 import { tmpdir } from 'os'
 import { pathToFileURL } from 'url'
-import { ensureDirSync, removeSync } from 'fs-extra'
+import { removeSync } from 'fs-extra'
 import { nanoid } from 'nanoid'
 import {
   CH,
@@ -44,7 +44,11 @@ import {
 } from '@/util/security'
 import { isPickedPath } from '@/util/pickedPaths'
 import { logError, logWarn } from '@/util/logger'
-import { parseAiFile } from '@/ai'
+import { runMedia } from '@/media/process'
+import { withImageSource } from '@/files/photoProtocol'
+import { renderPhoto, writePhotoThumb } from '@/photo/thumbs'
+import { createHash } from 'crypto'
+import { regularImagePath } from '@/util/security'
 
 /** 单个品牌文件的大小上限：50MB。 */
 const MAX_FILE_BYTES = 50 * 1024 * 1024
@@ -652,23 +656,11 @@ function paletteFromCounts(counts: Map<string, number>, filterWhite: boolean): s
 }
 
 /** PNG / JPG / JPEG / WEBP：缩放后按 BGRA 取样，忽略透明像素。 */
-function paletteFromRaster(abs: string): string[] {
+async function paletteFromRaster(abs: string): Promise<string[]> {
   try {
-    const image = nativeImage.createFromPath(abs)
-    if (image.isEmpty()) return []
-    const size = image.getSize()
-    if (size.width <= 0 || size.height <= 0) return []
-
-    const maxEdge = Math.max(size.width, size.height)
-    const scaled =
-      maxEdge > 128
-        ? image.resize({
-            width: Math.max(1, Math.round((size.width * 128) / maxEdge)),
-            height: Math.max(1, Math.round((size.height * 128) / maxEdge)),
-            quality: 'good'
-          })
-        : image
-    const bitmap = scaled.toBitmap()
+    const { bitmap } = await withImageSource(abs, source =>
+      renderPhoto({ source, thumbnail: false, metrics: false, sampleColors: true }))
+    if (!bitmap) return []
     const counts = new Map<string, number>()
     // Electron 的原始位图是 BGRA：b, g, r, a
     for (let i = 0; i + 3 < bitmap.length; i += 4) {
@@ -687,11 +679,11 @@ function paletteFromRaster(abs: string): string[] {
 }
 
 /** SVG：直接从文本提取 #RGB / #RRGGBB 与 rgb(r,g,b)。 */
-function paletteFromSvg(abs: string): string[] {
+async function paletteFromSvg(abs: string): Promise<string[]> {
   try {
-    const stats = statSync(abs)
+    const stats = await fsp.stat(abs)
     if (!stats.isFile() || stats.size > MAX_SVG_PALETTE_BYTES) return []
-    const raw = readFileSync(abs, 'utf8')
+    const raw = await fsp.readFile(abs, 'utf8')
     const counts = new Map<string, number>()
     const add = (hex: string): void => {
       const normalized = parseHex(hex)
@@ -721,7 +713,7 @@ function paletteFromSvg(abs: string): string[] {
 async function paletteFromDocument(abs: string, ext: string): Promise<string[]> {
   if (ext === '.psd') return []
   try {
-    const parsed = await parseAiFile(abs)
+    const parsed = await runMedia('document', abs, assetsRootDir())
     const result: string[] = []
     const seen = new Set<string>()
     for (const color of parsed.colors ?? []) {
@@ -750,18 +742,18 @@ async function extractLogoPalette(abs: string, ext: string): Promise<string[]> {
 }
 
 /** 把文件库缩略图复制成 LOGO 预览图；失败或不存在时返回 undefined。 */
-function createLogoPreview(fileId: string, assetId: string, version: number): string | undefined {
+async function createLogoPreview(fileId: string, assetId: string, version: number): Promise<string | undefined> {
   if (!isValidFileId(fileId)) return undefined
   const source = join(store.getThumbsDir(), `${fileId}.png`)
   try {
-    if (!statSync(source).isFile()) return undefined
+    if (!(await fsp.lstat(source)).isFile()) return undefined
   } catch {
     return undefined
   }
   const dest = join(assetsRootDir(), assetId, `v${version}-preview.png`)
   try {
-    ensureDirSync(dirname(dest))
-    copyFileSync(source, dest)
+    await fsp.mkdir(dirname(dest), { recursive: true })
+    await fsp.copyFile(source, dest)
     return toBrandRelative(dest)
   } catch (err) {
     try {
@@ -1005,7 +997,7 @@ async function importLogo(payload: BrandImportLogoPayload): Promise<BrandAsset> 
       if (sourceProjectId) asset.sourceProjectId = sourceProjectId
       // AI / PSD / PDF 等不能直接显示的格式，用文件库缩略图做预览
       if (!IMAGE_EXTS.has(source.ext)) {
-        const preview = createLogoPreview(sourceFileId, id, 1)
+        const preview = await createLogoPreview(sourceFileId, id, 1)
         if (preview) built.version.previewRelativePath = preview
       }
     }
@@ -1187,7 +1179,7 @@ async function syncReference(payload: BrandSyncPayload): Promise<BrandReference>
   return reference
 }
 
-function assetDataUrl(payload: BrandAssetDataUrlPayload): { dataUrl: string } {
+async function assetDataUrl(payload: BrandAssetDataUrlPayload): Promise<{ dataUrl: string }> {
   const assetId = requireValidId(payload.assetId, '品牌资产不存在或已被删除')
   const asset = getLibrary().assets.find((item) => item.id === assetId)
   if (!asset) fail('品牌资产不存在或已被删除')
@@ -1208,14 +1200,14 @@ function assetDataUrl(payload: BrandAssetDataUrlPayload): { dataUrl: string } {
   if (!abs) fail('品牌文件不存在或已被删除')
   let size = 0
   try {
-    size = statSync(abs).size
+    size = (await fsp.stat(abs)).size
   } catch {
     fail('品牌文件无法读取，请检查文件权限')
   }
   if (size > MAX_FONT_DATAURL_BYTES) fail('字体文件超过 10MB，无法预览')
 
   try {
-    const data = readFileSync(abs)
+    const data = await fsp.readFile(abs)
     const ext = extname(abs).toLowerCase()
     return { dataUrl: `data:${safeMime(version.mime, ext)};base64,${data.toString('base64')}` }
   } catch {
@@ -1618,6 +1610,43 @@ function notFound(): Response {
   return new Response('', { status: 404 })
 }
 
+const loadingBrandThumbs = new Map<string, Promise<Uint8Array | null>>()
+
+async function brandThumb(path: string): Promise<Uint8Array | null> {
+  const ext = extname(path).toLowerCase()
+  const document = ['.ai', '.pdf', '.psd'].includes(ext)
+  if (!document && !IMAGE_EXTS.has(ext)) return null
+  const dir = store.getThumbsDir()
+  const { size, mtimeMs } = await fsp.stat(path)
+  const key = 'brand_' + createHash('sha256').update(JSON.stringify([path, size, mtimeMs])).digest('hex')
+  const pending = loadingBrandThumbs.get(key)
+  if (pending) return pending
+  const task = (async () => {
+    const cached = await runMedia('readCache', dir, [join(dir, key + '.png')], true)
+    if (cached && typeof cached !== 'string') return cached
+    const result = await withImageSource(path, source => renderPhoto({
+      source, metrics: false, thumbnail: true,
+      design: document ? { ext, checkOnly: false } : undefined
+    }))
+    if (!result.png) return null
+    if (dir === store.getThumbsDir()) await writePhotoThumb(key, result.png).catch(() => undefined)
+    return result.png
+  })().finally(() => loadingBrandThumbs.delete(key))
+  loadingBrandThumbs.set(key, task)
+  return task
+}
+
+async function previewPath(value: unknown): Promise<string | null> {
+  const name = normalizeStoredRelativePath(value)
+  if (!name) return null
+  const root = assetsRootDir()
+  for (const path of [resolve(brandRootDir(), name), resolve(store.getDataDir(), name)]) {
+    const allowed = await regularImagePath(root, relative(root, path))
+    if (allowed) return allowed
+  }
+  return null
+}
+
 /**
  * lingxi-brand://asset/<assetId>@<version>
  * 只允许读取 brand/assets 内的真实文件；非法地址、资产或版本不存在一律 404。
@@ -1637,12 +1666,15 @@ export async function handleBrandProtocol(request: Request): Promise<Response> {
     const version = asset.versions.find((item) => item.version === versionNumber)
     if (!version) return notFound()
 
-    // ?preview=1：优先预览图，预览图缺失时回退原文件
     const preview = url.searchParams.get('preview') === '1'
-    const abs =
-      (preview ? resolveStoredFile(version.previewRelativePath) : null) ??
-      resolveStoredFile(version.relativePath)
+    const abs = (preview ? await previewPath(version.previewRelativePath) : null) ??
+      await previewPath(version.relativePath)
     if (!abs) return notFound()
+    if (preview && (asset.kind === 'logo' || asset.kind === 'layout')) {
+      const png = await brandThumb(abs).catch(() => null)
+      if (!png) return notFound()
+      return new Response(png as Uint8Array<ArrayBuffer>, { headers: { 'Content-Type': 'image/png' } })
+    }
     return await net.fetch(pathToFileURL(abs).toString(), { headers: request.headers })
   } catch (err) {
     logWarn('品牌协议请求失败', err)
@@ -1789,7 +1821,7 @@ export function registerBrandIpc(): void {
     CH.brandAssetDataUrl,
     async (_e, args: BrandAssetDataUrlPayload): Promise<IpcResult<{ dataUrl: string }>> => {
       try {
-        return okResult(assetDataUrl(args ?? {}))
+        return okResult(await assetDataUrl(args ?? {}))
       } catch (err) {
         return failResult(describeError(err, '读取品牌文件失败'))
       }

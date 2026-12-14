@@ -1,5 +1,6 @@
 // 2026-12-01 · 0.28.2 在文件访问入口校验具名路径与真实边界。
 import { existsSync, lstatSync, realpathSync, statSync } from 'fs'
+import { lstat, realpath } from 'fs/promises'
 
 /** Windows 下 Junction 只有 realpathSync.native 才能正确展开；其它平台等价。 */
 function realpathNative(target: string): string {
@@ -278,7 +279,7 @@ export function validateOutputDir(raw: string): string | null {
  * 把项目内的相对路径解析成绝对路径；越界、含 `..`、绝对路径、链接跳出项目根都返回 null。
  * 用于替代直接 join(root, relativePath)。
  */
-export function resolveProjectFile(root: string, relativePath: string): string | null {
+function projectPath(root: string, relativePath: string): string | null {
   if (typeof relativePath !== 'string' || !relativePath || relativePath.includes('\u0000')) return null
   if (isAbsolute(relativePath)) return null
   const normalized = relativePath.replace(/\\/g, '/')
@@ -289,7 +290,24 @@ export function resolveProjectFile(root: string, relativePath: string): string |
   } catch {
     return null
   }
-  if (!isPathInside(root, abs)) return null
+  return isPathInside(root, abs) ? abs : null
+}
+
+/** 缩略图请求来自滚动列表。文件和所有上级目录均不允许是链接，慢盘检查不占用主线程。 */
+export async function regularImagePath(root: string, relativePath: string): Promise<string | null> {
+  const abs = projectPath(root, relativePath)
+  if (!abs) return null
+  try {
+    const info = await lstat(abs)
+    return info.isFile() && !info.isSymbolicLink() && samePath(await realpath(abs), abs) ? abs : null
+  } catch {
+    return null
+  }
+}
+
+export function resolveProjectFile(root: string, relativePath: string): string | null {
+  const abs = projectPath(root, relativePath)
+  if (!abs) return null
   try {
     const realRoot = realpathNative(root)
     const parent = dirname(abs)

@@ -12,6 +12,8 @@ import {
   PictureOutlined,
   TagsOutlined
 } from '@ant-design/icons'
+import { compareDrop, dragPhoto } from '@/features/picker/PhotoViewport'
+import { openOriginal } from './openOriginal'
 import { fileTypeOf } from '@shared/fileTypes'
 import type { PickStatus, ProjectFile } from '@shared/types'
 
@@ -203,7 +205,7 @@ interface PhotoCardProps {
   thumb?: string
   burstSize: number
   onActivate: (fileId: string) => void
-  onOpen: (fileId: string) => void
+  onOpen: (fileId: string, compare?: string[]) => void
   onToggleCheck: (fileId: string) => void
   /** 右键菜单：打开 RAW（弹窗 / 设置分支在 PhotoManager 处理）。 */
   onOpenRaw: (file: ProjectFile) => void
@@ -245,6 +247,8 @@ const PhotoCard = memo(function PhotoCard({
       placement="bottomLeft"
       menu={{
         items: [
+          { key: 'original', icon: <PictureOutlined />, label: '打开原图' },
+          { key: 'picker', label: '进入选片台' },
           {
             key: 'open-raw',
             icon: <FolderOpenOutlined />,
@@ -264,6 +268,8 @@ const PhotoCard = memo(function PhotoCard({
         onClick: ({ key, domEvent }) => {
           // 菜单操作不应顺带触发卡片的选中 / 双击。
           domEvent.stopPropagation()
+          if (key === 'original') return openOriginal(file.id)
+          if (key === 'picker') return onOpen(file.id)
           if (key === 'open-raw') {
             if (rawAvailable) onOpenRaw(file)
             return
@@ -275,12 +281,15 @@ const PhotoCard = memo(function PhotoCard({
     >
       <div
         data-photo-file-id={file.id}
+        draggable
+        onDragStart={event => dragPhoto(event, file.id)}
+        {...compareDrop(id => { if (file.id !== id) onOpen(file.id, [file.id, id]) })}
         className={`photo-card${active ? ' is-active' : ''}`}
-        title={`${file.name}\n双击进入选片台，右键更多操作`}
+        title={`${file.name}\n双击打开原图，拖到另一张照片上对比`}
         onClick={() => onActivate(file.id)}
         onDoubleClick={(event) => {
           event.preventDefault()
-          onOpen(file.id)
+          openOriginal(file.id)
         }}
         onContextMenu={(event) => {
           // Dropdown 已经 preventDefault 并打开菜单，这里再兜一层：右键不选中、不冒泡。
@@ -367,7 +376,7 @@ export interface PhotoGridProps {
   cullCount: number
   onRequestThumb: (fileId: string) => void
   onActivate: (fileId: string) => void
-  onOpen: (fileId: string) => void
+  onOpen: (fileId: string, compare?: string[]) => void
   onToggleCheck: (fileId: string) => void
   /** 右键菜单「打开 RAW 文件」：按设置直接打开或弹出选择框。 */
   onOpenRaw: (file: ProjectFile) => void
@@ -467,6 +476,12 @@ export default function PhotoGrid({
               批量{STATUS_META[status].label}
             </Button>
           ))}
+          <Button size="small" disabled={checkedIds.size < 2 || checkedIds.size > 4}
+            title="勾选 2 至 4 张图片，或把图片拖到另一张上"
+            onClick={() => {
+              const ids = Array.from(checkedIds)
+              onOpen(ids[0], ids)
+            }}>对比</Button>
           <span className="photo-batch-sep" />
           <Button size="small" icon={<FilterOutlined />} onClick={onOpenCull}>
             初筛建议{cullCount > 0 ? `（${cullCount}）` : ''}
@@ -527,7 +542,7 @@ export default function PhotoGrid({
                   {activeFile.name}
                 </Text>
                 <Text type="secondary" className="photo-activebar-hint">
-                  双击卡片进入选片台；也可直接在此打标
+                  双击打开原图，右键进入选片台
                 </Text>
               </div>
               <Space size={6} wrap>
@@ -543,6 +558,7 @@ export default function PhotoGrid({
                     标为{STATUS_META[status].label}
                   </Button>
                 ))}
+                <Button size="small" onClick={() => openOriginal(activeFile.id)}>打开原图</Button>
                 <Button size="small" type="primary" ghost onClick={() => onOpen(activeFile.id)}>
                   进入选片台
                 </Button>

@@ -1,7 +1,6 @@
 import { DESIGN_DOCUMENT_EXTENSIONS } from './designDocuments'
 
-// 文件类型（按扩展名划分，仅用于文件库的筛选 / 分组展示）。
-// 注意：这个维度不写入项目分类，分类仍然由用户手动维护；文件类型只做“文件分离”。
+// 文件类型用于筛选与分组，只有项目启用按类型归类的方案时才生成对应分类。
 export interface FileTypeGroup {
   /** 稳定 key，用于筛选 / 折叠状态。 */
   key: string

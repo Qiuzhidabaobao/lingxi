@@ -18,6 +18,7 @@ import {
 } from 'antd'
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
+import { EVT, type PhotoProgress } from '@shared/types'
 import type {
   AppSettings,
   IpcResult,
@@ -29,6 +30,7 @@ import type {
   ProjectFile,
   RawOpenResult
 } from '@shared/types'
+import CategoryPlanButton from '@/features/categories/CategoryPlanButton'
 import PickerStage from '@/features/picker/PickerStage'
 import SessionManager from '@/features/sessions/SessionManager'
 import PhotoFilterBar, {
@@ -208,6 +210,7 @@ export default function PhotoManager({
   const [cullApplying, setCullApplying] = useState(false)
 
   /** 非空时在页面内渲染全屏选片台覆盖层。 */
+  const [initialCompare, setInitialCompare] = useState<string[]>()
   const [pickerFileId, setPickerFileId] = useState<string | null>(null)
 
   /**
@@ -244,6 +247,8 @@ export default function PhotoManager({
   const thumbInflightRef = useRef<Set<string>>(new Set())
   const thumbCacheRef = useRef<Map<string, string>>(new Map())
   const thumbRunningRef = useRef(0)
+  const requestedThumbs = useRef(new Set<string>())
+  const [analysis, setAnalysis] = useState<PhotoProgress | null>(null)
 
   useEffect(() => {
     aliveRef.current = true
@@ -273,7 +278,7 @@ export default function PhotoManager({
             if (result.ok && result.data && result.data.dataUrl) {
               const url = result.data.dataUrl
               thumbCacheRef.current.set(fileId, url)
-              setThumbs((previous) => (previous[fileId] ? previous : { ...previous, [fileId]: url }))
+              setThumbs((previous) => (previous[fileId] === url ? previous : { ...previous, [fileId]: url }))
             }
           })
           .catch(() => undefined)
@@ -291,6 +296,7 @@ export default function PhotoManager({
 
   const requestThumb = useCallback(
     (fileId: string): void => {
+      requestedThumbs.current.add(fileId)
       if (thumbCacheRef.current.has(fileId) || thumbInflightRef.current.has(fileId)) return
       thumbInflightRef.current.add(fileId)
       thumbQueueRef.current.push(fileId)
@@ -366,11 +372,28 @@ export default function PhotoManager({
     setSessionLoading(false)
     setSessionSaving(false)
     setThumbs({})
+    setAnalysis(null)
+    requestedThumbs.current.clear()
     thumbCacheRef.current.clear()
     thumbQueueRef.current = []
     thumbInflightRef.current.clear()
     void loadData()
   }, [loadData])
+
+  // 只重试网格已请求的图片。整批结束后再取一次元数据，避免每张图都重建筛选和连拍组。
+  useEffect(() => window.api.on(EVT.photoProgress, (raw) => {
+    const progress = raw as PhotoProgress
+    if (progress.projectId !== projectId) return
+    setAnalysis(progress.done ? null : progress)
+    const started = !progress.done && !progress.analyzed && !progress.skipped && !progress.failed
+    if (started || progress.done) void loadData(true)
+    for (const id of progress.ready) {
+      if (requestedThumbs.current.has(id)) {
+        thumbCacheRef.current.delete(id)
+        requestThumb(id)
+      }
+    }
+  }), [projectId, loadData, requestThumb])
 
   // 全屏选片期间锁住背景滚动；PickerStage 自己处理 Esc / 全屏预览，这里不注册任何键盘监听。
   useEffect(() => {
@@ -398,6 +421,8 @@ export default function PhotoManager({
   const filtered = useMemo(() => {
     const keyword = filters.search.trim().toLowerCase()
     return files.filter((file) => {
+      if (filters.categoryId !== ALL_VALUE && !file.categoryIds.includes(filters.categoryId) &&
+          !file.companionCategoryIds?.includes(filters.categoryId)) return false
       if (filters.sessionId !== ALL_VALUE && file.sessionId !== filters.sessionId) return false
       if (filters.status !== 'all' && statusOf(file) !== filters.status) return false
       if (keyword && !file.name.toLowerCase().includes(keyword)) return false
@@ -417,9 +442,10 @@ export default function PhotoManager({
    * 筛选指纹：网格只在这个值变化时回到第一批，批量打标不会打断滚动位置。
    * 带上项目 id，切换项目后可见批次从 60 张重新开始，避免沿用上一个项目的滚动深度。
    */
-  const filterKey = `${projectId ?? ''}|${filters.sessionId}|${filters.status}|${filters.search}|${filters.camera}|${filters.lens}|${filters.focal}|${filters.quick}`
+  const filterKey = `${projectId ?? ''}|${filters.categoryId}|${filters.sessionId}|${filters.status}|${filters.search}|${filters.camera}|${filters.lens}|${filters.focal}|${filters.quick}`
 
   const hasActiveFilters =
+    filters.categoryId !== ALL_VALUE ||
     filters.sessionId !== ALL_VALUE ||
     filters.status !== 'all' ||
     filters.search.trim() !== '' ||
@@ -532,7 +558,8 @@ export default function PhotoManager({
     setCheckedIds(new Set())
   }, [])
 
-  const openPicker = useCallback((fileId: string): void => {
+  const openPicker = useCallback((fileId: string, compare?: string[]): void => {
+    setInitialCompare(compare)
     setPickerFileId(fileId)
   }, [])
 
@@ -948,23 +975,30 @@ export default function PhotoManager({
             </Text>
             <Text type="secondary" className="photo-header-sub">
               共 {files.length} 张 · 已选 {selectedCount} 张
+              {analysis && ` · 后台分析 ${analysis.analyzed + analysis.skipped + analysis.failed}/${analysis.total}`}
             </Text>
           </div>
-          <Segmented
-            value={tab}
-            options={TAB_OPTIONS}
-            onChange={(value) => {
-              const next = value as PhotoTab
-              setTab(next)
-              // 拍摄管理里可能重新归组了场次，切回图片页时静默刷新一次，保持两页一致。
-              if (next === 'images') void loadData(true)
-            }}
-          />
+          <Space wrap>
+            {tab === 'images' && <>
+              <Button type="primary" disabled={!filtered.length} onClick={() => openPicker(activeFile?.id ?? filtered[0].id)}>
+                进入选片台
+              </Button>
+              <CategoryPlanButton key={projectId} projectId={projectId} onApplied={() => {
+                patchFilters({ categoryId: ALL_VALUE })
+                void loadData(true)
+              }} />
+            </>}
+            <Segmented
+              value={tab}
+              options={TAB_OPTIONS}
+              onChange={(value) => {
+                const next = value as PhotoTab
+                setTab(next)
+                if (next === 'images') void loadData(true)
+              }}
+            />
+          </Space>
         </div>
-        <Text type="secondary" className="photo-header-hint">
-          原「文件库 / 选片台 / 拍摄管理」已合并到此页：浏览与筛选原片、双击进入选片台打标，
-          切到「拍摄管理」维护场次与拍摄参数。
-        </Text>
       </div>
 
       {tab === 'sessions' ? (
@@ -973,6 +1007,7 @@ export default function PhotoManager({
         <>
           <PhotoFilterBar
             files={files}
+            categories={data?.categories ?? []}
             sessions={sessions}
             filters={filters}
             matchedCount={filtered.length}
@@ -1200,6 +1235,7 @@ export default function PhotoManager({
           <PickerStage
             projectId={projectId}
             initialFileId={pickerFileId}
+            initialCompareIds={initialCompare}
             initialFullscreen
             onExit={closePicker}
           />

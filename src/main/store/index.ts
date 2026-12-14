@@ -294,9 +294,11 @@ class Store {
     }
     if (!this.dirty) return
     this.dirty = false
+    const start = Date.now()
     const snapshot = JSON.stringify(this.data)
+    const serializeMs = Date.now() - start
     const file = this.file
-    this.saving = this.writeAtomic(file, snapshot)
+    this.saving = this.writeAtomic(file, snapshot, serializeMs)
     try {
       await this.saving
     } catch (err) {
@@ -311,7 +313,7 @@ class Store {
   }
 
   /** 原子写入：临时文件 + fsync + 备份旧文件 + rename 替换。 */
-  private async writeAtomic(file: string, json: string): Promise<void> {
+  private async writeAtomic(file: string, json: string, serializeMs: number): Promise<void> {
     const startedAt = Date.now()
     await fsp.mkdir(dirname(file), { recursive: true })
     const tmp = `${file}.tmp`
@@ -346,7 +348,7 @@ class Store {
           /* 忽略 */
         }
       }
-      logPerf('store.save', Date.now() - startedAt, { files: this.data.files.length })
+      logPerf('store.save', Date.now() - startedAt, { files: this.data.files.length, serializeMs })
     }
   }
 
@@ -398,9 +400,10 @@ class Store {
       this.saveTimer = null
     }
     this.dirty = false
+    const startedAt = Date.now()
     try {
       this.writeCurrentSync()
-      logPerf('store.saveSync', 0, { files: this.data.files.length })
+      logPerf('store.saveSync', Date.now() - startedAt, { files: this.data.files.length })
     } catch (err) {
       this.dirty = true
       logError('退出时同步保存数据库失败', err)

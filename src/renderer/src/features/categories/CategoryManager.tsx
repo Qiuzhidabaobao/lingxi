@@ -23,6 +23,7 @@ import {
   ReloadOutlined,
   SubnodeOutlined
 } from '@ant-design/icons'
+import CategoryPlanButton from './CategoryPlanButton'
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
 import type { Category } from '@shared/types'
@@ -39,7 +40,7 @@ interface ParentOption {
   value: string
 }
 
-const ROOT_PARENT_OPTION: ParentOption = { label: '（根级，无父级）', value: '' }
+const ROOT_PARENT_OPTION: ParentOption = { label: '顶级分类', value: '' }
 
 /** 把分类按 parentId 组装成带缩进层级的扁平行列表，父级缺失 / 成环时也能兜底展示。 */
 function buildCategoryRows(categories: Category[]): CategoryRow[] {
@@ -303,6 +304,7 @@ export default function CategoryManager(): JSX.Element {
           <Text type="secondary" style={{ fontSize: 12 }}>
             共 {rows.length} 个分类
           </Text>
+          <CategoryPlanButton key={projectId} projectId={projectId} onApplied={() => void load(projectId)} />
           <Button
             size="small"
             icon={<ReloadOutlined />}
@@ -315,7 +317,7 @@ export default function CategoryManager(): JSX.Element {
       }
     >
       <Text type="secondary">
-        分类支持多级嵌套；鼠标悬浮分类按钮，可从右侧划入「修改 / 删除」。扫描自动生成的分类会标记为「自动」，同样可以改名或删除。
+        想批量整理文件，点击「自动分类」预览效果。也可以在下方新建分类，悬停可修改或删除。
       </Text>
 
       <div className="category-toolbar">

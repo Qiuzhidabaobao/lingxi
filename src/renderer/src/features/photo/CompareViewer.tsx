@@ -28,13 +28,15 @@ const WHEEL_SENSITIVITY = 0.0015
 export interface CompareItem {
   id: string
   name: string
-  /** 已加载好的大图 data URL（lead 负责加载与传入） */
+  status: string
+  failed?: boolean
   src: string
 }
 
 export interface CompareViewerProps {
   open: boolean
   items: CompareItem[]
+  onMark: (id: string, key: string) => void
   onClose: () => void
 }
 
@@ -100,14 +102,15 @@ function clampView(view: ViewState, metrics: PanelMetrics | null): ViewState {
 export default function CompareViewer({
   open,
   items,
+  onMark,
   onClose
 }: CompareViewerProps): JSX.Element | null {
   const visibleItems = useMemo(() => items.slice(0, MAX_PANELS), [items])
-  // 大图是异步加载的：src 从空变为 data URL 时也要视为换图，清掉上一轮失败标记并重载。
-  const itemsKey = useMemo(
-    () => visibleItems.map((item) => `${item.id}:${item.src ? item.src.length : 0}`).join('|'),
-    [visibleItems]
-  )
+  const itemsKey = visibleItems.map(item => item.id).join('|')
+  const [selected, setSelected] = useState(0)
+  const [overlay, setOverlay] = useState(true)
+  const [divider, setDivider] = useState(50)
+  const split = overlay && visibleItems.length === 2
 
   const [view, setView] = useState<ViewState>(DEFAULT_VIEW)
   const [naturalSizes, setNaturalSizes] = useState<Record<string, NaturalSize>>({})
@@ -215,6 +218,9 @@ export default function CompareViewer({
   // 每次打开 / 换图 / 关闭都回到「适应窗口」，并清掉上一轮的图片尺寸、失败标记与拖拽态。
   useEffect(() => {
     setView(DEFAULT_VIEW)
+    setSelected(0)
+    setDivider(50)
+    setOverlay(true)
     setNaturalSizes({})
     setFailedIds({})
     dragRef.current = null
@@ -355,7 +361,7 @@ export default function CompareViewer({
     setFailedIds((previous) => (previous[itemId] ? previous : { ...previous, [itemId]: true }))
   }, [])
 
-  // 键盘：+ / - 缩放、0 适应窗口、Esc 关闭；输入类控件与组合键不拦截。
+  // 对比层独占方向键和数字键，保留现有缩放快捷键。
   useEffect(() => {
     if (!open) return
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -389,19 +395,34 @@ export default function CompareViewer({
         zoomBy(1 / ZOOM_STEP)
         return
       }
-      if (event.key === '0') {
+      const count = visibleItems.length
+      if (count && ['ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown'].includes(event.key)) {
+        event.preventDefault()
+        const step = event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1
+        setSelected(index => (index + count + step) % count)
+      } else if (/^[0123]$/.test(event.key) && visibleItems[selected]) {
+        event.preventDefault()
+        if (!event.repeat) onMark(visibleItems[selected].id, event.key)
+      } else if (event.key.toLowerCase() === 'f') {
         event.preventDefault()
         fitToWindow()
+      } else if (split && (event.key === '[' || event.key === ']')) {
+        event.preventDefault()
+        setDivider(value => clamp(value + (event.key === '[' ? -5 : 5), 0, 100))
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [open, onClose, zoomBy, fitToWindow])
+  }, [open, onClose, zoomBy, fitToWindow, selected, visibleItems, onMark, split])
 
   if (!open) return null
 
   const count = visibleItems.length
   const hasPair = count >= 2
+  const moveDivider = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    const bounds = event.currentTarget.parentElement!.getBoundingClientRect()
+    setDivider(clamp(100 * (event.clientX - bounds.left) / bounds.width, 0, 100))
+  }
 
   return createPortal(
     <div className="cmp-root" role="dialog" aria-modal="true" aria-label="同步对比" ref={rootRef}>
@@ -413,7 +434,12 @@ export default function CompareViewer({
           </Text>
         </div>
         <div className="cmp-toolbar">
-          <Tooltip title="适应窗口（0）">
+          {count === 2 && (
+            <Button size="small" onClick={() => { setOverlay(!overlay); fitToWindow() }}>
+              {split ? '切换并排' : '切换分界线'}
+            </Button>
+          )}
+          <Tooltip title="适应窗口（F）">
             <Button size="small" icon={<ExpandOutlined />} onClick={fitToWindow}>
               适应窗口
             </Button>
@@ -445,10 +471,10 @@ export default function CompareViewer({
       </div>
 
       {hasPair ? (
-        <div className="cmp-grid" data-count={count}>
+        <div className={`cmp-grid${split ? ' is-split' : ''}`} data-count={count}>
           {visibleItems.map((item, index) => {
             const metrics = metricsById[item.id]
-            const failed = Boolean(failedIds[item.id])
+            const failed = item.failed || Boolean(failedIds[item.id])
             const ready = Boolean(metrics)
             const imageStyle: CSSProperties = {
               transform: `translate(${view.offsetX}px, ${view.offsetY}px) scale(${view.scale})`
@@ -461,7 +487,9 @@ export default function CompareViewer({
               imageStyle.maxHeight = '100%'
             }
             return (
-              <div className="cmp-panel" key={item.id}>
+              <div className="cmp-panel" key={item.id}
+                style={split ? { clipPath: index === 0 ? `inset(0 ${100 - divider}% 0 0)` : `inset(0 0 0 ${divider}%)` } : undefined}
+                onPointerDown={() => setSelected(index)}>
                 <div className="cmp-panel-head">
                   <span className="cmp-panel-index">{index + 1}</span>
                   <Text className="cmp-panel-name" ellipsis={{ tooltip: item.name }}>
@@ -479,6 +507,7 @@ export default function CompareViewer({
                   onPointerMove={handlePointerMove}
                   onPointerUp={endDrag}
                   onPointerCancel={endDrag}
+                  onLostPointerCapture={endDrag}
                   onDoubleClick={fitToWindow}
                 >
                   {failed ? (
@@ -490,7 +519,7 @@ export default function CompareViewer({
                           <Spin size="small" />
                         </span>
                       )}
-                      <img
+                      {item.src && <img
                         className="cmp-image"
                         src={item.src}
                         alt={item.name}
@@ -498,13 +527,28 @@ export default function CompareViewer({
                         style={imageStyle}
                         onLoad={(event) => handleImageLoaded(item.id, event)}
                         onError={() => handleImageError(item.id)}
-                      />
+                      />}
                     </>
                   )}
                 </div>
               </div>
             )
           })}
+          {split && <div className="cmp-divider" role="separator" aria-label="拖动对比分界线"
+            aria-orientation="vertical" aria-valuenow={Math.round(divider)} tabIndex={0}
+            style={{ left: `${divider}%` }} title="左右拖动分界线，双击居中"
+            onPointerDown={event => {
+              if (event.button !== 0) return
+              event.preventDefault()
+              event.currentTarget.setPointerCapture(event.pointerId)
+              moveDivider(event)
+            }}
+            onPointerMove={event => {
+              if (event.currentTarget.hasPointerCapture(event.pointerId)) moveDivider(event)
+            }}
+            onDoubleClick={() => setDivider(50)}>
+            <span>↔</span>
+          </div>}
         </div>
       ) : (
         <div className="cmp-empty">
@@ -512,9 +556,20 @@ export default function CompareViewer({
         </div>
       )}
 
+      <div className="cmp-selection" role="group" aria-label="选择要打标的图片">
+        {visibleItems.map((item, index) => (
+          <button key={item.id} type="button" aria-pressed={index === selected}
+            title={item.name} onClick={() => setSelected(index)}>
+            <span className="cmp-dot" aria-hidden="true" />
+            <span className="cmp-selected-name">{item.name}</span>
+            <span className="cmp-mark">{item.status}</span>
+          </button>
+        ))}
+      </div>
       <div className="cmp-foot">
-        <span>滚轮以鼠标位置缩放 · 按住左键拖拽平移 · 双击面板适应窗口</span>
-        <span>快捷键：+ / - 缩放，0 适应窗口，Esc 关闭</span>
+        <span>方向键切图 · 绿点指示当前图片</span>
+        <span>1 选中　2 备选　3 淘汰　0 清除</span>
+        <span>滚轮缩放 · 左键平移 · F 复位 · Esc 返回</span>
       </div>
     </div>,
     document.body
