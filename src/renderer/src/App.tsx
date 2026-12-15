@@ -279,7 +279,8 @@ export default function App(): JSX.Element {
             value={currentProjectId ?? undefined}
             onChange={(v) => {
               const p = projects.find((x) => x.id === v)
-              setProject(v ?? null, p?.name ?? (v === currentProjectId ? currentProjectName : ''))
+              if (p) useAppStore.getState().openProject(p)
+              else setProject(v ?? null, v === currentProjectId ? currentProjectName : '')
             }}
             options={projectOptions}
             showSearch
@@ -351,7 +352,7 @@ export default function App(): JSX.Element {
                 </div>
               ))}
               {ActiveFeature ? (
-                <ActiveFeature.component projectId={currentProjectId} />
+                <ActiveFeature.component key={activeFeature === 'projects' ? 'projects' : currentProjectId} projectId={currentProjectId} />
               ) : (
                 <Empty description="功能模块加载中…" />
               )}

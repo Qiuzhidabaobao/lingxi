@@ -150,6 +150,7 @@ export function registerProjectsIpc(): void {
         const industry = resolveIndustry(args?.industry ?? store.data.settings.defaultIndustry)
         const standardFolders = standardFoldersFor(industry)
         // 没填工作目录：弹窗询问创建位置，再按项目名称自动建文件夹
+        const createFolders = args.createFolders ?? !rootPath
         if (rootPath) {
           const rootError = validateProjectRoot(rootPath)
           if (rootError) return fail(rootError)
@@ -214,9 +215,8 @@ export function registerProjectsIpc(): void {
         // 不再调用 icacls 递归放开 Everyone/Users 完全控制：
         // 项目默认建在「文档」下，由当前用户创建，天然可读写；靠 ACL 提权掩盖路径错误
         // 会永久破坏目标目录原有的 NTFS 权限（指向桌面 / 共享目录时尤其危险）。
-        // 标准文件夹固定创建（链接图 / 资料 / 设计源文件）：不再依赖界面勾选，
-        // 空的「新项目」也一定有完整的目录结构。显式传 false 时仍保留兼容行为。
-        if (args?.createFolders !== false) {
+        // 接管已有目录时默认只建索引，新建项目才默认补建标准目录。
+        if (createFolders) {
           try {
             for (const folder of standardFolders) {
               const subdirectory = join(rootPath, folder)

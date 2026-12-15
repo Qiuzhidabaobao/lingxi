@@ -262,7 +262,7 @@ export default function PhotoFilterBar({
             清除筛选
           </Button>
           <Button icon={<ReloadOutlined />} loading={loading} onClick={onRefresh}>
-            刷新
+            扫描文件变化
           </Button>
         </Space>
       </div>

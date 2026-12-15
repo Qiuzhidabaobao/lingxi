@@ -1,3 +1,4 @@
+import { visibleSelection } from '@shared/workflow'
 import { photoMime, photoUrl } from '@shared/photoSource'
 import { ADOBE_DESIGN_EXTENSIONS } from '@shared/designDocuments'
 import CategoryPlanButton from '@/features/categories/CategoryPlanButton'
@@ -1290,7 +1291,7 @@ export default function FileLibrary(): JSX.Element {
   const [groupFilter, setGroupFilter] = useState<string>(ALL)
   // 批量选择：开启后卡片 / 行左侧显示 Checkbox；选择结果单独存 Set<string>，不写进 ProjectFile。
   const [selectMode, setSelectMode] = useState(false)
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set<string>())
+  const [allSelectedIds, setSelectedIds] = useState<Set<string>>(() => new Set<string>())
   // 新建 / 重命名汇总文件夹弹窗
   const [createGroupOpen, setCreateGroupOpen] = useState(false)
   const [newGroupName, setNewGroupName] = useState('')
@@ -1519,6 +1520,7 @@ export default function FileLibrary(): JSX.Element {
     })
     return list
   }, [typeFilteredFiles, sortKey, sortOrder])
+  const selectedIds = useMemo(() => visibleSelection(sortedFiles, allSelectedIds), [sortedFiles, allSelectedIds])
 
   // 版本副本 / 分支的家族关系：用当前项目文件列表在渲染端计算，不新增 IPC。
   // 关系字段由主进程复制文件时写入（originFileId / relationKind）。
@@ -3043,7 +3045,7 @@ export default function FileLibrary(): JSX.Element {
           ]}
         />
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void handleRefresh()}>
-          刷新
+          刷新列表
         </Button>
         <Button
           icon={<SyncOutlined />}
@@ -3051,7 +3053,7 @@ export default function FileLibrary(): JSX.Element {
           title="重新扫描项目文件；也可从资源管理器拖入文件导入"
           onClick={() => void handleScan()}
         >
-          重新扫描
+          扫描文件变化
         </Button>
         <Button icon={<FolderOpenOutlined />} onClick={() => void handleOpenProjectDir()}>
           打开文件位置
@@ -3148,10 +3150,11 @@ export default function FileLibrary(): JSX.Element {
           }}
         >
           <Text strong>已选 {selectedIds.size} 个</Text>
+          {allSelectedIds.size > selectedIds.size && <Text type="secondary">另有 {allSelectedIds.size - selectedIds.size} 个在筛选外，已排除</Text>}
           <Button size="small" icon={<CheckSquareOutlined />} onClick={handleSelectAll}>
             全选当前列表
           </Button>
-          <Button size="small" disabled={selectedIds.size === 0} onClick={clearSelection}>
+          <Button size="small" disabled={allSelectedIds.size === 0} onClick={clearSelection}>
             清空选择
           </Button>
           <Dropdown
@@ -3204,7 +3207,7 @@ export default function FileLibrary(): JSX.Element {
               ? '该文件夹还没有文件：勾选文件后点「汇总到文件夹」'
               : hasFilter
                 ? '没有匹配的文件'
-                : '暂无文件，点击「重新扫描」导入项目文件，或从资源管理器拖入文件'
+                : '暂无文件，点击「扫描文件变化」导入项目文件，或从资源管理器拖入文件'
           }
         />
       ) : (

@@ -1,6 +1,6 @@
 {
   "name": "design-file-manager",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "秋栀大宝宝",

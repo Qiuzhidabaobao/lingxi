@@ -119,6 +119,10 @@ export default function PickPackageDialog({
 
   const handleExport = async (): Promise<void> => {
     if (busy) return
+    if (fileIds && !fileIds.length) {
+      message.warning('当前范围没有可导出的照片')
+      return
+    }
     const zipName = `${sanitizeFilePart(studioName) || '选片'}-选片包-${dayjs().format('YYYYMMDD')}.zip`
     setBusy(true)
     try {
@@ -134,7 +138,7 @@ export default function PickPackageDialog({
       const options: PickPackageExportOptions = {
         projectId,
         sessionId,
-        fileIds: fileIds && fileIds.length > 0 ? fileIds : undefined,
+        fileIds,
         longEdge,
         quality,
         watermarkText: watermarkText.trim() || undefined,
@@ -249,8 +253,8 @@ export default function PickPackageDialog({
           <div className="pkg-scroll">
             <Text type="secondary" className="pkg-scope">
               导出范围：
-              {fileIds && fileIds.length > 0
-                ? `已勾选 ${fileIds.length} 张照片`
+              {fileIds
+                ? `本次选择 ${fileIds.length} 张照片`
                 : sessionId
                   ? '当前场次的全部照片'
                   : '项目全部照片'}

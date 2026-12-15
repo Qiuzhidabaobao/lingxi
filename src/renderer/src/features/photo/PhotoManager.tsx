@@ -1,5 +1,6 @@
 // 2026-12-03 · 1.0.0 摄影版统一「图片管理」：合并原「文件库 / 选片台 / 拍摄管理」，提供筛选、批量打标、初筛建议与页内全屏选片。
 // 2026-12-03 · 1.0.1 增加照片右键菜单的三个流程：打开 RAW（按设置直开 / 询问弹窗）、文件标注、修改场次。
+import { visibleSelection } from '@shared/workflow'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -202,7 +203,7 @@ export default function PhotoManager({
   /** 单击高亮的照片 id（卡片描边 + 底部操作条）。 */
   const [activeId, setActiveId] = useState<string | null>(null)
   /** 复选框批量选择（与选片状态是两件事）。 */
-  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
+  const [allCheckedIds, setCheckedIds] = useState<Set<string>>(new Set())
   const [batchLoading, setBatchLoading] = useState<PickStatus | null>(null)
   const [markingStatus, setMarkingStatus] = useState<PickStatus | null>(null)
 
@@ -211,6 +212,9 @@ export default function PhotoManager({
 
   /** 非空时在页面内渲染全屏选片台覆盖层。 */
   const [initialCompare, setInitialCompare] = useState<string[]>()
+  const [scanning, setScanning] = useState(false)
+  const [reviewIds, setReviewIds] = useState<string[]>()
+  const [clientOpen, setClientOpen] = useState(false)
   const [pickerFileId, setPickerFileId] = useState<string | null>(null)
 
   /**
@@ -340,6 +344,22 @@ export default function PhotoManager({
     [projectId]
   )
 
+  const scanChanges = async (): Promise<void> => {
+    if (!projectId || scanning) return
+    setScanning(true)
+    try {
+      const result = await api.projects.scan(projectId)
+      if (!aliveRef.current) return
+      if (result.ok) message.success('扫描完成，正在更新图片列表')
+      else message.error(result.error || '扫描失败')
+      await loadData(true)
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '扫描失败')
+    } finally {
+      setScanning(false)
+    }
+  }
+
   // 切换项目：清空上一次的状态与缓存，再重新取数（loadData 随 projectId 变化重建）。
   useEffect(() => {
     loadSeqRef.current += 1
@@ -379,6 +399,14 @@ export default function PhotoManager({
     thumbInflightRef.current.clear()
     void loadData()
   }, [loadData])
+
+  useEffect(() => {
+    const imported = (event: Event): void => {
+      if ((event as CustomEvent<{ projectId: string }>).detail?.projectId === projectId) void loadData(true)
+    }
+    window.addEventListener('dfm:files-imported', imported)
+    return () => window.removeEventListener('dfm:files-imported', imported)
+  }, [projectId, loadData])
 
   // 只重试网格已请求的图片。整批结束后再取一次元数据，避免每张图都重建筛选和连拍组。
   useEffect(() => window.api.on(EVT.photoProgress, (raw) => {
@@ -438,6 +466,8 @@ export default function PhotoManager({
     })
   }, [files, filters, burstSizes])
 
+  const checkedIds = useMemo(() => visibleSelection(filtered, allCheckedIds), [filtered, allCheckedIds])
+
   /**
    * 筛选指纹：网格只在这个值变化时回到第一批，批量打标不会打断滚动位置。
    * 带上项目 id，切换项目后可见批次从 60 张重新开始，避免沿用上一个项目的滚动深度。
@@ -492,7 +522,7 @@ export default function PhotoManager({
   /** 初筛建议：排除已经是「淘汰」的照片，其余按三条阈值列出。 */
   const cullItems = useMemo<CullSuggestion[]>(() => {
     const items: CullSuggestion[] = []
-    for (const file of files) {
+    for (const file of filtered) {
       const status = statusOf(file)
       if (status === 'rejected') continue
       const reasons = cullReasonsOf(file)
@@ -505,7 +535,7 @@ export default function PhotoManager({
       })
     }
     return items
-  }, [files])
+  }, [filtered])
 
   // 文件列表刷新后，丢弃已不存在的勾选项，避免批量操作带上旧 id。
   useEffect(() => {
@@ -559,12 +589,15 @@ export default function PhotoManager({
   }, [])
 
   const openPicker = useCallback((fileId: string, compare?: string[]): void => {
+    setReviewIds(filtered.map(file => file.id))
     setInitialCompare(compare)
     setPickerFileId(fileId)
-  }, [])
+  }, [filtered])
 
   // 退出选片台后重新取数：用户可能在里面改了选中 / 淘汰 / 备注，网格要跟着刷新。
   const closePicker = useCallback((): void => {
+    setReviewIds(undefined)
+    setClientOpen(false)
     setPickerFileId(null)
     void loadData(true)
   }, [loadData])
@@ -959,6 +992,8 @@ export default function PhotoManager({
     return <Empty style={{ marginTop: 80 }} description="请先在顶部选择项目" />
   }
 
+  if (clientOpen) return <PickerStage projectId={projectId} scopeIds={reviewIds} onExit={closePicker} />
+
   const emptyDescription =
     files.length === 0
       ? '当前项目还没有照片，请把原片放入「原片」目录后重新扫描项目'
@@ -974,15 +1009,19 @@ export default function PhotoManager({
               {projectName || '当前项目'}
             </Text>
             <Text type="secondary" className="photo-header-sub">
-              共 {files.length} 张 · 已选 {selectedCount} 张
+              共 {files.length} 张 · 终选入选 {selectedCount} 张
               {analysis && ` · 后台分析 ${analysis.analyzed + analysis.skipped + analysis.failed}/${analysis.total}`}
             </Text>
           </div>
           <Space wrap>
             {tab === 'images' && <>
               <Button type="primary" disabled={!filtered.length} onClick={() => openPicker(activeFile?.id ?? filtered[0].id)}>
-                进入选片台
+                进入选片台（{filtered.length} 张）
               </Button>
+              <Button onClick={() => {
+                setReviewIds(checkedIds.size ? [...checkedIds] : filtered.map(file => file.id))
+                setClientOpen(true)
+              }}>客户选片（{checkedIds.size || filtered.length} 张）</Button>
               <CategoryPlanButton key={projectId} projectId={projectId} onApplied={() => {
                 patchFilters({ categoryId: ALL_VALUE })
                 void loadData(true)
@@ -1011,11 +1050,18 @@ export default function PhotoManager({
             sessions={sessions}
             filters={filters}
             matchedCount={filtered.length}
-            loading={loading}
+            loading={loading || scanning}
             onChange={patchFilters}
             onReset={resetFilters}
-            onRefresh={() => void loadData()}
+            onRefresh={() => void scanChanges()}
           />
+          {allCheckedIds.size > checkedIds.size && (
+            <Space>
+              <Text type="secondary">另有 {allCheckedIds.size - checkedIds.size} 张在筛选外，不参与批量操作</Text>
+              <Button size="small" onClick={resetFilters}>清除筛选查看勾选</Button>
+              <Button size="small" onClick={() => setCheckedIds(new Set())}>清空全部勾选</Button>
+            </Space>
+          )}
 
           {loadError && !data ? (
             <Alert
@@ -1235,6 +1281,7 @@ export default function PhotoManager({
           <PickerStage
             projectId={projectId}
             initialFileId={pickerFileId}
+            scopeIds={reviewIds}
             initialCompareIds={initialCompare}
             initialFullscreen
             onExit={closePicker}

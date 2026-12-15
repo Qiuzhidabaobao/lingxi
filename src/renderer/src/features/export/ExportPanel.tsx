@@ -5,6 +5,7 @@
 // 导出位置默认取当前项目根目录，导出文件夹名称默认按文件标注 / 范围生成，用户可修改。
 // 印刷交付（标注名「印刷交付」）要求所有文件为 CMYK：主进程拦截时不建导出目录，
 // 只回传不符合的文件，本页整页切换为「印刷交付色彩检查」页，支持重新扫描与重新检查并导出。
+import { brandDeliveryRows, deliveryKey } from '@shared/workflow'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
@@ -110,8 +111,18 @@ export default function ExportPanel(): JSX.Element {
   const [labelId, setLabelId] = useState<string | undefined>(undefined)
   const [files, setFiles] = useState<ProjectFile[]>([])
   const [filesLoading, setFilesLoading] = useState(false)
-  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [allSelectedIds, setSelectedIds] = useState<string[]>([])
   const [keyword, setKeyword] = useState('')
+  const filteredFiles = useMemo(() => {
+    const q = keyword.trim().toLowerCase()
+    return q ? files.filter(f => f.name.toLowerCase().includes(q)) : files
+  }, [files, keyword])
+  const selectedIds = useMemo(() => {
+    const visible = new Set(filteredFiles.map(file => file.id))
+    return allSelectedIds.filter(id => visible.has(id))
+  }, [allSelectedIds, filteredFiles])
+  const plan = useMemo(() => brandDeliveryRows(files, groups, { scope, fileIds: selectedIds, groupId, labelId }),
+    [files, groups, scope, selectedIds, groupId, labelId])
   const [page, setPage] = useState(1)
   // 本次导出实际使用的范围文案：随结果一起展示，改范围后不会与旧结果错位
   const [resultScopeText, setResultScopeText] = useState('')
@@ -239,13 +250,6 @@ export default function ExportPanel(): JSX.Element {
     }
   }, [currentProjectId])
 
-  // 按文件名前端过滤（主进程一次性返回项目文件，列表侧分页渲染）
-  const filteredFiles = useMemo(() => {
-    const q = keyword.trim().toLowerCase()
-    if (!q) return files
-    return files.filter((f) => f.name.toLowerCase().includes(q))
-  }, [files, keyword])
-
   if (!currentProjectId) {
     return <Empty description="请先在左侧选择一个项目" />
   }
@@ -315,6 +319,7 @@ export default function ExportPanel(): JSX.Element {
   /** 组装本次导出的 IPC 参数：范围互斥字段只带对应的那个。 */
   const buildOptions = (): ExportOptions => ({
     projectId: currentProjectId,
+    expectedDelivery: plan.map(file => deliveryKey(file, file.isFinal)),
     includeLinkedImages,
     includeFonts,
     includeVersions,
@@ -347,6 +352,10 @@ export default function ExportPanel(): JSX.Element {
       return
     }
 
+    if (!plan.length) {
+      message.warning('当前范围没有可交付文件，请核对筛选或定稿状态')
+      return
+    }
     const scopeText = buildScopeText()
     const options = buildOptions()
 
@@ -410,8 +419,16 @@ export default function ExportPanel(): JSX.Element {
         return
       }
       // 扫描会更新色彩模式，顺手刷新本地文件列表，返回导出时不是旧数据
-      const filesRes = await api.files.list({ projectId: currentProjectId })
-      if (filesRes.ok && filesRes.data) setFiles(filesRes.data)
+      const [filesRes, groupsRes] = await Promise.all([
+        api.files.list({ projectId: currentProjectId }),
+        api.groups.list(currentProjectId)
+      ])
+      if (!filesRes.ok || !filesRes.data || !groupsRes.ok || !groupsRes.data) {
+        message.error('读取最新交付清单失败，请重新扫描')
+        return
+      }
+      setFiles(filesRes.data)
+      setGroups(groupsRes.data)
       message.success('已重新扫描当前项目')
     } catch (e) {
       message.error(e instanceof Error ? e.message : '重新扫描失败')
@@ -564,7 +581,9 @@ export default function ExportPanel(): JSX.Element {
         </Typography.Text>
       </Card>
 
-      <Card title="导出范围" size="small">
+      <Card title="导出范围" size="small" extra={
+        <Button size="small" disabled={running} loading={scanning} onClick={() => void rescanProject()}>扫描文件变化</Button>
+      }>
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           <Radio.Group value={scope} onChange={(e) => setScope(e.target.value as ExportScope)}>
             <Space direction="vertical" size={4}>
@@ -575,6 +594,17 @@ export default function ExportPanel(): JSX.Element {
               <Radio value="selected">手动选择文件</Radio>
             </Space>
           </Radio.Group>
+          <details>
+            <summary>核对交付清单 · {plan.length} 个文件，定稿使用确认快照，其余使用当前工作稿</summary>
+            <List size="small" dataSource={plan} pagination={{ pageSize: 10 }}
+              renderItem={file => <List.Item>
+                {file.relativePath} · {file.isFinal
+                  ? file.approvedVersion
+                    ? `定稿快照 ${file.approvedVersion.versionId.slice(0, 8)}（${new Date(file.approvedVersion.confirmedAt).toLocaleString()}）`
+                    : '请先确认定稿版本'
+                  : file.offline ? '工作稿离线，跳过' : '当前工作稿'}
+              </List.Item>} />
+          </details>
 
           {scope === 'group' &&
             (groups.length === 0 ? (
@@ -632,10 +662,11 @@ export default function ExportPanel(): JSX.Element {
             <Space direction="vertical" size={8} style={{ width: '100%' }}>
               <Space wrap>
                 <Text>
-                  已选 <Text strong>{selectedIds.length}</Text> / 共 {files.length} 个文件
+                  已选 <Text strong>{selectedIds.length}</Text> / 共 {filteredFiles.length} 个文件
+                  {allSelectedIds.length > selectedIds.length && `，筛选外另有 ${allSelectedIds.length - selectedIds.length} 个已排除`}
                 </Text>
                 <Button size="small" onClick={selectAll}>
-                  全选
+                  全选当前筛选
                 </Button>
                 <Button size="small" onClick={clearSelection}>
                   清空
@@ -765,6 +796,7 @@ export default function ExportPanel(): JSX.Element {
             type="primary"
             icon={<ExportOutlined />}
             loading={running}
+            disabled={scanning || filesLoading || !plan.length}
             onClick={() => void run()}
           >
             开始一键导出

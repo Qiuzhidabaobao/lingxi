@@ -31,6 +31,15 @@ export interface AboutReleaseNote {
 
 export const APP_RELEASE_NOTES: readonly AboutReleaseNote[] = [
   {
+    version: '1.5.0',
+    date: '2026-12-15',
+    items: [
+      '打开项目直达文件库或图片管理。绑定已有目录默认只扫描，批量操作排除筛选外的勾选。',
+      '选片台保留筛选顺序，客户选片可直接发包、导入回传和核对分歧。摄影交付默认仅复制终选入选的原图。',
+      '两种方向都能核对交付清单。支持按定稿、套系或空表报价，对账可限定本项目。'
+    ]
+  },
+  {
     version: '1.4.1',
     date: '2026-12-14',
     items: [

@@ -56,6 +56,7 @@ import {
 } from '@ant-design/icons'
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
+import { photoQuota } from '@shared/workflow'
 import { resolveIndustry } from '@shared/industry'
 import { finalLabelName } from '@/utils/industryLabels'
 import { useQuotationThumbs } from './useQuotationThumbs'
@@ -560,20 +561,35 @@ export default function QuotationPanel(): JSX.Element {
     }
   }
 
-  /** 新建报价表：自动把当前项目的「定稿」文件写进表格，落库后立即进入编辑。 */
-  const createQuotation = async (): Promise<void> => {
+  const createQuotation = async (blank = false): Promise<void> => {
     if (!currentProjectId) return
     setCreating(true)
     try {
-      const filesResult = await api.files.list({ projectId: currentProjectId })
-      if (!aliveRef.current) return
-      if (!filesResult.ok || !filesResult.data) {
-        message.error(filesResult.error || '加载项目文件失败')
-        return
-      }
-      const finals = filesResult.data.filter((f) => f.isFinal)
-      if (finals.length === 0) {
-        message.warning(`当前项目暂无「${finalLabelName()}」文件，将创建空白报价表`)
+      const rows: QuotationRow[] = []
+      if (!blank && isPhoto) {
+        const result = await api.picker.data(currentProjectId)
+        if (!aliveRef.current) return
+        if (!result.ok || !result.data) throw new Error(result.error || '读取套系信息失败')
+        const { files, config } = result.data
+        const { included, selected, extraPrice: price, extra, amount } = photoQuota(files, config)
+        rows.push({ ...emptyRow(), name: '摄影套系', size: `${included} 张` })
+        if (amount !== null) {
+          const add = await modal.confirm({
+            title: '将加片费用加入报价？',
+            content: `终选入选 ${selected} 张，套系含 ${included} 张。加片 ${extra} 张 × ¥${price}，合计 ¥${amount.toFixed(2)}。`,
+            okText: '加入加片费用', cancelText: '仅创建套系', autoFocusButton: 'cancel'
+          })
+          if (!aliveRef.current) return
+          if (add) rows.push({ ...emptyRow(), name: '加片', unitPrice: price, quantity: extra })
+        }
+      } else if (!blank) {
+        const result = await api.files.list({ projectId: currentProjectId })
+        if (!aliveRef.current) return
+        if (!result.ok || !result.data) throw new Error(result.error || '加载项目文件失败')
+        for (const file of result.data) {
+          if (file.isFinal) rows.push({ ...emptyRow(), fileId: file.id, name: file.name })
+        }
+        if (!rows.length) message.info('项目暂无定稿，已改用空白报价表')
       }
 
       const now = Date.now()
@@ -587,15 +603,7 @@ export default function QuotationPanel(): JSX.Element {
           // 默认使用软件级「我的 LOGO」；没有上传时保持 undefined
           logoDataUrl: appLogoDataUrl || undefined
         },
-        rows: finals.map((f) => ({
-          id: crypto.randomUUID(),
-          fileId: f.id,
-          name: f.name,
-          material: '',
-          size: '',
-          unitPrice: 0,
-          quantity: 1
-        })),
+        rows,
         createdAt: now,
         updatedAt: now
       }
@@ -606,9 +614,7 @@ export default function QuotationPanel(): JSX.Element {
         message.error(saved.error || '创建报价表失败')
         return
       }
-      if (finals.length > 0) {
-        message.success(`已把 ${finals.length} 个「${finalLabelName()}」文件写入报价表`)
-      }
+      if (!isPhoto && rows.length) message.success(`已带入 ${rows.length} 个定稿文件`)
       setDraft(saved.data)
       setDirty(false)
       setEditorOpen(true)
@@ -1283,14 +1289,12 @@ export default function QuotationPanel(): JSX.Element {
               <Text type="secondary">{currentProjectName}</Text>
             ) : null}
           </Space>
-          <Button
-            type="primary"
-            icon={<PlusOutlined />}
-            loading={creating}
-            onClick={() => void createQuotation()}
-          >
-            新建报价表
-          </Button>
+          <Space>
+            <Button disabled={creating} onClick={() => void createQuotation(true)}>空白报价</Button>
+            <Button type="primary" icon={<PlusOutlined />} loading={creating} onClick={() => void createQuotation()}>
+              {isPhoto ? '套系报价' : '从定稿新建报价'}
+            </Button>
+          </Space>
         </div>
       </Card>
 
@@ -1332,7 +1336,7 @@ export default function QuotationPanel(): JSX.Element {
             emptyText: (
               <Empty
                 image={Empty.PRESENTED_IMAGE_SIMPLE}
-                description="还没有报价单，点击右上角「新建报价表」"
+                description="还没有报价单，可从右上角新建"
               />
             )
           }}

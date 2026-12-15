@@ -21,20 +21,17 @@ import {
   type ProjectFile
 } from '@shared/types'
 import { resolveIndustry } from '@shared/industry'
-import { store } from '@/store'
+import { deliveryKey, photoDeliveryRows, verifyDelivery } from '@shared/workflow'
 import { EXPORT_MARKER_NAME } from '@/export'
-import { collapsePhotoPairs } from '@/photo/pairs'
 import { encodeJpeg } from '@/media/encode'
 import { roleLabelIds } from '@/industry/roles'
 import { writeDeliveryCopy } from './delivery'
 import { cleanSegment, pathKey, reserveFilePath } from './naming'
 import {
-  compareByPath,
+  photoFilesOf,
   findProject,
-  isPhotoFile,
   projectRootOf,
-  sessionNameMap,
-  statusOrUnmarked
+  sessionNameMap
 } from '@/pick/repository'
 import {
   isPathInside,
@@ -73,6 +70,7 @@ let confirmedTargetDir: string | null = null
 
 /** 归一化后的导出参数：所有字段都已按白名单 / 范围夹取。 */
 interface NormalizedOptions {
+  expectedDelivery: unknown
   projectId: string
   scope: PhotoExportScope
   sessionId?: string
@@ -272,6 +270,7 @@ function normalizeOptions(raw: unknown): NormalizedOptions {
 
   return {
     projectId,
+    expectedDelivery: input.expectedDelivery,
     scope,
     sessionId,
     targetDir,
@@ -312,30 +311,6 @@ function normalizeWatermark(raw: unknown): PhotoExportWatermark | null {
   return opacity === undefined
     ? { text, position: position as PhotoExportWatermark['position'] }
     : { text, position: position as PhotoExportWatermark['position'], opacity }
-}
-
-/** 按范围筛照片：selected / backup 认终选轨优先、本地轨兜底；final 认 isFinal 或 final 角色标注。 */
-function resolveScopePhotos(
-  photos: ProjectFile[],
-  scope: PhotoExportScope,
-  sessionId: string | undefined,
-  industry: 'brand' | 'photo'
-): ProjectFile[] {
-  if (scope === 'all') return photos
-  if (scope === 'session') {
-    if (!sessionId) return []
-    return photos.filter((file) => file.sessionId === sessionId)
-  }
-  if (scope === 'selected' || scope === 'backup') {
-    return photos.filter(
-      (file) =>
-        statusOrUnmarked(file.picks?.effective?.status ?? file.picks?.local?.status) === scope
-    )
-  }
-  const finalIds = new Set(roleLabelIds('final', industry))
-  return photos.filter(
-    (file) => file.isFinal || file.labelIds.some((id) => finalIds.has(id))
-  )
 }
 
 /** 小并发池：每个 worker 顺序处理自己的文件；单张失败由 worker 自己记 skipped。 */
@@ -438,13 +413,10 @@ async function runPhotoExport(raw: unknown): Promise<PhotoExportResult> {
   if (industry !== 'photo') throw new Error('当前项目不是摄影项目')
   const projectRoot = projectRootOf(project)
 
-  // 只导出项目内、未离线的照片；RAW + 同名 JPG 折叠成一张，顺序按相对路径自然排序。
-  const allPhotos = collapsePhotoPairs(
-    store.data.files.filter((file) => file.projectId === project.id && !file.offline)
-  )
-    .filter(isPhotoFile)
-    .sort(compareByPath)
-  const photos = resolveScopePhotos(allPhotos, options.scope, options.sessionId, industry)
+  // 和选片台一样先合并 RAW/JPG，再排除离线代表，避免意外把 RAW 当 JPG 交付。
+  const photos = photoDeliveryRows(photoFilesOf(project.id), options.scope, options.sessionId,
+    new Set(roleLabelIds('final', industry))).filter(file => !file.offline)
+  verifyDelivery(options.expectedDelivery, photos.map(file => deliveryKey(file)))
   if (photos.length === 0) throw new Error('没有符合条件的照片')
   if (photos.length > MAX_EXPORT_PHOTOS) {
     throw new Error(`一次最多导出 ${MAX_EXPORT_PHOTOS} 张照片，请先按场次或选片范围筛选`)

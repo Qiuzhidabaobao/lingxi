@@ -367,8 +367,12 @@ export default function ExternalFileDrop({
             ),
             onOk: () => {
               const state = useAppStore.getState()
-              state.setProject(first.projectId, first.projectName)
-              state.setFeature('projects')
+              const project = state.projects.find(item => item.id === first.projectId)
+              if (project) state.openProject(project)
+              else void state.refreshProjects().then(list => {
+                const imported = list.find(item => item.id === first.projectId)
+                if (imported) state.openProject(imported)
+              })
             }
           })
         } else if (failures.length > 0) {

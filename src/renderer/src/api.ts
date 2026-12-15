@@ -88,7 +88,7 @@ export const api = {
       /** 留空时主进程会弹窗询问创建位置，并按项目名称自动建文件夹。 */
       rootPath?: string
       description?: string
-      /** 是否在源文件目录下同时创建「链接图 / 资料 / 设计源文件」标准文件夹（默认创建）。 */
+      /** 新建目录时默认补建行业标准文件夹，绑定已有目录时默认不补建。 */
       createFolders?: boolean
       /** 项目所属行业；缺省取设置里的 defaultIndustry（再缺省 brand）。 */
       industry?: Industry

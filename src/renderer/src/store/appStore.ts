@@ -1,4 +1,5 @@
 // 2026-12-02 · 0.31.2 记住退出时的项目，下次启动自动恢复。
+import { projectHome } from '@shared/workflow'
 import { create } from 'zustand'
 import { api } from '@/api'
 import { DEFAULT_CANVAS_SHORTCUTS } from '@shared/canvasShortcuts'
@@ -52,6 +53,7 @@ interface AppState {
   projectsLoading: boolean
   /** 无限画布快捷键：App 启动时读取设置，设置页保存后同步过来。 */
   canvasShortcuts: CanvasShortcutMap
+  openProject: (project: Project) => void
   setProject: (id: string | null, name?: string) => void
   setFeature: (key: string) => void
   showAccountingOrder: (id: string) => void
@@ -71,6 +73,11 @@ export const useAppStore = create<AppState>((set) => ({
   projects: [],
   projectsLoading: false,
   canvasShortcuts: { ...DEFAULT_CANVAS_SHORTCUTS },
+  openProject: (project) => {
+    writeLastProject(project.id, project.name)
+    set({ currentProjectId: project.id, currentProjectName: project.name,
+      activeFeature: projectHome(project.industry), accountingOrderId: null })
+  },
   setProject: (id, name = '') => {
     writeLastProject(id, name)
     set({ currentProjectId: id, currentProjectName: name })

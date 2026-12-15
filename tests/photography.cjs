@@ -21,6 +21,7 @@ esbuild.buildSync({
         INDUSTRY_PROFILES, resolveIndustry, standardFoldersFor, protectedLabelNames,
         allLabelSeeds, roleLabelName, quotationColumnsFor, canvasEnabledFor
       } from './src/shared/industry'
+      export * from './src/shared/workflow'
       export { store } from './src/main/store'
       export {
         recomputeAllFinalFlags, roleLabelId, hasRoleLabel, projectIndustry
@@ -155,6 +156,46 @@ test('语义角色：品牌「定稿」与摄影「已交付」互不串味，�
   assert.equal(converted['fp-brand-final'], true)
 })
 
+test('项目入口、勾选范围与选片顺序在两方向一致', () => {
+  assert.equal(app.projectHome('photo'), 'photo')
+  assert.equal(app.projectHome(undefined), 'files')
+  const files = [{ id: 'a' }, { id: 'b' }, { id: 'c' }]
+  const checked = new Set(['c', 'b'])
+  assert.deepEqual([...app.visibleSelection(files.slice(0, 1), checked)], [])
+  assert.deepEqual([...app.visibleSelection(files, checked)], ['b', 'c'])
+  const updated = { id: 'a', picks: { local: { status: 'backup' } } }
+  assert.deepEqual(app.inReviewOrder([updated, ...files.slice(1)], ['c', 'a', 'gone']), [files[2], updated])
+  assert.deepEqual(app.inReviewOrder(files, []), [])
+})
+
+test('终选决定交付范围，本地打标不会覆盖客户结果，空范围保持为空', () => {
+  const client = { id: 'c', picks: { effective: { status: 'backup' }, local: { status: 'selected' } } }
+  const mine = { id: 'm', picks: { local: { status: 'selected' } } }
+  assert.deepEqual(app.photoQuota([client, mine], { includedCount: 0, extraPrice: 19.9 }),
+    { selected: 1, included: 0, extra: 1, extraPrice: 19.9, amount: 19.9 })
+  assert.equal(app.photoQuota([client, mine], { includedCount: 1, extraPrice: 30 }).amount, null)
+  assert.ok(app.hasPickDifference(client))
+  assert.equal(app.hasPickDifference(mine), false)
+  assert.deepEqual(app.photoDeliveryRows([client], 'selected'), [])
+  assert.deepEqual(app.photoDeliveryRows([client, mine], 'selected'), [mine])
+  assert.deepEqual(app.photoDeliveryRows([client, mine], 'session'), [])
+})
+
+test('交付清单检查替换、改版和空选，品牌按定稿快照而非工作稿识别', () => {
+  const file = { id: 'a', isFinal: true, approvedVersion: { versionId: 'v1', sha256: 'hash' } }
+  const draft = { id: 'b' }
+  assert.deepEqual(app.brandDeliveryRows([file, draft], [], {}), [file])
+  assert.deepEqual(app.brandDeliveryRows([file, draft], [], { scope: 'selected', fileIds: [] }), [])
+  assert.deepEqual(app.brandDeliveryRows([file, draft], [], { scope: 'group', groupId: 'gone' }), [])
+  const before = app.deliveryKey(file, true)
+  assert.equal(app.deliveryKey({ ...file, mtime: 25 }, true), before)
+  const next = app.deliveryKey({ ...file, approvedVersion: { versionId: 'v2', sha256: 'hash' } }, true)
+  assert.throws(() => app.verifyDelivery([before], [next]), /清单/)
+  assert.throws(() => app.verifyDelivery([], [next]), /清单/)
+  assert.throws(() => app.verifyDelivery([before, next], [next, before]), /清单/)
+  app.verifyDelivery([before, next], [next, before], false)
+})
+
 test('选片三方合并：单边改动自动采纳，双改不一致才进冲突', () => {
   assert.equal(app.compareTracks('unmarked', 'unmarked', 'selected'), 'auto-client')
   assert.equal(app.compareTracks('unmarked', 'selected', 'selected'), 'same')
@@ -274,7 +315,16 @@ test('摄影一键导出集成：勾选高清交付图写出原图副本，不�
   const chosen = await internals.chooseTargetDir({ sender: fixture.contents })
   assert.equal(chosen, targetDir)
 
+  const options = { projectId: 'p-export', scope: 'all', targetDir, includeDelivery: true,
+    includePreview: false, format: 'original', quality: 80, longEdge: 0 }
+  await assert.rejects(internals.runPhotoExport({ ...options, expectedDelivery: ['stale'] }), /清单/)
+  const raw = app.store.data.files[0]
+  app.store.data.files.push({ ...raw, id: 'jpeg', name: 'IMG_0042.jpg', relativePath: 'IMG_0042.jpg', ext: '.jpg', offline: true })
+  await assert.rejects(internals.runPhotoExport(options), /没有符合条件/)
+  app.store.data.files.pop()
+  assert.equal(fs.readdirSync(targetDir).length, 0)
   const result = await internals.runPhotoExport({
+    expectedDelivery: [app.deliveryKey(raw)],
     projectId: 'p-export',
     scope: 'all',
     targetDir,

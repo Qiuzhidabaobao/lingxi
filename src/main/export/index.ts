@@ -29,6 +29,7 @@ import {
 import { store } from '@/store'
 import { roleLabelName } from '@shared/industry'
 import { projectIndustry, roleLabelIds } from '@/industry/roles'
+import { deliveryKey, verifyDelivery } from '@shared/workflow'
 import { approvedSnapshot, hasFinalLabel, versionSnapshotPath } from '@/files/approvedVersion'
 import { sha256File } from '@/util/fileDigest'
 import { confirmExport } from '@/util/exportConfirmation'
@@ -288,6 +289,7 @@ async function runExport(options: ExportOptions, window: BrowserWindow): Promise
   // 1. 按导出范围解析文件集合
   const { scope, files: exportFiles, scopeLabel } = structuredClone(resolveExportFiles(options))
   const isFinalScope = scope === 'final'
+  verifyDelivery(options.expectedDelivery, exportFiles.map(file => deliveryKey(file, hasFinalLabel(file))), false)
 
   // 2. 目标目录：缺省（一键导出）默认是项目根目录，也可以来自主进程的目录对话框。
   // 项目根目录由项目记录确定，不需要对话框确认；项目内的其它目录、项目外的任意目录，

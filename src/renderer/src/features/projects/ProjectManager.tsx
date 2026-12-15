@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
   Card,
+  Checkbox,
   Form,
   Input,
   Button,
@@ -35,6 +36,7 @@ interface CreateFormValues {
   name: string
   /** 留空时由主进程弹窗询问创建位置，并按项目名称自动建文件夹 */
   rootPath?: string
+  createFolders?: boolean
   description?: string
   industry?: Industry
 }
@@ -53,6 +55,7 @@ export default function ProjectManager(): JSX.Element {
   const [editing, setEditing] = useState<Project | null>(null)
   /** 新建项目默认方向：来自设置，未设置时 brand。 */
   const [defaultIndustry, setDefaultIndustry] = useState<Industry>('brand')
+  const bindingFolder = Boolean(Form.useWatch('rootPath', createForm)?.trim())
   const createIndustry = resolveIndustry(Form.useWatch('industry', createForm) ?? defaultIndustry)
   /** 待删除的项目：非空时打开「保留文件 / 删除文件」三选一弹窗 */
   const [deleteTarget, setDeleteTarget] = useState<Project | null>(null)
@@ -186,6 +189,7 @@ export default function ProjectManager(): JSX.Element {
       name: values.name,
       // 留空则交给主进程弹窗询问位置，不在渲染端兜底成某个默认路径
       rootPath: values.rootPath?.trim() || undefined,
+      createFolders: !values.rootPath?.trim() || values.createFolders === true,
       description: values.description?.trim() || undefined,
       industry: values.industry ?? defaultIndustry
     })
@@ -220,6 +224,8 @@ export default function ProjectManager(): JSX.Element {
       message.warning(scan.error || '自动扫描失败，可稍后在项目列表点「重新扫描」')
     }
     await loadProjects()
+    const state = useAppStore.getState()
+    if (state.currentProjectId === project.id && state.activeFeature === 'projects') state.openProject(project)
   }
 
   const openEdit = (p: Project): void => {
@@ -374,16 +380,14 @@ export default function ProjectManager(): JSX.Element {
       width: 150,
       align: 'right',
       render: (_, p) => {
-        const isCurrent = currentProjectId === p.id
         return (
           <Space size={0}>
-            <Tooltip title={isCurrent ? '当前项目' : '设为当前'}>
+            <Tooltip title="打开项目">
               <Button
                 size="small"
                 type="text"
-                disabled={isCurrent}
                 icon={<CheckCircleOutlined />}
-                onClick={() => setProject(p.id, p.name)}
+                onClick={() => useAppStore.getState().openProject(p)}
               />
             </Tooltip>
             <Tooltip title="编辑">
@@ -517,8 +521,11 @@ export default function ProjectManager(): JSX.Element {
           </div>
           {/* 项目目录留空时的行为说明：浅色小字，说明弹窗选择 + 按项目名称建文件夹 */}
           <div style={{ fontSize: 12, color: 'rgba(0, 0, 0, 0.45)', marginTop: -8 }}>
-            不填则点击「创建项目」后弹窗选择位置（默认位置），并自动创建以项目名称命名的文件夹；
-            项目文件夹会自动创建「{standardFoldersFor(createIndustry).join(' / ')}」子文件夹
+            {bindingFolder ? (
+              <Form.Item name="createFolders" valuePropName="checked" noStyle>
+                <Checkbox>接管已有目录时补建「{standardFoldersFor(createIndustry).join(' / ')}」子目录（默认只扫描）</Checkbox>
+              </Form.Item>
+            ) : <>创建时选择上级目录，按项目名称新建文件夹及「{standardFoldersFor(createIndustry).join(' / ')}」子目录。也可以将项目包 ZIP 拖入窗口导入。</>}
           </div>
         </Form>
       </Card>

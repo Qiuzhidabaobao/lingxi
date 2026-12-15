@@ -188,6 +188,7 @@ export interface PhotoExportWatermark {
 }
 
 export interface PhotoExportOptions {
+  expectedDelivery?: string[]
   projectId: string
   scope: PhotoExportScope
   sessionId?: string
@@ -554,6 +555,7 @@ export const EVT = {
 export type ExportScope = 'final' | 'all' | 'selected' | 'group' | 'label'
 
 export interface ExportOptions {
+  expectedDelivery?: string[]
   projectId: string
   includeLinkedImages: boolean
   includeFonts: boolean

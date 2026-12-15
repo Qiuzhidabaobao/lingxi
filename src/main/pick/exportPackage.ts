@@ -147,9 +147,10 @@ function normalizeExportOptions(raw: unknown): NormalizedExportOptions {
       if (typeof id !== 'string' || !id || seen.has(id)) continue
       seen.add(id)
       out.push(id)
-      if (out.length >= MAX_EXPORT_PHOTOS) break
+      if (out.length > MAX_EXPORT_PHOTOS) throw new Error(`一次最多导出 ${MAX_EXPORT_PHOTOS} 张照片`)
     }
-    fileIds = out.length ? out : undefined
+    if (!out.length) throw new Error('本次选择没有可导出的照片')
+    fileIds = out
   } else if (input.fileIds !== undefined && input.fileIds !== null) {
     throw new Error('要导出的照片列表格式不正确')
   }
@@ -396,6 +397,7 @@ export async function runPickExport(raw: unknown, parent: BrowserWindow | null):
   if (options.fileIds) {
     const allowed = new Set(options.fileIds)
     files = files.filter((file) => allowed.has(file.id))
+    if (files.length !== allowed.size) throw new Error('选片范围已变化，请刷新后重新核对')
   }
   if (files.length === 0) {
     throw new Error(options.sessionId ? '该场次下没有可导出的照片' : '项目里没有可导出的照片')

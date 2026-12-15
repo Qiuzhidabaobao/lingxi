@@ -1,4 +1,5 @@
 // 2026-12-03 · 1.0.0 摄影版选片台：分场次 / 分状态浏览，键盘四态打标、批量操作、并排对比与大图预览，并接入选片包导出 / 回传。
+import { effectiveStatus as statusOf, hasPickDifference, inReviewOrder, photoQuota, visibleSelection } from '@shared/workflow'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -69,7 +70,7 @@ const THUMB_CONCURRENCY = 4
 /** 场次下拉里代表「全部场次」的哨兵值。 */
 const ALL_SESSIONS = '__all__'
 
-type StatusFilter = 'all' | PickStatus
+type StatusFilter = 'all' | 'different' | PickStatus
 
 interface StatusMeta {
   label: string
@@ -98,16 +99,12 @@ const FILTER_OPTIONS: Array<{ label: string; value: StatusFilter }> = [
   { label: '未标', value: 'unmarked' },
   { label: '选中', value: 'selected' },
   { label: '备选', value: 'backup' },
-  { label: '淘汰', value: 'rejected' }
+  { label: '淘汰', value: 'rejected' },
+  { label: '我选与终选不同', value: 'different' }
 ]
 
 /** 最近一次成功提示的时间：单张打标时按 1.2s 节流，批量 / 备注保存强制提示。 */
 const TOAST_INTERVAL = 1200
-
-/** 当前生效状态：终选优先，其次本地轨，都没有时视为未标。 */
-function statusOf(file: ProjectFile): PickStatus {
-  return file.picks?.effective?.status ?? file.picks?.local?.status ?? 'unmarked'
-}
 
 /** 本地备注：与客户备注分开，优先读本地轨 note，旧数据回退到 pickNote。 */
 function localNoteOf(file: ProjectFile): string {
@@ -239,6 +236,7 @@ const PickCard = memo(function PickCard({
 export interface PickerStageProps {
   /** 可选：不传时回退到全局当前项目，方便菜单注册表统一渲染。 */
   projectId?: string | null
+  scopeIds?: string[]
   initialCompareIds?: string[]
   /** 从图片管理进入时，直接定位到这张照片。 */
   initialFileId?: string
@@ -252,6 +250,7 @@ export default function PickerStage({
   projectId: projectIdProp,
   initialFileId,
   initialCompareIds,
+  scopeIds,
   initialFullscreen = false,
   onExit
 }: PickerStageProps): JSX.Element {
@@ -268,7 +267,7 @@ export default function PickerStage({
   const [visibleCount, setVisibleCount] = useState(PAGE_STEP)
 
   /** 复选框勾选（批量操作 / 对比用），与「选中」选片状态是两件事。 */
-  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set())
+  const [allCheckedIds, setCheckedIds] = useState<Set<string>>(new Set())
   const [activeId, setActiveId] = useState<string | null>(null)
   const [previewOpen, setPreviewOpen] = useState(true)
   const [zoomOpen, setZoomOpen] = useState(false)
@@ -461,7 +460,8 @@ export default function PickerStage({
   // -------------------------------------------------------------------
   // 派生数据：场次计数 / 筛选结果 / 额度
   // -------------------------------------------------------------------
-  const files = data?.files ?? []
+  const files = useMemo(() => inReviewOrder(data?.files ?? [], scopeIds), [data, scopeIds])
+  const [zoomIds, setZoomIds] = useState<string[]>()
   const sessions = data?.sessions ?? []
   const config = data?.config ?? {}
 
@@ -499,14 +499,21 @@ export default function PickerStage({
   )
 
   const filtered = useMemo(() => {
+    if (zoomOpen && zoomIds) return inReviewOrder(files, zoomIds)
     const keyword = search.trim().toLowerCase()
     return files.filter((file) => {
       if (sessionId !== ALL_SESSIONS && file.sessionId !== sessionId) return false
-      if (statusFilter !== 'all' && statusOf(file) !== statusFilter) return false
+      if (statusFilter === 'different') {
+        if (!hasPickDifference(file)) return false
+      } else if (statusFilter !== 'all' && statusOf(file) !== statusFilter) return false
       if (keyword && !file.name.toLowerCase().includes(keyword)) return false
       return true
     })
-  }, [files, sessionId, statusFilter, search])
+  }, [files, sessionId, statusFilter, search, zoomOpen, zoomIds])
+
+  const checkedIds = useMemo(() => visibleSelection(filtered, allCheckedIds), [filtered, allCheckedIds])
+  const packageIds = useMemo(() => allCheckedIds.size ? [...checkedIds] : filtered.map(file => file.id),
+    [allCheckedIds, checkedIds, filtered])
 
   const visible = useMemo(
     () => filtered.slice(0, visibleCount),
@@ -514,8 +521,8 @@ export default function PickerStage({
   )
 
   const activeFile = useMemo(
-    () => (activeId ? files.find((file) => file.id === activeId) ?? null : null),
-    [files, activeId]
+    () => (activeId ? filtered.find((file) => file.id === activeId) ?? null : null),
+    [filtered, activeId]
   )
   const activeFileId = activeFile?.id ?? null
 
@@ -525,9 +532,9 @@ export default function PickerStage({
     return filtered.slice(start, start + 9)
   }, [activeIndex, filtered])
   const startComparison = useCallback((left: string, right: string): void => {
-    if (left === right || !files.some(file => file.id === right)) return
+    if (left === right || !filtered.some(file => file.id === right)) return
     setCompareIds([left, right])
-  }, [files])
+  }, [filtered])
 
   // 当前照片被筛选 / 删除后自动退出全屏，避免停在一张空白大图上。
   useEffect(() => {
@@ -536,15 +543,7 @@ export default function PickerStage({
     if (initialFullscreen) onExit?.()
   }, [zoomOpen, activeFile, initialFullscreen, onExit])
 
-  const quota = useMemo(() => {
-    const selected = files.filter((file) => statusOf(file) === 'selected').length
-    const included = data?.config?.includedCount ?? 0
-    const extraPrice = data?.config?.extraPrice
-    const extra = included > 0 ? Math.max(0, selected - included) : 0
-    const amount =
-      extra > 0 && typeof extraPrice === 'number' && extraPrice > 0 ? extra * extraPrice : null
-    return { selected, included, extra, extraPrice: extraPrice ?? 0, amount }
-  }, [files, data])
+  const quota = useMemo(() => photoQuota(data?.files ?? [], data?.config ?? {}), [data])
 
   // 筛选条件变化后回到第一批，避免停留在旧的位置。
   useEffect(() => {
@@ -653,7 +652,7 @@ export default function PickerStage({
   // 键盘导航 / 打标：焦点在输入框或弹层里时不拦截，避免和表单控件抢按键。
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (compareIds || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+      if (packageOpen || importOpen || roundsOpen || compareIds || event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
       const target = event.target
       if (target instanceof HTMLElement) {
         const tagName = target.tagName.toLowerCase()
@@ -719,7 +718,7 @@ export default function PickerStage({
     return () => window.removeEventListener('keydown', handleKeyDown)
     // setSingleStatus 在下方定义，闭包引用的是最新渲染的函数；依赖列表保持事件监听按需重建。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, filtered, activeId, activeFile, noteDraft, zoomOpen, compareIds, previewOpen, visibleCount, initialFullscreen, onExit])
+  }, [data, filtered, activeId, activeFile, noteDraft, zoomOpen, compareIds, packageOpen, importOpen, roundsOpen, previewOpen, visibleCount, initialFullscreen, onExit])
 
   const notify = useCallback((text: string, force = false): void => {
     const now = Date.now()
@@ -799,9 +798,10 @@ export default function PickerStage({
   }, [])
 
   const openZoom = useCallback((fileId: string): void => {
+    setZoomIds(filtered.map(file => file.id))
     setActiveId(fileId)
     setZoomOpen(true)
-  }, [])
+  }, [filtered])
 
   /** 关闭全屏：作为图片管理入口时直接返回，不再露出选片台页面。 */
   const closeFullscreen = useCallback((): void => {
@@ -812,9 +812,13 @@ export default function PickerStage({
   // 图片管理入口在数据就绪后打开全屏选片。
   useEffect(() => {
     if (!initialFullscreen || !initialFileId || !data) return
-    if (!files.some((file) => file.id === initialFileId)) return
+    if (!files.some((file) => file.id === initialFileId)) {
+      message.warning('照片已不在项目中，请重新选择')
+      onExit?.()
+      return
+    }
     setZoomOpen(true)
-  }, [initialFullscreen, initialFileId, data, files])
+  }, [initialFullscreen, initialFileId, data, files, onExit])
 
   const selectAllFiltered = useCallback((): void => {
     setCheckedIds(new Set(filtered.map((file) => file.id)))
@@ -946,7 +950,7 @@ export default function PickerStage({
           <Button icon={<ArrowLeftOutlined />} onClick={onExit}>
             返回图片管理
           </Button>
-          <Text type="secondary">选片台 · 双击图片进入全屏，1 / 2 / 3 / 0 快捷标注</Text>
+          <Text type="secondary">客户选片 · 发包限本次带入的 {files.length} 张，回传与批次记录按整个项目处理</Text>
         </div>
       )}
       <Card className="picker-toolbar" size="small" styles={{ body: { padding: 12 } }}>
@@ -981,7 +985,7 @@ export default function PickerStage({
           <Space wrap size={8} className="picker-toolbar-right">
             <div className={`picker-quota${quota.extra > 0 ? ' is-over' : ''}`}>
               <span>
-                已选 <b>{quota.selected}</b> / 含 {quota.included} 张
+                项目终选 <b>{quota.selected}</b> / 含 {quota.included} 张
               </span>
               {quota.extra > 0 && (
                 <span className="picker-quota-extra">
@@ -990,7 +994,7 @@ export default function PickerStage({
                 </span>
               )}
             </div>
-            <Button type="primary" icon={<ExportOutlined />} onClick={() => setPackageOpen(true)}>
+            <Button type="primary" icon={<ExportOutlined />} disabled={!packageIds.length} onClick={() => setPackageOpen(true)}>
               导出选片包
             </Button>
             <Button
@@ -1022,13 +1026,13 @@ export default function PickerStage({
         </div>
 
         <div className="picker-bulkbar">
-          <Text type="secondary">已勾选 {checkedIds.size} 张</Text>
+          <Text type="secondary">已勾选 {checkedIds.size} 张{allCheckedIds.size > checkedIds.size && `，筛选外另有 ${allCheckedIds.size - checkedIds.size} 张已排除`}</Text>
           <Button size="small" disabled={filtered.length === 0} onClick={selectAllFiltered}>
             全选当前筛选
           </Button>
           <Button
             size="small"
-            disabled={checkedIds.size === 0}
+            disabled={allCheckedIds.size === 0}
             onClick={() => setCheckedIds(new Set())}
           >
             清空选择
@@ -1110,7 +1114,7 @@ export default function PickerStage({
                 style={{ marginTop: 56 }}
                 description={
                   files.length === 0
-                    ? '当前项目还没有照片，请先在文件库扫描项目'
+                    ? '本次范围没有照片，请返回图片管理调整筛选或扫描文件变化'
                     : '没有符合筛选条件的照片'
                 }
               />
@@ -1169,7 +1173,7 @@ export default function PickerStage({
                   <div
                     className="picker-preview-image"
                     title="双击查看大图"
-                    onDoubleClick={() => setZoomOpen(true)}
+                    onDoubleClick={() => openZoom(activeFile.id)}
                   >
                     {activeBig ? (
                       <img key={activeFile.id} src={activeBig} alt={activeFile.name} onError={handleImageError} draggable={false} />
@@ -1305,6 +1309,7 @@ export default function PickerStage({
             <div className="picker-fs-top-actions">
               {fileTypeOf(activeFile.ext).key === 'raw' && <span>相机内嵌预览</span>}
               <Button size="small" onClick={() => openOriginal(activeFile.id)}>打开原图</Button>
+              {hasPickDifference(activeFile) && <span>我选 · {STATUS_META[activeFile.picks?.local?.status ?? 'unmarked'].label}</span>}
               <span
                 className="picker-fs-status"
                 style={{ background: STATUS_META[statusOf(activeFile)].color }}
@@ -1452,7 +1457,9 @@ export default function PickerStage({
         items={compareFiles.map((file) => ({
           id: file.id,
           name: file.name,
-          status: STATUS_META[file.picks?.local?.status ?? statusOf(file)].label,
+          status: hasPickDifference(file)
+            ? `我选 ${STATUS_META[file.picks?.local?.status ?? 'unmarked'].label} / 终选 ${STATUS_META[statusOf(file)].label}`
+            : STATUS_META[statusOf(file)].label,
           failed: bigErrors[file.id],
           src: bigImages[file.id] ?? ''
         }))}
@@ -1493,7 +1500,7 @@ export default function PickerStage({
         open={packageOpen}
         projectId={projectId}
         sessionId={sessionId === ALL_SESSIONS ? undefined : sessionId}
-        fileIds={checkedIds.size > 0 ? [...checkedIds] : undefined}
+        fileIds={packageIds}
         config={config}
         onClose={() => setPackageOpen(false)}
         onExported={() => {

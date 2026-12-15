@@ -20,6 +20,8 @@ function fulfillment(order: CustomerOrder): { text: string; color: string } {
 }
 
 export default function AccountingPanel(): JSX.Element {
+  const projectId = useAppStore(state => state.currentProjectId)
+  const [onlyCurrent, setOnlyCurrent] = useState(false)
   const target = useAppStore((state) => state.accountingOrderId)
   const goToQuotation = useAppStore((state) => state.setFeature)
   const [data, setData] = useState<AccountingData>(EMPTY)
@@ -50,13 +52,15 @@ export default function AccountingPanel(): JSX.Element {
     const order = data.orders.find((entry) => entry.id === target)
     if (!order) return
     handledTarget.current = target
+    setOnlyCurrent(order.projectId === projectId)
     setCustomerId(order.customerId)
     setSelected({ id: target, tab: 'production' })
-  }, [target, loading, data.orders])
+  }, [target, loading, data.orders, projectId])
 
   const customerMap = useMemo(() => new Map(data.customers.map((customer) => [customer.id, customer])), [data.customers])
   const searchTerm = search.trim().toLowerCase()
   const orders = useMemo(() => data.orders.filter((order) => {
+    if (onlyCurrent && order.projectId !== projectId) return false
     if (customerId && customerId !== order.customerId) return false
     if (filter !== 'all' && (order.totalFen > receivedFen(order)) !== (filter === 'unpaid')) return false
     if (!searchTerm) return true
@@ -64,7 +68,7 @@ export default function AccountingPanel(): JSX.Element {
       ...order.lines.flatMap((line) => [line.item, line.delivery.contact])]
       .some((value) => value.toLowerCase().includes(searchTerm))
   }).sort((left, right) => right.confirmedOn.localeCompare(left.confirmedOn) || right.createdAt - left.createdAt),
-  [data.orders, customerId, filter, searchTerm, customerMap])
+  [data.orders, customerId, filter, searchTerm, customerMap, onlyCurrent, projectId])
   const totals = orders.reduce((sum, order) => ({ charge: sum.charge + order.totalFen, received: sum.received + receivedFen(order) }),
     { charge: 0, received: 0 })
   const activeOrder = selected && data.orders.find((order) => order.id === selected.id)
@@ -124,6 +128,9 @@ export default function AccountingPanel(): JSX.Element {
                 </Row>
               </Card>
               <Space wrap size={[10, 8]}>
+                <Select aria-label="订单项目范围" value={onlyCurrent ? 'current' : 'all'}
+                  onChange={v => setOnlyCurrent(v === 'current')} style={{ width: 125 }}
+                  options={[{ value: 'all', label: '全部项目' }, { value: 'current', label: '本项目', disabled: !projectId }]} />
                 <Select showSearch allowClear optionFilterProp="label" aria-label="客户筛选" placeholder="全部客户"
                   value={customerId} onChange={setCustomerId} style={{ width: 185 }}
                   options={data.customers.map((customer) => ({ value: customer.id, label: customer.name }))} />

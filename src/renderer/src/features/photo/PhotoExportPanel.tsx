@@ -22,22 +22,21 @@ import {
 import { ExportOutlined, FolderOpenOutlined } from '@ant-design/icons'
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
+import { fileTypeOf } from '@shared/fileTypes'
+import { deliveryKey, effectiveStatus as pickStatusOf, photoDeliveryRows } from '@shared/workflow'
 import { resolveIndustry, roleLabelName } from '@shared/industry'
 import type {
   PhotoExportOptions,
   PhotoExportResult,
   PhotoExportScope,
   PhotoExportWatermark,
-  PickerData,
-  ProjectFile
+  PickerData
 } from '@shared/types'
 import './PhotoExportPanel.css'
 
 const { Text } = Typography
 
 type WatermarkPosition = PhotoExportWatermark['position']
-type PickStatus = 'selected' | 'backup' | 'rejected' | 'unmarked'
-
 /** 默认命名模板：项目_场次_序号_原文件名。 */
 const DEFAULT_NAMING = '{project}_{session}_{seq}_{name}'
 
@@ -54,11 +53,6 @@ function formatBytes(bytes: number): string {
   if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${bytes} B`
-}
-
-/** 单张照片的选片状态：终选轨优先，本地轨兜底。 */
-function pickStatusOf(file: ProjectFile): PickStatus {
-  return file.picks?.effective?.status ?? file.picks?.local?.status ?? 'unmarked'
 }
 
 export interface PhotoExportPanelProps {
@@ -84,9 +78,9 @@ export default function PhotoExportPanel({
   const [reloadKey, setReloadKey] = useState(0)
   const [finalLabelIds, setFinalLabelIds] = useState<string[]>([])
 
-  const [scope, setScope] = useState<PhotoExportScope>('all')
+  const [scope, setScope] = useState<PhotoExportScope>('selected')
   const [sessionId, setSessionId] = useState<string | undefined>(undefined)
-  const [includePreview, setIncludePreview] = useState(true)
+  const [includePreview, setIncludePreview] = useState(false)
   const [includeDelivery, setIncludeDelivery] = useState(true)
   const [quality, setQuality] = useState(80)
   const [watermarkEnabled, setWatermarkEnabled] = useState(false)
@@ -159,12 +153,14 @@ export default function PhotoExportPanel({
   const counts = useMemo(() => {
     const files = data?.files ?? []
     const bySession = new Map<string, number>()
+    let all = 0
     let selected = 0
     let backup = 0
     let final = 0
     for (const file of files) {
       // 主进程导出时会排除 offline 照片，这里用同一口径计数。
       if (file.offline) continue
+      all += 1
       if (file.sessionId) {
         bySession.set(file.sessionId, (bySession.get(file.sessionId) ?? 0) + 1)
       }
@@ -175,16 +171,23 @@ export default function PhotoExportPanel({
         final += 1
       }
     }
-    return { all: files.length, selected, backup, final, bySession }
+    return { all, selected, backup, final, bySession }
   }, [data, finalIdSet])
 
-  const expectedCount = useMemo(() => {
-    if (scope === 'all') return counts.all
-    if (scope === 'session') return sessionId ? (counts.bySession.get(sessionId) ?? 0) : 0
-    if (scope === 'selected') return counts.selected
-    if (scope === 'backup') return counts.backup
-    return counts.final
-  }, [scope, sessionId, counts])
+  const plan = useMemo(() => {
+    const rows = photoDeliveryRows(data?.files ?? [], scope, sessionId, finalIdSet)
+    const online = rows.filter(file => !file.offline)
+    const formats = new Map<string, number>()
+    let raw = 0
+    for (const file of online) {
+      const ext = file.ext.replace(/^\./, '').toUpperCase()
+      formats.set(ext, (formats.get(ext) ?? 0) + 1)
+      if (fileTypeOf(file.ext).key === 'raw') raw++
+    }
+    return { rows, online, raw, offline: rows.length - online.length,
+      formats: Array.from(formats, ([ext, n]) => `${ext} × ${n}`).join('、') }
+  }, [scope, sessionId, data, finalIdSet])
+  const expectedCount = plan.online.length
 
   const sessions = data?.sessions ?? []
   // 水印只作用于预览图：不导出预览图时，水印开关不参与校验，也不传给主进程。
@@ -246,6 +249,7 @@ export default function PhotoExportPanel({
 
     const options: PhotoExportOptions = {
       projectId,
+      expectedDelivery: plan.online.map(file => deliveryKey(file)),
       scope,
       sessionId: scope === 'session' ? sessionId : undefined,
       targetDir,
@@ -342,7 +346,7 @@ export default function PhotoExportPanel({
       label: '按拍摄场次',
       count: sessionId ? (counts.bySession.get(sessionId) ?? 0) : 0
     },
-    { value: 'selected', label: '选中照片', count: counts.selected },
+    { value: 'selected', label: '终选入选', count: counts.selected },
     { value: 'backup', label: '备选照片', count: counts.backup },
     { value: 'final', label: '已交付照片', count: counts.final }
   ]
@@ -355,14 +359,13 @@ export default function PhotoExportPanel({
             摄影交付导出
           </Text>
           <Text type="secondary">
-            按拍摄范围导出水印预览图与高清交付图：预览图长边固定 1600；高清交付图 =
-            原图复制并改名，不缩放、不转码、不加水印。可生成 xlsx 交付清单。
-            只读取项目内照片，不会修改原图。
+            默认交付全项目终选入选的照片。高清交付直接复制原图并改名，保留原格式。
+            可另选生成带水印的预览图和 xlsx 交付清单。
           </Text>
         </Space>
       </Card>
 
-      <Card title="导出范围" size="small">
+      <Card title="导出范围" size="small" extra={<Button size="small" disabled={running} onClick={() => setReloadKey(key => key + 1)}>刷新清单</Button>}>
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           <Radio.Group value={scope} onChange={(event) => changeScope(event.target.value as PhotoExportScope)}>
             <Space direction="vertical" size={6} className="photo-export-scope-list">
@@ -411,6 +414,15 @@ export default function PhotoExportPanel({
             )}
           </Space>
         </Space>
+        {scope === 'selected' && !expectedCount && <Alert type="info" message="没有在线的终选入选照片。请先选片，或手动选择其他范围。" />}
+        {!!plan.rows.length && (
+          <details>
+            <summary>核对来源 · {plan.formats || '无在线照片'} · RAW {plan.raw} 张 · 跳过离线 {plan.offline} 张</summary>
+            <List size="small" dataSource={plan.rows} pagination={{ pageSize: 10 }}
+              renderItem={file => <List.Item>{file.relativePath} · {file.offline ? '离线，跳过' : file.ext}</List.Item>} />
+          </details>
+        )}
+        {includeDelivery && plan.raw > 0 && <Alert type="warning" message={`高清交付将直接复制 ${plan.raw} 张 RAW 原片，请确认交付范围。`} />}
       </Card>
 
       <Card title="输出设置" size="small">
