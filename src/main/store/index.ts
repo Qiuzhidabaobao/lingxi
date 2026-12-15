@@ -125,6 +125,7 @@ export const FINAL_LABEL_NAME = '定稿'
 
 /** 保存防抖间隔：连续标注 / 缩略图更新合并成一次落盘，降低主进程同步 I/O。 */
 const SAVE_DEBOUNCE_MS = 150
+const CACHE_SAVE_MS = 3000
 
 class Store {
   data: DBShape = emptyDb()
@@ -133,6 +134,7 @@ class Store {
   private file = ''
   private ready = false
   private dirty = false
+  private cacheOnly = false
   private saveTimer: NodeJS.Timeout | null = null
   private saving: Promise<void> | null = null
 
@@ -274,28 +276,37 @@ class Store {
    * 保存：只标记脏数据并防抖，真正落盘由 flush() 异步完成。
    * 调用方不需要等待，退出前主进程会 await flush()。
    */
-  save(): void {
+  save(kind: 'user' | 'cache' = 'user'): void {
     if (!this.file) return
     this.dirty = true
-    if (this.saveTimer) return
+    // 可重建缓存从首次变动起计时，持续生成也会定期落盘。用户操作可提前触发。
+    if (this.saveTimer) {
+      if (!this.cacheOnly || kind === 'cache') return
+      clearTimeout(this.saveTimer)
+    }
+    this.cacheOnly = kind === 'cache'
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null
-      void this.flush().catch((err) => logError('保存数据库失败', err))
-    }, SAVE_DEBOUNCE_MS)
+      void this.writePending(false).catch((err) => logError('保存数据库失败', err))
+    }, this.cacheOnly ? CACHE_SAVE_MS : SAVE_DEBOUNCE_MS)
   }
 
-  /** 立即把当前内存数据原子写入磁盘；并发调用会串行等待。 */
+  /** 退出、迁移和记账前必须写完等待期间的所有变更。 */
   async flush(): Promise<void> {
+    await this.writePending(true)
+  }
+
+  private async writePending(drain: boolean): Promise<void> {
     if (!this.file) return
-    if (this.saving) {
-      await this.saving
-      if (this.dirty) await this.flush()
-      return
-    }
+    while (this.saving) await this.saving
     if (!this.dirty) return
-    this.dirty = false
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer)
+      this.saveTimer = null
+    }
     const start = Date.now()
     const snapshot = JSON.stringify(this.data)
+    this.dirty = false
     const serializeMs = Date.now() - start
     const file = this.file
     this.saving = this.writeAtomic(file, snapshot, serializeMs)
@@ -309,7 +320,7 @@ class Store {
     } finally {
       this.saving = null
     }
-    if (this.dirty) await this.flush()
+    if (drain && this.dirty) await this.writePending(true)
   }
 
   /** 原子写入：临时文件 + fsync + 备份旧文件 + rename 替换。 */
@@ -325,12 +336,10 @@ class Store {
       await handle.close()
       handle = null
       // 保留上一版作为 .bak：主文件解析失败时可自动恢复
-      if (existsSync(file)) {
-        try {
-          await fsp.copyFile(file, `${file}.bak`)
-        } catch (err) {
-          logError('备份 db.json.bak 失败', err)
-        }
+      try {
+        await fsp.copyFile(file, `${file}.bak`)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') logError('备份 db.json.bak 失败', err)
       }
       await fsp.rename(tmp, file)
     } catch (err) {

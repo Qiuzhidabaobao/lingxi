@@ -37,10 +37,9 @@ export function registerAiIpc(): void {
       if (!r.file) return { ok: false, error: r.error }
       const data = await runMedia('document', r.absolutePath, store.getProjectRoot(r.file.projectId)!)
       // 解析成功后把色彩模式回写到文件记录：文件列表 / 卡片不用再解析一次就能显示 CMYK / RGB。
-      // store.save() 是防抖落盘，重复解析不会每次都全量写 db.json。
-      if (data.colorMode) {
+      if (data.colorMode && r.file.colorMode !== data.colorMode) {
         r.file.colorMode = data.colorMode
-        store.save()
+        store.save('cache')
       }
       return { ok: true, data }
     } catch (err) {
@@ -80,9 +79,11 @@ export function registerAiIpc(): void {
       const file = r.file
       const mtime = file.mtime
       const thumbnailPath = await writePhotoThumb(file.id, buf, undefined, () => file.mtime === mtime)
-      file.thumbnailMtime = mtime
-      r.file.thumbnailPath = thumbnailPath
-      store.save()
+      if (file.thumbnailMtime !== mtime || file.thumbnailPath !== thumbnailPath) {
+        file.thumbnailMtime = mtime
+        file.thumbnailPath = thumbnailPath
+        store.save('cache')
+      }
       return { ok: true, data: { thumbnailPath } }
     } catch (err) {
       return { ok: false, error: '保存缩略图失败：' + (err instanceof Error ? err.message : String(err)) }
@@ -119,15 +120,18 @@ export function registerAiIpc(): void {
         if (check !== 'ok' && check !== 'aiNoPdfCompat' && check !== 'aiNoPdfCompatXmp') {
           return { ok: false, error: '判定结果不合法' }
         }
+        const stamp = Number.isFinite(args.mtime) ? Number(args.mtime) : 0
+        const changed = r.file.aiPreviewCheck !== check || r.file.aiPreviewCheckMtime !== stamp ||
+          (check === 'aiNoPdfCompat' && r.file.thumbnailPath !== undefined)
         r.file.aiPreviewCheck = check
-        r.file.aiPreviewCheckMtime = Number.isFinite(args.mtime) ? Number(args.mtime) : 0
+        r.file.aiPreviewCheckMtime = stamp
         if (check === 'aiNoPdfCompat' && isValidFileId(r.file.id)) {
           // 删掉旧版本可能生成的占位页缩略图（含报价单用的 thumbs/<id>@<size>.png 小图），
           // 否则「磁盘优先」会一直命中这张假页面。
           await removeThumbCache([r.file.id])
           r.file.thumbnailPath = undefined
         }
-        store.save()
+        if (changed) store.save('cache')
         return { ok: true, data: null }
       } catch (err) {
         return { ok: false, error: '保存预览判定失败：' + (err instanceof Error ? err.message : String(err)) }
@@ -137,10 +141,7 @@ export function registerAiIpc(): void {
 
   // PS / AI 预览，按「纯 JS 方案优先」排列：
   // 1) DOS-EPS 二进制封装（magic C5 D0 D3 C6）：先解内嵌 TIFF 预览，再找 PS 段里的
-  //    %%BeginPreview，最后才用 Ghostscript（PS 段落临时文件渲染）；
-  // 2) 以 %!PS 开头的 PostScript（含非 PDF 兼容的旧版 .ai / .eps）：%%BeginPreview → Ghostscript；
-  // 3) 以 %PDF 开头的（PDF 兼容 .ai / .pdf）：Ghostscript（首页），不可用时明确报错；
-  // 4) 其它格式返回不支持。任何一步失败都继续下一策略，不抛错。
+  //    %%BeginPreview。AI / PS 源稿只用内嵌预览，其他 EPS 与 PDF 继续原有回退流程。
   handleIpc(CH.aiPreviewPs, async (_e, args: { id: string }) => {
     try {
       const r = await findFile(args.id)

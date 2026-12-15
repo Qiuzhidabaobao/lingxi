@@ -1,0 +1,84 @@
+import { useId } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
+import type { RasterDesign, RasterLayer } from '@shared/rasterDesign'
+import type { VectorNode } from '@shared/vectorDesign'
+import { isVector, paint, pathData, psColor, type Curve, type Item } from './sourceModel'
+import SourcePixels from './SourcePixels'
+
+function VectorGraphic({item,paths,guide}:{item:VectorNode;paths:Curve[];guide:string}){
+  const {fill,stroke}=item.appearance
+  if(item.type==='path')return <path d={paths.map(pathData).join(' ')} fillRule={item.fillRule} fill={paint(fill)}
+    stroke={paint(stroke?.paint)} strokeWidth={stroke?.width} strokeLinecap={stroke?.cap} strokeLinejoin={stroke?.join}/>
+  if(item.type!=='text')return null
+  const along=item.layout?.kind==='path'
+  const x=along?0:item.anchor[0]
+  const runs=item.runs?.length?item.runs:[{start:0,end:item.text.length,font:item.font,size:item.size,fill}]
+  const body=runs.map((run,index)=>item.text.slice(run.start,run.end).split(/\r\n?|\n/).map((line,n)=>
+    <tspan key={index+'-'+n} x={n?x:undefined} dy={n?'1.2em':undefined}
+      fontFamily={run.font} fontSize={run.size} fill={paint(run.fill??fill)}>{line}</tspan>))
+  return <>
+    {along&&<defs><path id={guide} d={paths.map(pathData).join(' ')}/></defs>}
+    <text x={x} y={along?0:-item.anchor[1]} xmlSpace="preserve" fontSize={item.size}>
+      {along?<textPath href={'#'+guide}>{body}</textPath>:body}
+    </text>
+  </>
+}
+
+function RasterText({layer}:{layer:RasterLayer}){
+  const data=layer.text!
+  const size=data.style?.fontSize||12
+  const matrix=data.transform??[1,0,0,1,layer.bounds!.x,layer.bounds!.y+size]
+  let offset=0
+  const runs=data.styleRuns?.length?data.styleRuns:[{length:data.text.length,style:data.style}]
+  return <text xmlSpace="preserve" transform={'matrix('+matrix.join(' ')+')'} fontSize={size}
+    writingMode={data.orientation==='vertical'?'vertical-rl':undefined}>
+    {runs.map((run,index)=>{
+      const style={...data.style,...run.style}
+      const text=data.text.slice(offset,offset+run.length)
+      offset+=run.length
+      return text.split(/\r\n?|\n/).map((line,n)=><tspan key={index+'-'+n} x={n?0:undefined}
+        dy={n?'1.2em':undefined} fontFamily={style.font?.name} fontSize={style.fontSize}
+        fill={psColor(style.fillColor)} fontWeight={style.fauxBold?'bold':undefined}
+        fontStyle={style.fauxItalic?'italic':undefined}>{line}</tspan>)
+    })}
+  </text>
+}
+
+export function SourceArtwork({item,paths,session,raster,fail,children,dx,dy,placement}:{
+  item:Item;paths:Curve[];session:string;raster?:RasterDesign;fail:(s:string)=>void
+  children:ReactNode;dx:number;dy:number;placement?:number[]
+}){
+  const key=useId().replace(/[^a-zA-Z0-9]/g,'')+'src'
+  const position=dx||dy?'translate('+dx+' '+dy+')':undefined
+  if(isVector(item))return <g data-source={item.id} transform={position} opacity={item.appearance.opacity}>
+    <VectorGraphic item={item} paths={paths} guide={key}/>{children}
+  </g>
+  if(!raster||item.documentPath)return null
+  const pixels={layer:item,session,format:raster.pixelFormat,fail}
+  const stroke=item.vectorStroke
+  const mask=item.mask?.enabled?item.mask:null
+  const clip=item.vectorMask&&!item.vectorMask.disable&&paths.length>0
+  const inverse=clip&&Boolean(item.vectorMask?.invert)!==Boolean(item.vectorMask?.fillStartsWithAllPixels)
+  const d=(inverse?'M0 0 H'+raster.width+' V'+raster.height+' H0Z ':'')+paths.map(pathData).join(' ')
+  const background=mask?'rgb('+[mask.defaultColor,mask.defaultColor,mask.defaultColor]+')':''
+  const m=placement??item.placement
+  return <g data-source={item.id} transform={m?(position??'')+' matrix('+m.join(' ')+')':position} opacity={item.opacity}
+    style={{mixBlendMode:item.blendMode?.replaceAll(' ','-') as CSSProperties['mixBlendMode']}}>
+    <defs>
+      {clip&&<clipPath id={key}><path d={d} clipRule={inverse||item.vectorMask?.paths.some(p=>p.fillRule==='even-odd'||p.operation==='subtract')?'evenodd':'nonzero'}/></clipPath>}
+      {mask&&<mask id={key+'m'} maskUnits="userSpaceOnUse" x={0} y={0} width={raster.width} height={raster.height}>
+        <rect width={raster.width} height={raster.height} fill={background}/>
+        {mask.pixels&&<SourcePixels {...pixels} mask/>}
+      </mask>}
+    </defs>
+    <g clipPath={clip?'url(#'+key+')':undefined} mask={mask?'url(#'+key+'m)':undefined}>
+      {item.text?<RasterText layer={item}/>:item.vectorFill?.type==='color'?
+        <rect width={raster.width} height={raster.height} fill={stroke?.fillEnabled===false?'none':psColor(item.vectorFill.color)}/>:
+        item.pixels?<SourcePixels {...pixels}/>:null}
+      {children}
+    </g>
+    {clip&&stroke?.strokeEnabled&&stroke.content?.type==='color'&&<path d={d} fill="none"
+      stroke={psColor(stroke.content.color)} strokeWidth={stroke.lineWidth?.value??1} strokeOpacity={stroke.opacity}
+      strokeDasharray={stroke.lineDashSet?.map(t=>t.value).join(' ')}/>}
+  </g>
+}

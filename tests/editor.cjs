@@ -1,0 +1,98 @@
+const assert = require('node:assert/strict')
+const { test } = require('node:test')
+const { createRequire } = require('node:module')
+const esbuild = createRequire(require.resolve('vite'))('esbuild')
+const { outputFiles } = esbuild.buildSync({
+  entryPoints: ['src/renderer/src/features/editor/model.ts'],
+  bundle: true, platform: 'node', format: 'cjs', write: false
+})
+const target = {}
+new Function('module',outputFiles[0].text)(target)
+const { empty, layer, serialize, parseSheet, hit, validSize } = target.exports
+
+test('锚点移动转换 AI 的纵坐标，保留曲线手柄和 PSD 独立子路径', () => {
+  const module = {}
+  const result = esbuild.buildSync({entryPoints:['src/renderer/src/features/editor/sourceModel.ts'],
+    bundle:true,platform:'node',format:'cjs',write:false})
+  new Function('module',result.outputFiles[0].text)(module)
+  const {curves,dragPoint,changeCurve}=module.exports
+  const point={anchor:[8,20],left:[7,21],right:[9,19],smooth:true}
+  const item={id:'a',type:'path',appearance:{opacity:1},closed:true,points:[point]}
+  const handle={curve:0,index:0,part:'anchor'}
+  const edited=changeCurve(item,dragPoint(curves(item),handle,5,4))
+  assert.deepEqual(edited.points[0],{anchor:[13,16],left:[12,17],right:[14,15],smooth:true})
+  const path={open:false,fillRule:'even-odd',operation:'combine',knots:[{linked:false,points:[7,21,8,20,9,19]}]}
+  const mask={id:'p',type:'pixels',vectorMask:{paths:[path,path]}}
+  const value=changeCurve(mask,dragPoint(curves(mask),handle,5,4)).value
+  assert.deepEqual(value.paths[0].knots[0].points,[12,25,13,24,14,23])
+  assert.deepEqual(value.paths[1],path)
+})
+
+test('灵析画板保存后仍保留原图数据、对象顺序、文字和独立变换', () => {
+  const src = 'data:image/png;base64,AAAA'
+  const image = layer('image',{ src, w:300, h:200, flipX:true, angle:15 })
+  const doc = {...empty(),layers:[image,layer('text',{text:'灵析', color:'#113344', locked:true}),
+    layer('image',{src,x:100,y:200,hidden:true})]}
+  const data = serialize(doc)
+  assert.equal(JSON.parse(data).assets.length,1)
+  assert.equal(serialize(parseSheet(data)),data)
+})
+
+test('同一 LXART 保存多画板和素材库，验证活动画板、所有图层和素材引用',()=>{
+  const url='data:image/png;base64,AA=='
+  const i=layer('image',{src:url})
+  const doc={boards:[{...empty(800,600),layers:[i]},{...empty(300,200),layers:[{...i,x:10}]}],active:1,library:[{name:'图',url}]}
+  const file=JSON.parse(serialize(doc))
+  assert.equal(file.assets.length,1)
+  assert.deepEqual(parseSheet(JSON.stringify(file)),doc)
+  for(const bad of [{active:2},{active:-1},{boards:[]},{boards:[doc.boards[0],null]},
+    {boards:[file.boards[0],{...file.boards[1],w:0}]},{catalog:[{name:'图',index:3}]}]){
+    assert.throws(()=>parseSheet(JSON.stringify({...file,...bad})))
+  }
+})
+
+test('损坏、远程引用、重复标识和超大画板不会作为可编辑文件导入', () => {
+  const file = JSON.parse(serialize({...empty(),layers:[layer('image',{src:'data:image/png;base64,AA=='})]}))
+  for (const patch of [{assets:['https://invalid.invalid/image.png']}, {assets:[]}, {layers:[...file.layers,...file.layers]},
+    {version:2}, {h:50000}, {w:0}, {layers:[{...file.layers[0],angle:null}]}]) {
+    assert.throws(()=>parseSheet(JSON.stringify({...file,...patch})))
+  }
+  assert.ok(validSize(6000,4000))
+  assert.equal(validSize(16000,16000),false)
+})
+
+test('画板网格采用每行、每列的最大值，排布后图层仍在原有局部位置',()=>{
+  const mod={}
+  const result=esbuild.buildSync({entryPoints:['src/renderer/src/features/editor/boardLayout.ts'],
+    bundle:true,platform:'node',format:'cjs',write:false})
+  new Function('module',result.outputFiles[0].text)(mod)
+  const {arrange,atPositions,sheetBoxes,owners}=mod.exports
+  const boards=[empty(100,40),empty(70,50),empty(110,90),empty(35,40)]
+  boards[1].layers.push(layer('text',{x:20,y:30,text:'文字'}))
+  const grid={rows:2,columns:2,gapX:17,gapY:29,vertical:false}
+  const placed=atPositions(boards,arrange(boards,grid,{x:-13,y:9}))
+  assert.deepEqual(placed.map(b=>b.origin),[{x:-13,y:9},{x:114,y:9},{x:-13,y:88},{x:114,y:88}])
+  const reopened=parseSheet(serialize({boards:placed,active:2}))
+  assert.deepEqual(JSON.parse(JSON.stringify(reopened.boards)),placed)
+  assert.deepEqual(placed[1].layers,boards[1].layers)
+  const vertical=arrange(boards,{...grid,vertical:true})
+  assert.deepEqual(vertical.map(b=>[b.x,b.y]),[[0,0],[0,119],[117,0],[117,119]])
+  assert.throws(()=>arrange(boards,{...grid,rows:1}))
+  assert.equal(sheetBoxes(boards)[1].x,174)
+  const assigned=owners({nodes:[
+    {id:'g',type:'group'},{id:'a',type:'text',anchor:[125,-25],locked:true,parentId:'g'},
+    {id:'b',type:'path',points:[{anchor:[120,-20]},{anchor:[160,-40]}],parentId:'g'},
+    {id:'c',type:'text',anchor:[500,-10]}
+  ]},sheetBoxes(placed))
+  assert.deepEqual([...assigned],[['a',1],['b',1]])
+})
+
+test('拾取使用旋转后的几何和笔迹距离，排除锁定或不可见对象', () => {
+  const rect = layer('rect',{w:100,h:20,angle:90})
+  assert.equal(hit(rect,{x:50,y:-20},0),true)
+  assert.equal(hit(rect,{x:1,y:1},0),false)
+  const pen = layer('stroke',{w:100,h:100,points:[{x:0,y:0},{x:1,y:1}],weight:4})
+  assert.ok(hit(pen,{x:20,y:21},1))
+  assert.equal(hit(pen,{x:12,y:56},1),false)
+  for (const patch of [{hidden:true},{locked:true}]) assert.equal(hit({...pen,...patch},{x:20,y:20},1),false)
+})

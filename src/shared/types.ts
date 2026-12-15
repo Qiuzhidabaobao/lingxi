@@ -1400,6 +1400,12 @@ export const CH = {
   fileRestoreVersion: 'files:restoreVersion',
   fileReveal: 'files:reveal',
   fileOpen: 'files:open',
+  artboardSave: 'artboard:save',
+  artboardWindow: 'artboard:window',
+  designVersionImage: 'designEditor:versionImage',
+  designEditorLaunchStudio: 'designEditor:launchStudio',
+  designEditorChoose: 'designEditor:choose',
+  designEditorHistory: 'designEditor:history',
   designEditorOpen: 'designEditor:open',
   designEditorGet: 'designEditor:get',
   designEditorEdit: 'designEditor:edit',
@@ -1560,6 +1566,7 @@ export const CH = {
   appClearMyLogo: 'app:clearMyLogo',
   appGetStorage: 'app:getStorage',
   appChooseStorage: 'app:chooseStorage',
+  appLongTask: 'app:longTask',
   appSetStorage: 'app:setStorage'
 } as const
 

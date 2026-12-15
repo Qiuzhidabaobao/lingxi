@@ -32,7 +32,12 @@ function injectCsp(): Plugin {
     name: 'lingxi-inject-csp',
     apply: 'build',
     transformIndexHtml(html, context) {
-      const policy = context.filename.endsWith('thumbnails.html') ? CSP.replace("connect-src 'self'", "connect-src 'self' lingxi-photo:") : CSP
+      // 编辑器仅取项目索引内的原图，离屏缩略图窗口还需要临时任务地址。
+      const policy = context.filename.endsWith('thumbnails.html')
+        ? CSP.replace("connect-src 'self'", "connect-src 'self' lingxi-photo:")
+        : context.filename.endsWith('index.html')
+          ? CSP.replace("connect-src 'self'", "connect-src 'self' lingxi-photo://source")
+          : CSP
       const meta = `    <meta http-equiv="Content-Security-Policy" content="${policy}" />\n`
       // CSP meta 必须放在 head 最前面：放在 </head> 前时，Vite 注入的入口 script/link
       // 已经排在 meta 之前，策略对它们不生效。

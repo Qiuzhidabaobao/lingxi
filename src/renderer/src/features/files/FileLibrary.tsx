@@ -1,6 +1,8 @@
 import { visibleSelection } from '@shared/workflow'
 import { photoMime, photoUrl } from '@shared/photoSource'
-import { ADOBE_DESIGN_EXTENSIONS } from '@shared/designDocuments'
+import { supported as editableImage } from '../editor/model'
+import StudioButton from '../editor/StudioButton'
+import { ADOBE_DESIGN_EXTENSIONS, isEditableSource } from '@shared/designDocuments'
 import CategoryPlanButton from '@/features/categories/CategoryPlanButton'
 import FileCategoryPicker from './FileCategoryPicker'
 // 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
@@ -2278,7 +2280,7 @@ export default function FileLibrary(): JSX.Element {
     }, DETAIL_CLICK_DELAY_MS)
   }, [])
 
-  // 双击用系统默认程序打开：成功不提示，失败才弹错。
+  // 设计源稿走内置编辑器，其他文件沿用系统默认程序。
   const handleOpenExternal = useCallback(async (file: ProjectFile): Promise<void> => {
     const r = await api.files.open(file.id)
     if (!r.ok) message.error(r.error || '打开文件失败')
@@ -2309,8 +2311,8 @@ export default function FileLibrary(): JSX.Element {
         clearTimeout(detailClickTimerRef.current)
         detailClickTimerRef.current = null
       }
-      if (ADOBE_DESIGN_EXTENSIONS.includes(file.ext.toLowerCase())) {
-        setSelected(file)
+      if (isEditableSource(file.ext)) {
+        window.dispatchEvent(new CustomEvent('lingxi:open-editor',{detail:file}))
         return
       }
       void handleOpenExternal(file)
@@ -2896,7 +2898,10 @@ export default function FileLibrary(): JSX.Element {
         <div style={{ textAlign: 'center' }}>
           <Image key={selected.id} src={photoUrl(selected)} alt={selected.name}
             style={{ maxWidth: '100%', maxHeight: 360, objectFit: 'contain' }} />
-          <div><Button type="link" onClick={() => handleOpenExternalFile(selected)}>打开原图</Button></div>
+          <div><Button type="link" onClick={() => handleOpenExternalFile(selected)}>打开原图</Button>
+            {editableImage(selected.ext) && <StudioButton id={selected.id} small/>}
+            {editableImage(selected.ext) && <Button type="link" onClick={()=>window.dispatchEvent(new CustomEvent('lingxi:open-editor',{detail:selected}))}>快速编辑</Button>}
+          </div>
         </div>
       )
     }
@@ -3231,11 +3236,12 @@ export default function FileLibrary(): JSX.Element {
 
       <Drawer
         title={selected?.name ?? '文件详情'}
-        extra={selected && ADOBE_DESIGN_EXTENSIONS.includes(selectedExt) && (
+        extra={selected && isEditableSource(selectedExt) && (
           <Space>
-            <Button onClick={() => void handleOpenExternal(selected)}>用系统程序打开</Button>
-            <Button type="primary" loading={adobeImporting}
-              onClick={() => void handleImportAdobe(selected)}>导入可编辑源稿</Button>
+            {ADOBE_DESIGN_EXTENSIONS.includes(selectedExt) && <Button loading={adobeImporting}
+              onClick={() => void handleImportAdobe(selected)}>导入可编辑源稿</Button>}
+            <StudioButton id={selected.id}/>
+            <Button type="primary" onClick={()=>window.dispatchEvent(new CustomEvent('lingxi:open-editor',{detail:selected}))}>快速编辑</Button>
           </Space>
         )}
         width={680}

@@ -84,7 +84,7 @@ export default function ExternalLinksPanel({
     }
   }
 
-  /** 双击使用方：用系统默认程序打开这个 .ai（与文件库双击一致）。 */
+  /** 双击使用方：用灵析编辑器打开这个 .ai（与文件库双击一致）。 */
   const openUsageFile = async (usage: AiLinkUsage): Promise<void> => {
     const r = await api.files.open(usage.fileId)
     if (!r.ok) message.error(r.error || '打开文件失败')

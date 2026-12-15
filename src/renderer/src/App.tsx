@@ -1,7 +1,8 @@
 // 2026-12-03 · 1.0.0 菜单按项目行业拼装，首启向导与启动更新检查接入。
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Layout, Menu, Select, Empty, message } from 'antd'
 import {
+  FormOutlined,
   ArrowUpOutlined,
   DeploymentUnitOutlined,
   ProjectOutlined,
@@ -19,8 +20,9 @@ import { contrastTextFor, useAppearanceStore } from './appearance/store'
 import { api } from './api'
 import { DEFAULT_CANVAS_SHORTCUTS, normalizeCanvasShortcuts } from '@shared/canvasShortcuts'
 import { canvasEnabledFor, resolveIndustry } from '@shared/industry'
-import { EVT, type AppSettings, type ScreenshotResult } from '@shared/types'
+import { EVT, type AppSettings, type ProjectFile, type ScreenshotResult } from '@shared/types'
 
+const DesktopEditor = lazy(() => import('./features/editor/DesktopEditor'))
 const { Sider, Content } = Layout
 
 /** 无限画布是沉浸式全屏页：品牌版放在菜单第一项，摄影版默认不挂载。 */
@@ -47,6 +49,12 @@ export default function App(): JSX.Element {
     selectBorderColor,
     contentBgColor
   } = useAppearanceStore()
+  const [editor, setEditor] = useState<{ file?: ProjectFile }>()
+  useEffect(() => {
+    const open = (event: Event) => setEditor({file: (event as CustomEvent<ProjectFile>).detail})
+    window.addEventListener('lingxi:open-editor', open)
+    return () => window.removeEventListener('lingxi:open-editor', open)
+  }, [])
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
@@ -63,6 +71,7 @@ export default function App(): JSX.Element {
   const canvasEnabled = canvasEnabledFor(currentIndustry)
   const menuItems = useMemo(
     () => [
+      { key: 'editor', title: '灵析编辑器', icon: FormOutlined },
       ...(canvasEnabled ? [CANVAS_MENU_ITEM] : []),
       ...menuModules.map((module) => ({
         key: module.key,
@@ -190,11 +199,18 @@ export default function App(): JSX.Element {
     el.addEventListener('scroll', onScroll, { passive: true })
     onScroll()
     return () => el.removeEventListener('scroll', onScroll)
-  }, [activeFeature])
+  }, [activeFeature, editor])
 
   const handleBackTop = (): void => {
     contentRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
   }
+
+  if (editor) return (
+    <Suspense fallback={<div style={{height:'100vh',background:'#001319'}}/>}>
+      <DesktopEditor projectId={currentProjectId} project={currentProjectName}
+        file={editor.file} exit={()=>setEditor(undefined)}/>
+    </Suspense>
+  )
 
   // 无限画布：纯黑全屏，隐藏顶栏、侧栏、项目属性条和其他所有信息，
   // 只保留画布自己的左侧图标操作栏（由 InfiniteCanvas 内部渲染）。
@@ -325,6 +341,10 @@ export default function App(): JSX.Element {
               icon: f.icon ? <f.icon /> : undefined
             }))}
             onClick={(e) => {
+              if (e.key === 'editor') {
+                setEditor({})
+                return
+              }
               // 无限画布按项目隔离：没有选中项目时先让用户选择项目
               if (e.key === 'canvas' && !currentProjectId) {
                 message.warning('请先在顶部选择项目，再进入无限画布')

@@ -18,6 +18,7 @@ const allowedLayerFields = new Set([
   'name', 'nameSource', 'id', 'version', 'top', 'bottom', 'left', 'right', 'blendMode', 'opacity',
   'hidden', 'locked', 'transparencyProtected', 'protected', 'effectsOpen', 'sectionDivider', 'opened',
   'blendingRanges', 'blendClippendElements', 'blendInteriorElements', 'knockout', 'referencePoint',
+  'text', 'vectorFill', 'vectorOrigination', 'vectorStroke',
   'children', 'imageData', 'rawData', 'mask', 'vectorMask', 'adjustment', 'placedLayer', 'vectorMaskAsGlobalMask', 'layerMaskAsGlobalMask', 'layerColor', 'timestamp', 'linkGroup', 'linkGroupEnabled', 'clipping'
 ])
 
@@ -77,6 +78,7 @@ function smartFilters(source: NonNullable<Layer['placedLayer']>['filter']): Rast
 }
 
 interface PhotoshopSource {
+  warnings?: Set<string>
   path?: string
   ancestry?: ReadonlySet<string>
 }
@@ -136,18 +138,21 @@ export function decodePhotoshopEditable(bytes: Buffer, extension: '.psd' | '.psb
   if (bytes.readUInt32BE(14) * bytes.readUInt32BE(18) * stride > MAX_PIXELS) {
     throw new Error('Photoshop 画布超过可编辑导入的像素上限')
   }
+  const warnings=sourceInfo.warnings
   const psd = readPsd(bytes, {
     skipCompositeImageData: true, skipThumbnail: true, useImageData: true,
-    useRawData: true, skipLinkedFilesData: false, totalMemoryLimit: MAX_PIXELS, throwForMissingFeatures: true,
+    useRawData: true, skipLinkedFilesData: false, totalMemoryLimit: MAX_PIXELS, throwForMissingFeatures: !warnings,
     imageResourcesWhitelist: ['iccProfile', 'alphaChannelNames', 'alphaChannelDisplayInfo', 'savedPaths', 'workPath', 'clippingPath']
   })
   if (psd.artboards || psd.globalLayerMaskInfo) {
-    throw new Error('文件含有暂不支持的 Photoshop 画板或全局蒙版')
+    if(!warnings)throw new Error('文件含有暂不支持的 Photoshop 画板或全局蒙版')
+    warnings.add('画板边界或全局蒙版仅在合成图中可见')
   }
   const resources = psd.imageResources
   if ((psd.channels ?? channels) > channels || resources?.alphaChannelNames?.some(name => !['Transparency', '透明度'].includes(name)) ||
       resources?.alphaChannelDisplayInfo?.some(channel => channel.kind === 'spot') ||
-      resources?.savedPaths?.length || resources?.workPath || resources?.clippingPath) {
+      resources?.clippingPath || resources?.workPath?.clipboard ||
+      resources?.savedPaths?.some(path => path.clipboard || path.symmetryMode || path.vectorOrigination)) {
     throw new Error('Photoshop 文件含有无法完整迁移的附加通道、专色或文档路径')
   }
   if (!psd.children?.length) throw new Error('源稿没有可编辑图层')
@@ -173,13 +178,52 @@ export function decodePhotoshopEditable(bytes: Buffer, extension: '.psd' | '.psb
         layer.vectorMaskAsGlobalMask || layer.layerMaskAsGlobalMask) {
       unsupported.push('混合、全局蒙版、保护或链接')
     }
-    if (unsupported.length) throw new Error(`图层「${name}」包含暂不支持的对象属性：${unsupported.join('、')}`)
+    if (warnings) {
+      const report=(reason:string)=>{
+        if(warnings.size<20)warnings.add('「'+name+'」'+reason)
+      }
+      if(unsupported.length){
+        report('部分属性仅在原稿预览显示（'+unsupported.join('、')+'）')
+        if (layer.blendMode && !RASTER_BLEND_MODES.includes(layer.blendMode as RasterLayer['blendMode'] & string)) layer.blendMode='normal'
+      }
+      if(layer.vectorStroke?.strokeEnabled && layer.vectorStroke.content?.type!=='color'){
+        report('复杂描边仅在原稿预览显示')
+        delete layer.vectorStroke
+      }
+      if(layer.vectorFill&&layer.vectorFill.type!=='color'){
+        report('复杂填充使用图层缓存')
+        delete layer.vectorFill
+      }
+      if(layer.text&&(layer.text.textPath||layer.text.textOnPath||(layer.text.warp?.style&&layer.text.warp.style!=='none'))){
+        report('文字保留内容，变形仅在原稿预览显示')
+        layer.text={...layer.text,warp:undefined,textPath:undefined,textOnPath:undefined}
+      }
+      if(layer.adjustment){
+        try{validateRasterAdjustment(layer.adjustment)}catch{
+          report('调整效果仅在原稿预览显示')
+          return
+        }
+      }
+      if(layer.placedLayer){
+        report('智能对象使用图层缓存')
+        delete layer.placedLayer
+      }
+    }
+    if (!warnings&&unsupported.length) throw new Error(`图层「${name}」包含暂不支持的对象属性：${unsupported.join('、')}`)
     const id = String(layers.length + 1)
     const opacity = layer.opacity ?? 1
     if (!Number.isFinite(opacity) || opacity < 0 || opacity > 1) throw new Error(`图层「${name}」的不透明度无效`)
     const common: Omit<RasterLayer, 'type'> = { id, parentId, name, visible: !layer.hidden, opacity, order,
       blendMode: layer.blendMode as RasterLayer['blendMode'], clipping: layer.clipping || undefined,
-      referencePoint: layer.referencePoint }
+      referencePoint: layer.referencePoint, text: layer.text, vectorFill: layer.vectorFill,
+      vectorOrigination: layer.vectorOrigination, vectorStroke: layer.vectorStroke }
+    if (layer.vectorStroke?.strokeEnabled && layer.vectorStroke.content?.type !== 'color') {
+      throw new Error('暂不支持非纯色描边「' + name + '」')
+    }
+    if (layer.vectorFill && layer.vectorFill.type !== 'color') throw new Error('暂不支持渐变或图案填充图层「' + name + '」')
+    if (layer.text && (layer.text.textPath || layer.text.textOnPath || (layer.text.warp?.style && layer.text.warp.style !== 'none'))) {
+      throw new Error('暂不支持路径或变形文字「' + name + '」')
+    }
     const mask = layer.mask
     if (layer.vectorMask) {
       const { paths, invert, notLink, disable, fillStartsWithAllPixels, clipboard } = layer.vectorMask
@@ -187,7 +231,8 @@ export function decodePhotoshopEditable(bytes: Buffer, extension: '.psd' | '.psb
       common.vectorMask = { paths, invert, notLink, disable, fillStartsWithAllPixels,
         density: mask?.vectorMaskDensity, feather: mask?.vectorMaskFeather }
     }
-    if (mask) {
+    // Photoshop may store a redundant rasterization of a vector shape in channel -2.
+    if (mask && !(mask.fromVectorData && layer.vectorMask)) {
       if (mask.fromVectorData || (!layer.vectorMask &&
           (mask.vectorMaskDensity !== undefined || mask.vectorMaskFeather !== undefined))) {
         throw new Error(`图层「${name}」含有无法分离的蒙版数据`)
@@ -309,6 +354,14 @@ export function decodePhotoshopEditable(bytes: Buffer, extension: '.psd' | '.psb
     layers.push({ ...common, type: 'pixels', pixels: key, bounds: { x, y, width, height } })
   }
   psd.children.forEach((layer, index) => addLayer(layer, '', index, 0))
+  function addPath(path: NonNullable<typeof resources>['workPath'], name: string, kind: 'work'|'saved') {
+    if (!path) return
+    layers.push({ id: String(layers.length + 1), parentId: '', name, type: 'pixels',
+      documentPath: kind, order: layers.length, opacity: 1, visible: true,
+      bounds: { x: 0, y: 0, width: 0, height: 0 }, vectorMask: path })
+  }
+  for (const path of resources?.savedPaths ?? []) addPath(path, path.name, 'saved')
+  addPath(resources?.workPath, '工作路径', 'work')
   const raster: RasterDesign = { format: 'lingxi.raster', version: 1,
     pixelFormat, width: psd.width, height: psd.height, layers }
   parts.set('document', Buffer.from(JSON.stringify(raster)))
@@ -323,12 +376,12 @@ export function decodePhotoshopEditable(bytes: Buffer, extension: '.psd' | '.psb
   }, new Map([['photoshop-source', icc]]))
 }
 
-export async function readPhotoshopEditable(source: string, documentId = randomUUID()) {
+export async function readPhotoshopEditable(source: string, documentId = randomUUID(), warnings?: Set<string>) {
   const extension = extname(source).toLowerCase()
   if (extension !== '.psd' && extension !== '.psb') throw new Error('请选择 PSD 或 PSB 源稿')
   const canonical = realpathSync(source)
   return decodePhotoshopEditable(await readBounded(source, MAX_PHOTOSHOP_BYTES), extension, documentId, 0,
-    { path: canonical, ancestry: new Set([process.platform === 'win32' ? canonical.toLowerCase() : canonical]) })
+    { path: canonical, warnings, ancestry: new Set([process.platform === 'win32' ? canonical.toLowerCase() : canonical]) })
 }
 
 export async function importPhotoshopEditable(source: string, destination: string, documentId = randomUUID()) {

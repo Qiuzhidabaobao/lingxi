@@ -14,6 +14,7 @@ let tray: Tray | null = null
 let setupInFlight: Promise<void> | null = null
 /** 用户 / 系统正在退出：此时 close 事件不再拦截，窗口可以真正关闭。 */
 let quitting = false
+export function cancelPendingQuit(): void { quitting = false }
 /** 是否已经提示过「已驻留托盘」：只在第一次隐藏时提示。 */
 let balloonShown = false
 /** before-quit 钩子只注册一次。 */

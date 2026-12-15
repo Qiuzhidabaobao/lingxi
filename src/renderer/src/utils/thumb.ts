@@ -34,14 +34,15 @@ function textOfItems(items: readonly unknown[]): string {
  */
 export async function renderPdfFirstPage(
   bytes: Uint8Array,
-  options: { checkAiPlaceholder?: boolean } = {}
+  options: { checkAiPlaceholder?: boolean; pageNumber?:number; maxEdge?:number; pages?:(count:number)=>void } = {}
 ): Promise<PdfPageRender> {
   try {
     const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
     // isEvalSupported: false —— 生产 CSP 禁止 eval/new Function，同时避免解析不可信 PDF 时执行动态代码
     const doc = await pdfjs.getDocument({ data, isEvalSupported: false }).promise
     try {
-      const page = await doc.getPage(1)
+      options.pages?.(doc.numPages)
+      const page = await doc.getPage(options.pageNumber??1)
       if (options.checkAiPlaceholder) {
         try {
           const textContent = await page.getTextContent()
@@ -52,7 +53,8 @@ export async function renderPdfFirstPage(
           /* 文字层读不出来：当作正常页面继续渲染 */
         }
       }
-      const viewport = page.getViewport({ scale: 1 })
+      const bounds = page.getViewport({scale:1})
+      const viewport = options.maxEdge?page.getViewport({scale:Math.min(3,options.maxEdge/Math.max(bounds.width,bounds.height))}):bounds
       const canvas = document.createElement('canvas')
       canvas.width = Math.max(1, Math.floor(viewport.width))
       canvas.height = Math.max(1, Math.floor(viewport.height))

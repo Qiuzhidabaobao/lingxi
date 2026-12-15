@@ -66,10 +66,10 @@ async function load(file: ProjectFile, dir: string, kind: Kind, current: () => b
   try {
     if (!width && stale) await removeThumbCache([id], true)
     const path = await writePhotoThumb(id, result.png, width, current)
-    if (!width && current()) {
+    if (!width && current() && (file.thumbnailPath !== path || file.thumbnailMtime !== file.mtime)) {
       file.thumbnailPath = path
       file.thumbnailMtime = file.mtime
-      store.save()
+      store.save('cache')
     }
   } catch { /* 磁盘满时依然可以显示本次解码结果 */ }
   return {
