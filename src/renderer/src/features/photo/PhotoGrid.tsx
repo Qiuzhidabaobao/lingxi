@@ -3,6 +3,9 @@
 // 菜单只做展示与回调，真正的 IPC 与弹窗状态都在 PhotoManager，避免网格里发请求。
 // 本文件同时承载「摄影公共纯函数」：状态解析、机身文案、RAW 判定、pHash 汉明距离与连拍分组，
 // 供 PhotoManager / PhotoFilterBar / InitialCullDrawer 共用，避免阈值与规则各写一份。
+import StudioButton from '../editor/StudioButton'
+import { isEditableSource } from '@shared/designDocuments'
+import { supported as editableImage } from '../editor/model'
 import { effectiveStatus as statusOf } from '@shared/workflow'
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Checkbox, Dropdown, Empty, Space, Tooltip, Typography } from 'antd'
@@ -557,6 +560,8 @@ export default function PhotoGrid({
                     标为{STATUS_META[status].label}
                   </Button>
                 ))}
+                {(isEditableSource(activeFile.ext)||editableImage(activeFile.ext))&&<StudioButton id={activeFile.id} small/>}
+                {(isEditableSource(activeFile.ext)||editableImage(activeFile.ext)) && <Button size="small" onClick={()=>window.dispatchEvent(new CustomEvent('lingxi:open-editor',{detail:activeFile}))}>快速编辑</Button>}
                 <Button size="small" onClick={() => openOriginal(activeFile.id)}>打开原图</Button>
                 <Button size="small" type="primary" ghost onClick={() => onOpen(activeFile.id)}>
                   进入选片台

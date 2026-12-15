@@ -136,6 +136,7 @@ esbuild.buildSync({
   absWorkingDir: project,
   stdin: {
     contents: `
+      export { findStudioExecutable } from './src/main/designDocuments/studioLauncher'
       export { store } from './src/main/store'
       export { setIpcOwner } from './src/main/util/ipc'
       export { readZipEntry } from './src/main/util/zipEntry'
@@ -152,6 +153,7 @@ esbuild.buildSync({
     loader: 'ts'
   },
   alias: {
+    '@/media/process': path.join(__dirname, 'media-inline.ts'),
     '@': path.join(project, 'src/main'),
     '@shared': path.join(project, 'src/shared'),
     electron: path.join(__dirname, 'electron-stub.cjs')
@@ -165,6 +167,64 @@ esbuild.buildSync({
 })
 
 const app = require(bundle)
+
+test('管理器优先识别已安装的编辑器，保留便携目录回退，跳过残缺安装', () => {
+  const local = path.join(root, 'local')
+  const installed = path.join(local, 'Programs', 'LingxiStudio')
+  const portable = path.join(root, 'portable', 'LingxiStudio')
+  const exe = dir => path.join(dir, 'LingxiStudio.exe')
+  const view = dir => path.join(dir, 'runtime', 'StudioView.exe')
+  assert.equal(app.findStudioExecutable(portable, local), undefined)
+  write(exe(installed), '')
+  write(exe(portable), '')
+  write(view(portable), '')
+  assert.equal(app.findStudioExecutable(portable, local), exe(portable))
+  write(view(installed), '')
+  assert.equal(app.findStudioExecutable(portable, local), exe(installed))
+  assert.equal(app.findStudioExecutable(portable, undefined), exe(portable))
+})
+
+test('缓存写入按首个变更计时，用户操作优先，退出等待在途写入', async (t) => {
+  const db = new app.store.constructor()
+  db.file = path.join(root, 'simulated.json')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const writes = []
+  db.writeAtomic = async (_, json) => { writes.push(JSON.parse(json).sequence) }
+  const tick = async (ms) => {
+    t.mock.timers.tick(ms)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  for (let i = 1; i <= 17; i++) {
+    db.data.sequence = i
+    db.save('cache')
+    await tick(420)
+  }
+  assert.deepEqual(writes, [8, 16])
+  await db.flush()
+  assert.deepEqual(writes, [8, 16, 17])
+  db.save('cache')
+  db.data.sequence = 18
+  db.save()
+  db.save('cache')
+  await tick(150)
+  assert.equal(writes.at(-1), 18)
+  let releaseWrite
+  db.writeAtomic = async (_, json) => {
+    const current = JSON.parse(json).sequence
+    if (current === 19) await new Promise(resolve => { releaseWrite = resolve })
+    writes.push(current)
+  }
+  db.data.sequence = 19
+  db.save()
+  await tick(150)
+  db.data.sequence = 20
+  db.save('cache')
+  const quitting = db.flush()
+  releaseWrite()
+  await quitting
+  await tick(4000)
+  assert.deepEqual(writes, [8, 16, 17, 18, 19, 20])
+})
 const invoke = fixture.invoke
 // 纯函数：在 bundle 被清理前先取出来，供下面的独立用例使用。
 const { isIllustratorPlaceholderText, classifyLinkedPath, withConflictSuffix, buildFileFamily } = app
@@ -206,12 +266,28 @@ test('历史库、既有交付与 0.29.0 客户对账回归', async (t) => {
         ext: extension, size: bytes.length, mtime: fs.statSync(input).mtimeMs, labelIds: [], versions: [] })
       fixture.choices.save = path.join(root, relativePath + '.lxpx')
       try {
+        const route = await invoke('files:open', { id })
+        assert.equal(route.data.editorFile.id, id)
         const imported = await invoke('files:importAdobe', { id })
         assert.equal(imported.ok, true, imported.error)
         assert.ok(fs.existsSync(fixture.choices.save))
         assert.deepEqual(fs.readFileSync(input), bytes)
         const opened = await invoke('designEditor:open', id)
         assert.equal(opened.ok, true, opened.error)
+        fixture.choices.open=input
+        const viaDialog = await invoke('designEditor:choose','p1')
+        fixture.choices.open=null
+        assert.equal(viaDialog.ok, true, viaDialog.error)
+        assert.equal(viaDialog.data.entry.id, id)
+        await invoke('designEditor:close',viaDialog.data.session.sessionId)
+        const version = await invoke('files:createVersion',{ id, note: '快照' })
+        assert.equal(version.ok, true, version.error)
+        const copy = await invoke('designEditor:open', id, version.data.id)
+        assert.equal(copy.ok, true, copy.error)
+        assert.equal(copy.data.document.layers[0].name, '图层')
+        await invoke('designEditor:close', copy.data.sessionId)
+        const mismatch = await invoke('designEditor:open', 'another-file', version.data.id)
+        assert.equal(mismatch.ok, false)
         const layer = opened.data.document.layers[0]
         const edited = await invoke('designEditor:edit', opened.data.sessionId, opened.data.revision,
           { type: 'layer', id: layer.id, name: '已编辑' })

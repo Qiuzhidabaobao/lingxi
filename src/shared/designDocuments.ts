@@ -25,3 +25,5 @@ export interface DesignDocumentManifest {
 }
 
 export const ADOBE_DESIGN_EXTENSIONS: readonly string[] = ['.ai', '.psd', '.psb']
+export const EDITABLE_SOURCES = [...ADOBE_DESIGN_EXTENSIONS, ...Object.values(DESIGN_DOCUMENT_EXTENSIONS)]
+export const isEditableSource = (ext: string) => EDITABLE_SOURCES.includes(ext.toLowerCase())

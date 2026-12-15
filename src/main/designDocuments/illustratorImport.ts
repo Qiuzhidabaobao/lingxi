@@ -1,17 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { extname, join, resolve } from 'node:path'
-import { inflateSync } from 'node:zlib'
-import { sha256File } from '../util/fileDigest'
-import type { ColorSwatch, ProcessColor } from '../../shared/designColors'
-import type { VectorAppearance, VectorDesign, VectorNode, VectorPaint, VectorPoint, VectorTextRun } from '../../shared/vectorDesign'
-import { setDesignColors } from './colors'
+import { lstat } from 'node:fs/promises'
+import { extname } from 'node:path'
+import type { VectorAppearance, VectorDesign, VectorNode, VectorPaint, VectorTextRun } from '../../shared/vectorDesign'
 import { readBounded } from './localFiles'
-import { readIllustratorLiveEffects } from './illustratorEffects'
 import { nativeDesignDocumentCodec } from './codec'
-import { inspectIllustratorDocument, runIllustratorScript, type IllustratorInventory } from './illustrator'
-import { buildCmykProof, renderIllustratorProof } from './illustratorHostScript'
+import type { IllustratorInventory } from './illustrator'
+import { parseNativeAI } from './illustratorNative'
 import { createVectorDocument } from './vector'
 
 function paint(value: string): VectorPaint | undefined {
@@ -36,38 +30,6 @@ function paint(value: string): VectorPaint | undefined {
     return { model: 'rgb', channels: [gray, gray, gray] }
   }
   throw new Error(`不支持的填充或描边：${model}`)
-}
-
-function illustratorSwatches(inventory: IllustratorInventory): { swatches: ColorSwatch[]; warnings: string[] } {
-  const swatches: ColorSwatch[] = []
-  const warnings = [...(inventory.swatchWarnings ?? [])]
-  for (const sample of inventory.swatches ?? []) {
-    try {
-      const values = sample.paint.split(',')
-      let color: ProcessColor | undefined
-      if (values[0] === 'lab' && values.length === 4) {
-        const [l, a, b] = values.slice(1).map(Number)
-        if (![l, a, b].every(Number.isFinite) || l < 0 || l > 100 || a < -128 || a > 127 || b < -128 || b > 127) {
-          throw new Error('Lab 数值无效')
-        }
-        color = { model: 'lab', channels: [l, a, b] }
-      } else {
-        const value = paint(sample.paint)
-        if (value?.model === 'spot') throw new Error('色样包含嵌套专色')
-        color = value
-      }
-      if (!color || !sample.name.trim() || sample.name.length > 250 ||
-          (sample.spotCode && sample.spotCode.length > 250) ||
-          (sample.tint !== undefined && (sample.tint < 0 || sample.tint > 100))) throw new Error('色样参数无效')
-      swatches.push({ id: randomUUID(), name: sample.name, color: sample.spotCode
-        ? { model: 'spot', library: { provider: 'illustrator', name: '文档专色' },
-          code: sample.spotCode, tint: sample.tint, alternate: color }
-        : color })
-    } catch (error) {
-      warnings.push(sample.name + '：' + (error instanceof Error ? error.message : String(error)))
-    }
-  }
-  return { swatches, warnings }
 }
 
 export function illustratorToVector(inventory: IllustratorInventory): VectorDesign {
@@ -141,107 +103,6 @@ export function illustratorToVector(inventory: IllustratorInventory): VectorDesi
   return { format: 'lingxi.vector', version: 1, units: 'pt', coordinates: 'y-up', artboards: inventory.artboards, nodes }
 }
 
-function xml(value: string): string {
-  return value.replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[character]!)
-}
-
-function svgPaint(color?: VectorPaint): string {
-  if (!color) return 'none'
-  if (color.model !== 'rgb') throw new Error('当前画面对照仅验证 RGB 文档，CMYK 需要印刷色彩渲染')
-  return `rgb(${color.channels.map(value => value / 255 * 100 + '%').join(',')})`
-}
-
-function point([x, y]: VectorPoint): string { return `${x} ${-y}` }
-
-export function renderVectorProofSvg(vector: VectorDesign, index: number): string {
-  const [left, top, right, bottom] = vector.artboards[index].rect
-  const width = right - left
-  const height = top - bottom
-  if (!(width > 0 && height > 0 && width <= 4096 && height <= 4096)) {
-    throw new Error('画板尺寸超出当前验证范围')
-  }
-  const children = new Map<string, VectorNode[]>()
-  for (const node of vector.nodes) {
-    const entries = children.get(node.parentId) ?? []
-    entries.push(node)
-    children.set(node.parentId, entries)
-  }
-  function render(id: string): string {
-    return (children.get(id) ?? []).slice().sort((a, b) => {
-      if (a.type === 'layer' && b.type === 'layer') return b.order - a.order
-      return a.order - b.order
-    }).map(node => {
-      if (!node.visible) return ''
-      const opacity = `opacity="${node.appearance.opacity}"`
-      if (node.type === 'layer' || node.type === 'group') return `<g ${opacity}>${render(node.id)}</g>`
-      const fill = `fill="${svgPaint(node.appearance.fill)}"`
-      if (node.type === 'text') return `<text ${opacity} ${fill} x="${node.anchor[0]}" y="${-node.anchor[1]}" font-family="${xml(node.font)}" font-size="${node.size}" xml:space="preserve">${xml(node.text)}</text>`
-      if (node.type !== 'path') throw new Error('矢量校验遇到不支持的对象')
-      const { points } = node
-      let d = `M ${point(points[0].anchor)}`
-      const segments = node.closed ? points.length : points.length - 1
-      for (let j = 0; j < segments; j++) {
-        const a = points[j]
-        const b = points[(j + 1) % points.length]
-        d += ` C ${point(a.right)} ${point(b.left)} ${point(b.anchor)}`
-      }
-      if (node.closed) d += ' Z'
-      const stroke = node.appearance.stroke
-      const style = stroke ? `stroke="${svgPaint(stroke.paint)}" stroke-width="${stroke.width}" stroke-linecap="${stroke.cap}" stroke-linejoin="${stroke.join}" stroke-miterlimit="${stroke.miterLimit}"` : ''
-      return `<path ${opacity} ${fill} ${style} fill-rule="${node.fillRule}" d="${d}"/>`
-    }).join('')
-  }
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}pt" height="${height}pt" viewBox="${left} ${-top} ${width} ${height}">${render('')}</svg>`
-}
-
-function pngRender(data: Buffer): Buffer {
-  const chunks: Buffer[] = []
-  let header: Buffer | undefined
-  for (let offset = 8; offset + 12 <= data.length;) {
-    const size = data.readUInt32BE(offset)
-    const end = offset + 12 + size
-    if (end > data.length) throw new Error('Illustrator 渲染文件损坏')
-    const type = data.toString('ascii', offset + 4, offset + 8)
-    if (type === 'IHDR') header = data.subarray(offset + 8, end - 4)
-    if (type === 'IDAT') chunks.push(data.subarray(offset + 8, end - 4))
-    offset = end
-  }
-  if (!header || !chunks.length) throw new Error('Illustrator 未生成 PNG 渲染结果')
-  return Buffer.concat([header, inflateSync(Buffer.concat(chunks), { maxOutputLength: 70 * 1024 * 1024 })])
-}
-
-async function verifyIllustratorRendering(source: string, vector: VectorDesign, nativeProof: boolean): Promise<void> {
-  const directory = await mkdtemp(join(tmpdir(), 'lingxi-ai-proof-'))
-  try {
-    const candidates = vector.artboards.map((_, index) => join(directory, nativeProof ? 'vector.json' : `vector-${index}.svg`))
-    const originals = vector.artboards.map((_, index) => join(directory, `original-${index}`))
-    const outputs = vector.artboards.map((_, index) => join(directory, `rendered-${index}`))
-    if (nativeProof) {
-      for (const { rect: [left, top, right, bottom] } of vector.artboards) {
-        if (!(right - left > 0 && right - left <= 4096 && top - bottom > 0 && top - bottom <= 4096)) {
-          throw new Error('画板尺寸超出当前验证范围')
-        }
-      }
-      await writeFile(candidates[0], JSON.stringify(vector).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029'), 'utf8')
-    } else {
-      for (const [index, path] of candidates.entries()) await writeFile(path, renderVectorProofSvg(vector, index), 'utf8')
-    }
-    const args = [resolve(source), candidates, originals, outputs].map(value => JSON.stringify(value)
-      .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029'))
-    const builder = nativeProof ? ', ' + buildCmykProof.toString() : ''
-    const script = `var proofHost = app; var nativeProofHost = app; (${renderIllustratorProof.toString()})(${args.join(',')}, File${builder})`
-    const result = await runIllustratorScript(script)
-    if (result.trim() !== 'OK') throw new Error('Illustrator 未完成画面对照')
-    for (const [index, original] of originals.entries()) {
-      const before = pngRender(await readFile(original + '.png'))
-      const after = pngRender(await readFile(outputs[index] + '.png'))
-      if (!before.equals(after)) throw new Error(`画板「${vector.artboards[index].name}」渲染不一致，已终止迁移`)
-    }
-  } finally {
-    await rm(directory, { recursive: true, force: true })
-  }
-}
-
 export async function importIllustratorEditable(source: string, destination: string, documentId = randomUUID()) {
   if (extname(destination).toLowerCase() !== '.lxvt') throw new Error('Illustrator 迁移目标必须为 .lxvt')
   const existing = await lstat(destination).catch((error: NodeJS.ErrnoException) => {
@@ -254,40 +115,22 @@ export async function importIllustratorEditable(source: string, destination: str
   return document
 }
 
-export async function readIllustratorEditable(source: string, documentId = randomUUID()) {
-  const revision = sha256File(source)
-  const inventory = await inspectIllustratorDocument(source)
-  const vector = illustratorToVector(inventory)
-  const cmyk = inventory.colorSpace === 'DocumentColorSpace.CMYK'
-  if (!cmyk && inventory.colorSpace !== 'DocumentColorSpace.RGB') throw new Error('Illustrator 文档颜色模式不受支持')
-  const { swatches, warnings } = illustratorSwatches(inventory)
-  vector.sourceColorMode = cmyk ? 'cmyk' : 'rgb'
-  if (warnings.length) vector.sourceColorWarnings = warnings
-  const nativeProof = cmyk || vector.nodes.some(node => node.appearance.fill?.model === 'spot' ||
-    node.appearance.stroke?.paint.model === 'spot' || (node.type === 'text' && Boolean(node.layout || node.runs?.length || /[\r\n]/.test(node.text))))
+export async function readIllustratorEditable(source: string, documentId = randomUUID(), warnings?:Set<string>) {
+  if (extname(source).toLowerCase() !== '.ai') throw new Error('请选择 AI 源稿')
+  const bytes = await readBounded(source,128*1024*1024)
   try {
-    await verifyIllustratorRendering(source, vector, nativeProof)
-  } catch (verificationError) {
-    const temp = await mkdtemp(join(tmpdir(), 'lingxi-ai-effects-'))
+    return createVectorDocument(documentId,await parseNativeAI(bytes))
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    if (!bytes.subarray(0,5).equals(Buffer.from('%PDF-'))) throw new Error('AI 源稿无法解析。' + reason)
     try {
-      const snapshot = join(temp, 'appearance.ai')
-      const marker = 'LingxiEffect' + randomUUID().replace(/-/g, '') + 'X'
-      const marked = await inspectIllustratorDocument(source, snapshot, marker)
-      const effects = readIllustratorLiveEffects(await readBounded(snapshot, 128 * 1024 * 1024), marker)
-      if (!effects.size || JSON.stringify(marked.objects) !== JSON.stringify(inventory.objects)) throw verificationError
-      for (const [id, stack] of effects) {
-        const node = vector.nodes.find(node => node.id === id)
-        if (node?.type !== 'path') throw new Error(`对象 [${id}] 的实时效果未关联到可编辑路径`)
-        node.appearance.effects = stack
-      }
-      createVectorDocument(documentId, vector)
-      await verifyIllustratorRendering(source, vector, true)
-    } finally {
-      await rm(temp, { recursive: true, force: true })
+      const { parseCompatibleAI } = await import('./illustratorPdf')
+      const vector=await parseCompatibleAI(bytes,warnings)
+      if(warnings?.size)vector.sourceColorWarnings?.push(...warnings)
+      return createVectorDocument(documentId,vector)
+    } catch (fallback) {
+      const detail = fallback instanceof Error ? fallback.message : String(fallback)
+      throw new Error('AI 原始对象无法完整读取（' + reason + '）。兼容内容也无法编辑（' + detail + '）。已保留原件。')
     }
   }
-  if (sha256File(source) !== revision) throw new Error('原稿在迁移期间发生变化')
-  const document = createVectorDocument(documentId, vector)
-  return swatches.length ? setDesignColors(document, { version: 1, profiles: [],
-    palettes: [{ id: 'illustrator-swatches', name: 'Illustrator 文档色板', swatches }] }) : document
 }

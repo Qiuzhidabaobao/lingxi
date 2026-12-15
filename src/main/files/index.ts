@@ -1,4 +1,5 @@
 // 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
+import { runMedia } from '@/media/process'
 import { handleIpc } from '@/util/ipc'
 import { BrowserWindow, dialog, shell } from 'electron'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path'
@@ -14,7 +15,7 @@ import {
   statSync
 } from 'fs-extra'
 import { CH } from '@shared/types'
-import { ADOBE_DESIGN_EXTENSIONS } from '@shared/designDocuments'
+import { ADOBE_DESIGN_EXTENSIONS, isEditableSource } from '@shared/designDocuments'
 import type {
   FileCopyMode,
   FileDeleteBlocked,
@@ -473,7 +474,7 @@ export function registerFilesIpc(): void {
     }
   })
 
-  // 用系统默认程序打开文件（.ai 交给 Illustrator、.jpg 交给看图软件等）。
+  // 项目内的设计源稿统一由灵析编辑。其他文件保留原来的系统打开行为。
   // shell.openPath 的返回值为空字符串表示成功，非空则是系统给出的失败说明。
   handleIpc(CH.fileOpen, async (_e, args: { id: string }) => {
     try {
@@ -489,6 +490,10 @@ export function registerFilesIpc(): void {
       // 同时检查 realpath，防止「.txt 符号链接 → .exe」绕过扩展名判断。
       if (isDangerousRealFile(absPath)) {
         return fail('该类型文件不能直接用系统程序打开，请使用「打开文件位置」')
+      }
+      if (isEditableSource(extname(absPath))) {
+        if (!isProjectRegularFile(root, absPath)) return fail('项目源稿不存在或不受信任')
+        return { ok: true, data: { editorFile: file } }
       }
       const err = await shell.openPath(absPath)
       if (err) return fail(err)
@@ -522,13 +527,7 @@ export function registerFilesIpc(): void {
       if (extname(destination).toLowerCase() !== '.' + outputExtension) return fail('请选择有效的灵析源稿后缀')
       const directoryError = validateOutputDir(dirname(destination))
       if (directoryError) return fail(directoryError)
-      if (extension === '.ai') {
-        const { importIllustratorEditable } = await import('../designDocuments/illustratorImport')
-        await importIllustratorEditable(source, destination)
-      } else {
-        const { importPhotoshopEditable } = await import('../designDocuments/photoshopImport')
-        await importPhotoshopEditable(source, destination)
-      }
+      await runMedia('importAdobe',source,destination)
       return { ok: true, data: destination }
     } catch (error) {
       return catchError(error, '导入 Adobe 源稿失败')

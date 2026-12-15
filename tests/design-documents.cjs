@@ -500,23 +500,18 @@ test('Illustrator inventory decodes Unicode, native geometry and hierarchy', asy
   assert.throws(() => parseIllustratorInventory(raw.replace('ITEM|3|2', 'ITEM|3|9')), /层级无效/)
 })
 
-test('installed Illustrator reads copied native .ai source without modifying it', {
+test('existing AI source opens without Adobe automation or writes to the original', {
   skip: !process.env.LINGXI_TEST_ILLUSTRATOR_FILE
 }, async t => {
-  const { inspectIllustratorDocument, importIllustratorEditable } = await suite
-  const workspaceDir = await workspace(t)
-  const file = path.join(workspaceDir, "本地盘点 '样稿.ai")
-  await copyFile(process.env.LINGXI_TEST_ILLUSTRATOR_FILE, file)
-  const before = await readFile(file)
-  const report = await inspectIllustratorDocument(file)
-  assert.ok(report.artboards.length > 0)
-  assert.ok(report.layers.length > 0)
-  assert.ok(report.objects.length > 0)
-  assert.deepEqual(await readFile(file), before)
-  const output = path.join(workspaceDir, '拒绝不完整导入.lxvt')
-  await assert.rejects(importIllustratorEditable(file, output), /无法完整迁移|当前画面对照仅验证|画板尺寸/)
-  await assert.rejects(readFile(output), { code: 'ENOENT' })
-  t.diagnostic(`Illustrator ${report.hostVersion}: ${report.artboards.length} artboards, ${report.objects.length} native objects, ${report.paths.length} paths`)
+  const { DesignEditorSessions } = await suite
+  const file=process.env.LINGXI_TEST_ILLUSTRATOR_FILE
+  const original=await readFile(file)
+  const service=new DesignEditorSessions()
+  const view=await service.open(file)
+  assert.ok(view.document.artboards.length)
+  assert.ok(view.document.nodes.length)
+  assert.deepEqual(await readFile(file),original)
+  t.diagnostic(view.document.nodes.map(o=>o.name).slice(0,6).join(' / '))
 })
 
 test('PSD and PSB fixtures decode to bounded Photoshop previews', () => {
@@ -577,93 +572,97 @@ test('editable vector changes preserve layers, paths, text and history after reo
   assert.deepEqual(readVectorDocument(getDesignArchiveDocument(history, history.history.snapshots[0].id)), vector)
 })
 
-test('native Illustrator renders authored RGB and CMYK .ai files and its migrated model identically', {
-  skip: !process.env.LINGXI_TEST_ILLUSTRATOR_FILE
-}, async t => {
-  const { execFileSync } = require('node:child_process')
-  const { importIllustratorEditable, nativeDesignDocumentCodec, readVectorDocument, setVectorDocument, readDesignColors, DesignEditorSessions } = await suite
-  const directory = await workspace(t)
-  for (const mode of ['RGB', 'CMYK']) {
-    const source = path.join(directory, mode + '对照样稿.ai')
-    const output = path.join(directory, mode + '对照样稿.lxvt')
-    const script = `
-      (function () {
-        var doc = app.documents.add(DocumentColorSpace.${mode}, 144, 144);
-        try {
-          var rect = doc.pathItems.rectangle(120, 24, 70, 38);
-          var fill = new ${mode}Color();
-
-          var swatch = doc.swatches.add();
-          swatch.name = 'Sample Brand Color'; swatch.color = fill;
-          var spot = doc.spots.add();
-        spot.name = 'Lingxi sample ink';
-        spot.colorType = ColorModel.SPOT;
-        spot.color = fill;
-        var spotPaint = new SpotColor();
-        spotPaint.spot = spot; spotPaint.tint = 65;
-        rect.filled = true; rect.fillColor = spotPaint; rect.stroked = false;
-          var text = doc.textFrames.pointText([24, 50]);
-          text.contents = "Lingxi";
-          text.textRange.characterAttributes.textFont = app.textFonts.getByName("ArialMT");
-          text.textRange.characterAttributes.size = 16;
-          text.textRange.characterAttributes.fillColor = fill;
-          text.textRange.characterAttributes.strokeColor = new NoColor();
-        text.characters[1].characterAttributes.size = 20;
-            var box = doc.pathItems.rectangle(47, 24, 92, 22);
-          var area = doc.textFrames.areaText(box);
-          area.contents = 'Area';
-          area.textRange.characterAttributes.textFont = app.textFonts.getByName('ArialMT');
-          area.textRange.characterAttributes.size = 12;
-          area.textRange.characterAttributes.fillColor = fill;
-          area.textRange.characterAttributes.strokeColor = new NoColor();
-          var guide = doc.pathItems.add();
-          guide.setEntirePath([[24, 18], [100, 18]]);
-          var along = doc.textFrames.pathText(guide);
-          along.contents = 'Path';
-          along.textRange.characterAttributes.textFont = app.textFonts.getByName('ArialMT');
-          along.textRange.characterAttributes.size = 10;
-          along.textRange.characterAttributes.fillColor = fill;
-          along.textRange.characterAttributes.strokeColor = new NoColor();
-        var options = new IllustratorSaveOptions();
-          doc.saveAs(new File(${JSON.stringify(source)}), options);
-        } finally {
-          doc.close(SaveOptions.DONOTSAVECHANGES);
-        }
-      })()
-    `
-    const command = "$ErrorActionPreference = 'Stop'; (New-Object -ComObject Illustrator.Application).DoJavaScript($env:LINGXI_ILLUSTRATOR_SCRIPT)"
-    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
-      Buffer.from(command, 'utf16le').toString('base64')], {
-      windowsHide: true, timeout: 60000, stdio: 'pipe', env: { ...process.env, LINGXI_ILLUSTRATOR_SCRIPT: script }
-    })
-    const original = await readFile(source)
-    if (mode === 'RGB') {
-      await importIllustratorEditable(source, output)
-    } else {
-      const service = new DesignEditorSessions()
-      const session = await service.open(source)
-      assert.equal(session.document.sourceColorMode, 'cmyk')
-      const text = session.document.nodes.find(node => node.type === 'text' && !node.layout)
-      const edited = service.edit(session.sessionId, session.revision, {
-        type: 'text', id: text.id, text: 'Lingxi'
-      })
-      await service.saveAs(session.sessionId, edited.revision, output)
-    }
-    assert.deepEqual(await readFile(source), original)
-    const saved = await nativeDesignDocumentCodec.read(output)
-    const vector = readVectorDocument(saved)
-    assert.equal(readDesignColors(saved).data.palettes[0].swatches.find(swatch => swatch.name === 'Sample Brand Color').color.model, mode.toLowerCase())
-    assert.equal(vector.nodes.find(node => node.type === 'path').points.length, 4)
-    assert.equal(vector.nodes.find(node => node.type === 'path').appearance.fill.model, 'spot')
-    assert.equal(vector.nodes.find(node => node.type === 'text' && !node.layout).runs[1].size, 20)
-    assert.equal(vector.nodes.find(node => node.layout?.kind === 'area').text, 'Area')
-    assert.equal(vector.nodes.find(node => node.layout?.kind === 'path').text, 'Path')
-    assert.equal(vector.nodes.find(node => node.type === 'text' && !node.layout).text, 'Lingxi')
-    vector.nodes.find(node => node.type === 'text' && !node.layout).text = 'Update'
-    vector.nodes.find(node => node.type === 'path').points[0].anchor[0] += 5
-    await nativeDesignDocumentCodec.write(output, setVectorDocument(saved, vector))
-    assert.deepEqual(readVectorDocument(await nativeDesignDocumentCodec.read(output)), vector)
+function ascii85encode(input) {
+  let s=''
+  for(let i=0;i<input.length;i+=4){
+    let v=0, group=''
+    for(let j=0;j<4;j++)v=v*256+(input[i+j]??0)
+    for(let j=0;j<5;j++){group=String.fromCharCode(33+v%85)+group;v=Math.floor(v/85)}
+    s+=group.slice(0,Math.min(5,input.length-i+1))
   }
+  return s
+}
+
+test('AI private data decodes real layers, ATE text and Bezier handles with no PDF artwork',async t=>{
+  const {PDFDocument,PDFName}=require('pdf-lib')
+  const {zstdCompressSync}=require('node:zlib')
+  const {DesignEditorSessions}=await suite
+  const dir=await workspace(t)
+  const src=path.join(dir,'原稿.ai')
+  const output=path.join(dir,'新版.lxvt')
+  const encoded=s=>Buffer.from('\ufeff'+s,'utf16le').swap16().toString('latin1')
+  const font=encoded('ArialMT'), title=encoded('设计稿\r')
+  const engine=Buffer.from('/0 << /1 << /0 [ << /0 << /0 << /0 ('+font+') >> >> >> ] >> >> '+
+    '/1 << /1 [ << /0 << /0 ('+title+') /6 << /0 [ << /0 << /0 << /6 << /0 0 /1 22 >> >> >> /1 4 >> ] >> >> '+
+    '/1 << /2 [ << /6 [ << /0 << /0 [ 110 180 ] >> >> ] >> ] >> >> ] >>','latin1')
+  const raw=Buffer.from(['%!PS-Adobe-3.0','%%Creator: Adobe Illustrator','%AI3_Cropmarks: 0 0 320 240',
+    '/AI11TextDocument : /ASCII85Decode ,','%'+ascii85encode(engine)+'~>','100 200 /RulerOrigin ,',
+    '%AI5_BeginLayer','1 1 1 1 0 0 Lb','(设计层) Ln','0 1 0 0 k','10 12 m','11 13 15 24 18 30 c','F',
+    '%_/XMLUID : (徽标) ; (AI10_ArtUID) ,','/AI11Text :','0 /StoryIndex ,',';','LB','%AI5_EndLayer--'].join('\n'))
+  const packed=zstdCompressSync?Buffer.concat([Buffer.from('%AI24_ZStandard_Data'),zstdCompressSync(raw)]):raw
+  const pdf=await PDFDocument.create()
+  const page=pdf.addPage([20,20])
+  const stream=chunk=>pdf.context.register(pdf.context.stream(chunk))
+  page.node.set(PDFName.of('PieceInfo'),pdf.context.obj({Illustrator:{Private:{
+    NumBlock:2,AIPrivateData1:stream(packed.subarray(0,50)),AIPrivateData2:stream(packed.subarray(50))}
+  }}))
+  const original=Buffer.from(await pdf.save())
+  await writeFile(src,original)
+  const service=new DesignEditorSessions()
+  let view=await service.open(src)
+  const [layer,shape,text]=view.document.nodes
+  assert.equal(layer.name,'设计层')
+  assert.equal(shape.name,'徽标')
+  assert.equal(shape.appearance.fill.model,'cmyk')
+  assert.deepEqual(shape.points[0].right,[11,13])
+  assert.equal(text.text,'设计稿')
+  assert.equal(text.size,22)
+  assert.deepEqual(text.anchor,[10,20])
+  view=service.edit(view.sessionId,view.revision,{type:'text',id:text.id,text:'品牌设计'})
+  view=service.edit(view.sessionId,view.revision,{type:'move',id:shape.id,dx:2,dy:3})
+  await service.saveAs(view.sessionId,view.revision,output)
+  const reopened=(await service.open(output)).document
+  assert.equal(reopened.nodes[2].text,'品牌设计')
+  assert.deepEqual(reopened.nodes[1].points[0].anchor,[12,9])
+  assert.deepEqual(await readFile(src),original)
+})
+
+test('AI compatibility pages rebuild vector and text objects locally and report limitations',async t=>{
+  const {PDFDocument,rgb}=require('pdf-lib')
+  const {DesignEditorSessions,importIllustratorEditable}=await suite
+  const dir=await workspace(t)
+  const file=path.join(dir,'compatible.ai')
+  const copy=path.join(dir,'compatible.lxvt')
+  const pdf=await PDFDocument.create()
+  const page=pdf.addPage([320,200])
+  page.drawRectangle({x:20,y:40,width:100,height:50,color:rgb(1,0,0)})
+  page.drawText('Design',{x:20,y:120,size:18})
+  pdf.addPage([100,100]).drawText('Two',{x:10,y:50,size:12})
+  await writeFile(file,await pdf.save())
+  await importIllustratorEditable(file,copy)
+  const service=new DesignEditorSessions()
+  const opened=await service.open(copy)
+  assert.equal(opened.document.artboards.length,2)
+  assert.ok(opened.sourceColorWarnings[0].includes('PDF'))
+  const pathItem=opened.document.nodes.find(n=>n.type==='path')
+  assert.deepEqual(pathItem.points[0].anchor,[20,40])
+  assert.deepEqual(pathItem.appearance.fill.channels,[255,0,0])
+  const title=opened.document.nodes.find(n=>n.type==='text')
+  assert.equal(title.text,'Design')
+  assert.deepEqual(title.anchor,[20,120])
+  await assert.rejects(importIllustratorEditable(file,copy),/已存在/)
+  const {openAdobeForDisplay}=await suite
+  const picture=await PDFDocument.create()
+  const img=await picture.embedPng(await readFile(path.join(__dirname,'../build/icon.png')))
+  picture.addPage([320,200]).drawImage(img,{x:10,y:10,width:150,height:150})
+  await writeFile(file,await picture.save())
+  const preview=await new DesignEditorSessions(openAdobeForDisplay).open(file)
+  assert.equal(preview.preview.kind,'pdf')
+  assert.equal(preview.previewOnly,true)
+  const empty=await PDFDocument.create()
+  empty.addPage([10,10])
+  await writeFile(file,await empty.save())
+  await assert.rejects(service.open(file),/未找到可编辑/)
 })
 
 test('an existing workspace PSD decodes as a composite preview', {
@@ -717,6 +716,79 @@ test('Photoshop PSD and PSB migrate separate editable layers and never overwrite
   const absent = unsupported + '.lxpx'
   await assert.rejects(importPhotoshopEditable(unsupported, absent), /色相.*hue/)
   await assert.rejects(readFile(absent), { code: 'ENOENT' })
+})
+
+test('display mode retains editable PSD layers and can fall back to a read-only composite', async t => {
+  const { writePsdBuffer } = require('ag-psd')
+  const { DesignEditorSessions, openAdobeForDisplay } = await suite
+  const dir = await workspace(t)
+  for (const partial of [true, false]) {
+    const pathName = path.join(dir, String(partial)+'.psd')
+    const bytes = writePsdBuffer({ width: 36,height: 20,
+      imageData: {width:36,height:20,data:new Uint8ClampedArray(36*20*4).fill(255)},
+      children: [{name:'色相',adjustment:{type:'hue/saturation'}},
+        ...(partial?[{name:'标题',text:{text:'灵析',transform:[1,0,0,1,1,10],style:{fontSize:8}}}]:[])]
+    })
+    await writeFile(pathName,bytes)
+    const sessions = new DesignEditorSessions(openAdobeForDisplay)
+    const v = await sessions.open(pathName)
+    assert.equal(v.preview.kind,'composite')
+    assert.ok(v.compatibility.length)
+    if(partial) {
+      const layer = v.document.layers.find(l=>l.name==='标题')
+      assert.equal(layer.text.text,'灵析')
+      const changed = sessions.edit(v.sessionId,1,{type:'text',id:layer.id,text:'新版'})
+      const copy = path.join(dir,'result.lxpx')
+      await sessions.saveStudioCopy(v.sessionId,changed.document,copy)
+      const reopened = await sessions.open(copy)
+      assert.equal(reopened.document.layers.find(l=>l.name==='标题').text.text,'新版')
+    } else {
+      assert.equal(v.previewOnly,true)
+      assert.throws(()=>sessions.get(v.sessionId))
+    }
+    assert.deepEqual(await readFile(pathName),bytes)
+  }
+})
+
+test('source editor keeps Photoshop text, shape handles and original layers across undo and reopen', async t => {
+  const { writePsdBuffer } = require('ag-psd')
+  const { DesignEditorSessions } = await suite
+  const dir = await workspace(t)
+  const bytes = writePsdBuffer({ width: 480, height: 360, children: [
+    { name: '海报', children: [
+      { name: '图形', vectorFill: {type:'color',color:{r:10,g:90,b:155}}, vectorMask:{paths:[
+        { open:false, fillRule:'non-zero',operation:'combine',knots:[[30,40],[200,40],[200,150]].map(p=>({linked:false,points:[...p,...p,...p]})) }
+      ]}},
+      { name: '标题', text:{text:'灵析', transform:[1,0,0,1,30,240],style:{fontSize:36,fillColor:{r:32,g:42,b:66}}} }
+    ] }
+  ]})
+  const file = path.join(dir,'sample.psd')
+  const copy = path.join(dir,'result.lxpx')
+  await writeFile(file,bytes)
+  const service = new DesignEditorSessions()
+  let view = await service.open(file)
+  const id = view.sessionId
+  const [group,shape,title] = view.document.layers
+  assert.equal(title.parentId,group.id)
+  assert.equal(title.text.text,'灵析')
+  view=service.edit(id,view.revision,{type:'text',id:title.id,text:'新版标题'})
+  view=service.history(id,view.revision,false)
+  assert.equal(view.document.layers[2].text.text,'灵析')
+  view=service.history(id,view.revision,true)
+  view=service.edit(id,view.revision,{type:'move',id:title.id,dx:14,dy:25})
+  view=service.edit(id,view.revision,{type:'text-size',id:title.id,size:48})
+  view=service.edit(id,view.revision,{type:'swap',id:title.id,sibling:shape.id})
+  shape.vectorMask.paths[0].knots[0].points[2]=90
+  view=service.edit(id,view.revision,{type:'vector-mask',id:shape.id,value:shape.vectorMask})
+  await service.saveAs(id,view.revision,copy)
+  service.close(id)
+  const layers=(await service.open(copy)).document.layers
+  assert.equal(layers[2].text.text,'新版标题')
+  assert.equal(layers[2].text.style.fontSize,48)
+  assert.equal(layers[2].order,shape.order)
+  assert.deepEqual(layers[2].text.transform,[1,0,0,1,44,265])
+  assert.equal(layers[1].vectorMask.paths[0].knots[0].points[2],90)
+  assert.deepEqual(await readFile(file),bytes)
 })
 
 test('editor opens Photoshop directly, edits layers and writes a new history-bearing file', async t => {
@@ -898,61 +970,29 @@ test('same-directory Photoshop linked objects become editable portable child doc
   assert.deepEqual([...service.readPixels(standalone.sessionId, layerId)], [90, 40, 80, 255])
 })
 
-test('Illustrator live round corners retain editable parameters rather than expanded paths', {
-  skip: !process.env.LINGXI_TEST_ILLUSTRATOR_FILE
-}, async t => {
-  const { DesignEditorSessions } = await suite
-  const root = await workspace(t)
-  const source = path.join(root, '实时圆角.ai')
-  const { execFileSync } = require('node:child_process')
-  const script = `
-    (function () {
-      var doc = app.documents.add(DocumentColorSpace.RGB, 144, 144)
-      try {
-        var common = doc.pathItems.rectangle(110, 20, 60, 45)
-        common.stroked = false
-        common.name = '圆角'
-        common.applyEffect('<LiveEffect name="Adobe Round Corners"><Dict data="R radius 12 "/></LiveEffect>')
-        var offset = doc.pathItems.rectangle(45, 90, 30, 20)
-        offset.stroked = false
-        offset.name = '偏移'
-        offset.applyEffect('<LiveEffect name="Adobe Offset Path"><Dict data="R ofst 8 I jntp 2 R mlim 4 "/></LiveEffect>')
-        var options = new IllustratorSaveOptions()
-        doc.saveAs(new File(${JSON.stringify(source)}), options)
-      } finally { doc.close(SaveOptions.DONOTSAVECHANGES) }
-    })()
-  `
-  const command = "$ErrorActionPreference = 'Stop'; (New-Object -ComObject Illustrator.Application).DoJavaScript($env:LINGXI_ILLUSTRATOR_SCRIPT)"
-  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
-    Buffer.from(command, 'utf16le').toString('base64')], {
-    windowsHide: true, timeout: 60000, stdio: 'pipe', env: { ...process.env, LINGXI_ILLUSTRATOR_SCRIPT: script }
-  })
-  const original = await readFile(source)
-  const service = new DesignEditorSessions()
-  const opened = await service.open(source)
-  const object = opened.document.nodes.find(node => node.appearance.effects?.[0]?.type === 'round-corners')
-  const offset = opened.document.nodes.find(node => node.appearance.effects?.[0]?.type === 'offset-path')
-  assert.deepEqual(offset.appearance.effects, [{ type: 'offset-path', offset: 8, join: 2, miterLimit: 4 }])
-  assert.deepEqual(object.appearance.effects, [{ type: 'round-corners', radius: 12 }])
-  assert.equal(object.points.length, 4)
-  const rounded = service.edit(opened.sessionId, opened.revision, {
-    type: 'live-effects', id: object.id, effects: [{ type: 'round-corners', radius: 7 }]
-  })
-  const edited = service.edit(opened.sessionId, rounded.revision, {
-    type: 'live-effects', id: offset.id, effects: [{ type: 'offset-path', offset: 4, join: 2, miterLimit: 4 }]
-  })
-  const output = path.join(root, '可编辑效果.lxvt')
-  await service.saveAs(edited.sessionId, edited.revision, output)
-  service.close(opened.sessionId)
-  const restored = await service.open(output)
-  assert.deepEqual(restored.document.nodes.find(node => node.id === object.id).appearance.effects,
-    [{ type: 'round-corners', radius: 7 }])
-  assert.deepEqual(restored.document.nodes.find(node => node.id === offset.id).appearance.effects,
-    [{ type: 'offset-path', offset: 4, join: 2, miterLimit: 4 }])
-  assert.equal(service.edit(restored.sessionId, restored.revision, {
-    type: 'live-effects', id: object.id, effects: [{ type: 'round-corners', radius: 9 }]
-  }).document.nodes.find(node => node.id === object.id).appearance.effects[0].radius, 9)
-  assert.deepEqual(await readFile(source), original)
+test('existing LXVT live effects can still be edited after retiring the host bridge',async t=>{
+  const {DesignEditorSessions,createVectorDocument,nativeDesignDocumentCodec}=await suite
+  const root=await workspace(t)
+  const source=path.join(root,'既有外观.lxvt')
+  const base={locked:false,visible:true,order:0,name:'图层',appearance:{opacity:1}}
+  const shape={...base,type:'path',closed:true,parentId:'1',fillRule:'nonzero',
+    points:[[10,10],[20,10],[20,20],[10,20]].map(p=>({anchor:p,left:p,right:p,smooth:false}))}
+  const doc=createVectorDocument('effects',{format:'lingxi.vector',version:1,units:'pt',coordinates:'y-up',
+    artboards:[{name:'画板',rect:[0,100,100,0]}],nodes:[
+      {...base,type:'layer',id:'1',parentId:''},
+      {...shape,id:'2',appearance:{opacity:1,effects:[{type:'round-corners',radius:12}]}},
+      {...shape,id:'3',order:1,appearance:{opacity:1,effects:[{type:'offset-path',offset:8,join:2,miterLimit:4}]}}
+    ]})
+  await nativeDesignDocumentCodec.writeNew(source,doc)
+  const service=new DesignEditorSessions()
+  const opened=await service.open(source)
+  const rounded=service.edit(opened.sessionId,opened.revision,{type:'live-effects',id:'2',effects:[{type:'round-corners',radius:7}]})
+  const edited=service.edit(opened.sessionId,rounded.revision,{type:'live-effects',id:'3',effects:[{type:'offset-path',offset:4,join:2,miterLimit:4}]})
+  const output=path.join(root,'新版.lxvt')
+  await service.saveAs(edited.sessionId,edited.revision,output)
+  const restored=await service.open(output)
+  assert.equal(restored.document.nodes[1].appearance.effects[0].radius,7)
+  assert.equal(restored.document.nodes[2].appearance.effects[0].offset,4)
 })
 
 test('Photoshop image links keep editable pixels and smart filter settings offline', async t => {

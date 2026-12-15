@@ -4,6 +4,7 @@ import type { EditorEdit, EditorResource, EditorSessionView } from '../../shared
 import { getDesignArchiveDocument, updateDesignArchive, type DesignArchive } from './archive'
 import { nativeDesignDocumentCodec } from './codec'
 import { readDesignColors, setDesignColors } from './colors'
+import type { EditorSource } from './displaySource'
 import type { DesignDocument } from './document'
 import { convertDesignPalette, type IccConversionOptions } from './icc'
 import { readRasterDocument, replaceDocumentParts, setRasterDocument } from './raster'
@@ -11,7 +12,10 @@ import { packSmartDocument, unpackSmartDocument } from './smartDocument'
 import { importDesignSwatches, type SwatchImportOptions } from './swatches'
 import { readVectorDocument, setVectorDocument } from './vector'
 
+import { changeText, resizeText, swapOrder, translate } from './sourceEdits'
+
 interface EditorSession {
+  history?: { past: DesignDocument[]; current: DesignDocument; future: DesignDocument[] }
   document: DesignDocument
   archive: DesignArchive
   revision: number
@@ -23,25 +27,39 @@ export class DesignEditorSessions {
   private readonly sessions = new Map<string, EditorSession>()
   private opening = 0
 
+  constructor(private readonly loadAdobe?: (path: string) => Promise<EditorSource>) {}
+
   async open(path: string): Promise<EditorSessionView> {
     if (this.sessions.size + this.opening >= 4) throw new Error('打开的编辑文档过多，请先关闭一个')
     this.opening++
     try {
       const extension = extname(path).toLowerCase()
       let archive: DesignArchive
+      let opening:EditorSource|undefined
       if (extension === '.lxvt' || extension === '.lxpx') archive = await nativeDesignDocumentCodec.readArchive(path)
-      else if (extension === '.ai') {
-        const { readIllustratorEditable } = await import('./illustratorImport')
-        archive = updateDesignArchive(await readIllustratorEditable(path))
-      } else if (extension === '.psd' || extension === '.psb') {
-        const { readPhotoshopEditable } = await import('./photoshopImport')
-        archive = updateDesignArchive(await readPhotoshopEditable(path))
+      else if (extension === '.ai' || extension === '.psd' || extension === '.psb') {
+        if(this.loadAdobe){
+          opening=await this.loadAdobe(path)
+          if(!opening.document){
+            if(!opening.preview)throw new Error('未找到可显示的内容')
+            // No writable session is created for a reference-only file.
+            return {sessionId:randomUUID(),revision:0,previewOnly:true,preview:opening.preview,
+              compatibility:opening.compatibility,document:{format:'lingxi.raster',version:1,
+                width:1,height:1,pixelFormat:'rgba8',layers:[]}}
+          }
+          archive=updateDesignArchive(opening.document)
+        }else{
+          const read = extension === '.ai'
+            ? (await import('./illustratorImport')).readIllustratorEditable
+            : (await import('./photoshopImport')).readPhotoshopEditable
+          archive=updateDesignArchive(await read(path))
+        }
       } else throw new Error('编辑器不支持此文件类型')
       const session: EditorSession = { archive, document: getDesignArchiveDocument(archive), revision: 1 }
       const id = randomUUID()
       const view = this.view(id, session)
       this.sessions.set(id, session)
-      return view
+      return {...view,preview:opening?.preview,compatibility:opening?.compatibility}
     } finally {
       this.opening--
     }
@@ -56,13 +74,15 @@ export class DesignEditorSessions {
       const vector = readVectorDocument(current)
       const item = vector.nodes.find(node => node.id === edit.id)
       if (!item || item.locked) throw new Error('找不到对象或对象已锁定')
-      if (edit.type === 'text' && item.type === 'text') {
-        if (typeof edit.text !== 'string') throw new Error('文字内容无效')
-        if (item.runs?.length && edit.text.length !== item.text.length && !edit.runs) {
-          throw new Error('改变混合样式文字长度时须提供新的样式范围')
-        }
-        item.text = edit.text
-        if (edit.runs) item.runs = edit.runs
+      const byId = new Map(vector.nodes.map(node => [node.id,node]))
+      for (let parent = byId.get(item.parentId); parent; parent = byId.get(parent.parentId)) {
+        if (parent.locked) throw new Error('上级图层已锁定')
+      }
+      if (edit.type === 'move') translate(item, edit.dx, edit.dy)
+      else if (edit.type === 'swap') swapOrder(vector.nodes,item,edit.sibling)
+      else if (edit.type === 'text-size') resizeText(item,edit.size)
+      else if (edit.type === 'text' && item.type === 'text') {
+        changeText(item,edit.text,edit.runs)
       } else if (edit.type === 'text-layout' && item.type === 'text' && item.layout && edit.layout?.kind === item.layout.kind) {
         item.layout = edit.layout
       } else if (edit.type === 'live-effects' && item.type === 'path') {
@@ -70,6 +90,7 @@ export class DesignEditorSessions {
         item.appearance.effects = edit.effects
       } else if (edit.type === 'fill' && (item.type === 'path' || item.type === 'text')) {
         item.appearance.fill = edit.paint
+        if (item.type === 'text') for (const run of item.runs ?? []) run.fill=edit.paint
       } else if (edit.type === 'path' && item.type === 'path') {
         item.points = edit.points
         item.closed = edit.closed ?? item.closed
@@ -84,7 +105,19 @@ export class DesignEditorSessions {
       const raster = readRasterDocument(current)
       const item = raster.layers.find(layer => layer.id === edit.id)
       if (!item) throw new Error('找不到位图图层')
-      if (edit.type === 'adjustment' && item.adjustment?.type === edit.value?.type) {
+      if (edit.type === 'move') translate(item, edit.dx, edit.dy)
+      else if (edit.type === 'swap') swapOrder(raster.layers,item,edit.sibling)
+      else if (edit.type === 'text-size') resizeText(item,edit.size)
+      else if (edit.type === 'fill' && edit.paint?.model === 'rgb' && (item.text || item.vectorFill)) {
+        const [r,g,b]=edit.paint.channels
+        if (![r,g,b].every(n=>Number.isFinite(n)&&n>=0&&n<=255)) throw new Error('填充颜色无效')
+        if (item.text) {
+          item.text.style={...item.text.style,fillColor:{r,g,b}}
+          for (const run of item.text.styleRuns??[]) run.style.fillColor={r,g,b}
+        } else item.vectorFill={type:'color',color:{r,g,b}}
+      }
+      else if (edit.type === 'text') changeText(item,edit.text)
+      else if (edit.type === 'adjustment' && item.adjustment?.type === edit.value?.type) {
         item.adjustment = edit.value
       } else if (edit.type === 'mask' && item.mask) {
         const { x, y, enabled, density, feather } = edit.properties
@@ -96,6 +129,7 @@ export class DesignEditorSessions {
       } else if (edit.type === 'vector-mask' && item.vectorMask) {
         if (!edit.value) throw new Error('缺少矢量蒙版数据')
         item.vectorMask = edit.value
+        delete item.vectorOrigination
       } else if (edit.type === 'smart-filters' && item.smart?.filters) {
         if (!edit.value) throw new Error('缺少智能滤镜数据')
         item.smart.filters = edit.value
@@ -113,6 +147,24 @@ export class DesignEditorSessions {
       } else throw new Error('当前位图图层不支持此操作')
       session.document = setRasterDocument(current, raster)
     }
+    // Pixel blobs are shared. Drop this stack if a different API replaced the resources.
+    const past = session.history?.current === current ? session.history.past : []
+    past.push(current)
+    if (past.length > 24) past.shift()
+    session.history = { past, current: session.document, future: [] }
+    session.revision++
+    return this.view(id, session)
+  }
+
+  history(id: string, expected: number, redo: boolean): EditorSessionView {
+    const session = this.current(id, expected)
+    const h = session.history
+    if (!h || h.current !== session.document) throw new Error('没有可恢复的编辑')
+    const next = (redo ? h.future : h.past).pop()
+    if (!next) throw new Error('没有可恢复的编辑')
+    const opposite = redo ? h.past : h.future
+    opposite.push(session.document)
+    session.document = h.current = next
     session.revision++
     return this.view(id, session)
   }
@@ -211,6 +263,40 @@ export class DesignEditorSessions {
     return this.view(id, session)
   }
 
+  /** Studio owns the working model in Rust. Attach only the validated model to
+   * the original resource archive, preserving all pixel, smart and ICC blobs. */
+  async saveStudioCopy(id:string, model:EditorSessionView['document'], path:string) {
+    const session=this.session(id)
+    const vector=session.document.manifest.kind==='vector'
+    if (vector!==(model.format==='lingxi.vector')||extname(path).toLowerCase()!==(vector?'.lxvt':'.lxpx'))
+      throw new Error('源稿类型不一致')
+    let document:DesignDocument
+    if(model.format==='lingxi.vector')document=setVectorDocument(session.document,model)
+    else{
+      // Give each copy its own editable part key while reusing the immutable byte blob.
+      const parts=[...session.document.manifest.parts]
+      const original=new Map(parts.map(p=>[p.key,p]))
+      const alias=(key:string)=>{
+        const part=original.get(key)
+        if(!part)throw new Error('复制的图层缺少原始像素')
+        const next='copies/'+randomUUID()
+        parts.push({...part,key:next})
+        return next
+      }
+      const layers=model.layers.map(layer=>{
+        if(!layer.pixelSourceId)return layer
+        const {pixelSourceId,...copy}=layer
+        if(copy.pixels)copy.pixels=alias(copy.pixels)
+        if(copy.mask?.pixels)copy.mask={...copy.mask,pixels:alias(copy.mask.pixels)}
+        return copy
+      })
+      document=setRasterDocument({...session.document,manifest:{...session.document.manifest,parts}},{...model,layers})
+    }
+    const archive=updateDesignArchive(document,session.archive)
+    await nativeDesignDocumentCodec.writeNewArchive(path,archive)
+    session.archive=archive
+  }
+
   async saveAs(id: string, expected: number, path: string): Promise<EditorSessionView> {
     const session = this.current(id, expected)
     if (session.saving) throw new Error('编辑会话正在另存')
@@ -243,7 +329,8 @@ export class DesignEditorSessions {
   private view(sessionId: string, session: EditorSession): EditorSessionView {
     const { document, revision } = session
     const model = document.manifest.kind === 'vector' ? readVectorDocument(document) : readRasterDocument(document)
-    return { sessionId, revision, document: model, colors: readDesignColors(document)?.data,
+    const h = session.history?.current === document ? session.history : undefined
+    return { sessionId, revision, canUndo: !!h?.past.length, canRedo: !!h?.future.length, document: model, colors: readDesignColors(document)?.data,
       sourceColorWarnings: model.format === 'lingxi.vector' ? model.sourceColorWarnings : undefined }
   }
 }

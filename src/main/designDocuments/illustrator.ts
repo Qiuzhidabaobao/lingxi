@@ -1,13 +1,4 @@
-import { execFile } from 'node:child_process'
-import { lstat } from 'node:fs/promises'
-import { extname, resolve } from 'node:path'
-import { promisify } from 'node:util'
 import type { VectorTextLayout } from '../../shared/vectorDesign'
-import { collectIllustratorInventory } from './illustratorHostScript'
-
-const run = promisify(execFile)
-const MAX_REPORT_BYTES = 16 * 1024 * 1024
-
 type Pair = [number, number]
 type Rect = [number, number, number, number]
 
@@ -147,33 +138,4 @@ export function parseIllustratorInventory(raw: string): IllustratorInventory {
   }
   if (!result.artboards.length) throw new Error('Illustrator 文档没有可读取的画板')
   return result
-}
-
-/** Reads the native Adobe DOM on Windows. No native Lingxi file is produced by this diagnostic. */
-export async function inspectIllustratorDocument(path: string, appearanceCopy?: string, marker?: string): Promise<IllustratorInventory> {
-  if (process.platform !== 'win32') throw new Error('Illustrator 宿主盘点目前支持 Windows')
-  const source = resolve(path)
-  if (extname(source).toLowerCase() !== '.ai' || !(await lstat(source)).isFile()) {
-    throw new Error('请选择一个本地 Illustrator .ai 文件')
-  }
-  const script = `(${collectIllustratorInventory.toString()})(${JSON.stringify(source)
-    .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')}, File, ${JSON.stringify(appearanceCopy ?? '')}, ${JSON.stringify(marker ?? '')})`
-  return parseIllustratorInventory(await runIllustratorScript(script))
-}
-
-export async function runIllustratorScript(script: string): Promise<string> {
-  const command = [
-    "$ErrorActionPreference = 'Stop'",
-    '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)',
-    "if (-not [type]::GetTypeFromProgID('Illustrator.Application')) { throw 'Illustrator COM host is unavailable' }",
-    "$illustrator = New-Object -ComObject 'Illustrator.Application'",
-    '$illustrator.DoJavaScript($env:LINGXI_ILLUSTRATOR_SCRIPT)'
-  ].join('\n')
-  const { stdout } = await run('powershell.exe', [
-    '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')
-  ], {
-    windowsHide: true, timeout: 60_000, maxBuffer: MAX_REPORT_BYTES,
-    env: { ...process.env, LINGXI_ILLUSTRATOR_SCRIPT: script }
-  })
-  return stdout
 }

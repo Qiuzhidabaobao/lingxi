@@ -15,6 +15,7 @@
 // - 判定结果按 mtime 落盘（file.aiPreviewCheck），旧版本存下的 .ai 缩略图一律不信任、
 //   重新判定一次，避免继续显示历史假页面；
 // - 占位页优先用文件内嵌的 XMP 缩略图（真实画面、纯 JS 解码），拿不到就显示文件类型图标。
+import { useThumbnailRefresh } from './useThumbnailRefresh'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ProjectFile } from '@shared/types'
 import { isAiPlaceholderCheck } from '@shared/aiPlaceholder'
@@ -164,7 +165,7 @@ export function useViewportThumbnails(
   projectId: string | null
 ): ViewportThumbnails {
   // 正在生成（已入队但未完成）的文件，避免重复入队
-  const inflightRef = useRef<Set<string>>(new Set())
+  const inflightRef = useRef(new Map<string, { stamp: number }>())
   // 缓存代次：清空失败标记时 +1，用于丢弃旧代次发出的异步结果
   const genRef = useRef(0)
   const aliveRef = useRef(true)
@@ -174,8 +175,10 @@ export function useViewportThumbnails(
   const observerRef = useRef<IntersectionObserver | null>(null)
   // 已挂载的行元素 -> fileId（观察器回调里反查文件）
   const rowFileIdsRef = useRef<Map<Element, string>>(new Map())
-  // 缓存版本号：每次缩略图缓存变化 +1，供外部（详情抽屉）在缓存被淘汰后重新取图
+  // 缓存版本号：每批缩略图缓存变化 +1，供外部（详情抽屉）在缓存被淘汰后重新取图
   const [cacheVersion, setCacheVersion] = useState(0)
+  const refresh = useCallback(() => setCacheVersion((v) => v + 1), [])
+  const { schedule } = useThumbnailRefresh(refresh)
 
   // 最新文件表：观察器回调是异步的，必须读最新数据。
   // 注意用空 Map 初始化，再在 effect 里重建，避免每次渲染都构造一次 Map（渲染很频繁）。
@@ -222,26 +225,37 @@ export function useViewportThumbnails(
   const ensureThumb = useCallback((file: ProjectFile): void => {
     if (!file || !file.id) return
     const id = file.id
-    const key = cacheKey(projectRef.current, id)
+    const project = projectRef.current
+    const key = cacheKey(project, id)
+    const mtime = file.mtime ?? 0
     const ext = (file.ext || '').toLowerCase()
     // .ps 不在渲染端可栅格化列表里（pdfjs 不认），但能靠主进程内嵌预览出图，单独放行。
     const psFallback = PS_PREVIEW_FALLBACK_EXTENSIONS.has(ext)
     if (!NATIVE_IMAGE_EXTENSIONS.has(ext) && !isRasterPreviewable(ext) && !psFallback) return
     if (
       sharedCache.has(key) ||
-      inflightRef.current.has(key) ||
+      inflightRef.current.get(key)?.stamp === mtime ||
       (sharedAttempts.get(key) ?? 0) >= MAX_ATTEMPTS
     ) {
       return
     }
-    inflightRef.current.add(key)
+    const request = { stamp: mtime }
+    inflightRef.current.set(key, request)
     const gen = genRef.current
     const isAi = ext === '.ai'
-    const mtime = file.mtime ?? 0
+    const isCurrent = (): boolean => {
+      if (inflightRef.current.get(key) !== request) return false
+      const latest = filesByIdRef.current.get(id)
+      if (aliveRef.current && genRef.current === gen && projectRef.current === project &&
+          (!latest || (latest.mtime ?? 0) === mtime)) return true
+      inflightRef.current.delete(key)
+      return false
+    }
     // 只有判定时的 mtime 与当前一致，才认为落盘的判定仍然有效（文件重新保存过就重判）。
     const persistedCheck =
       isAi && file.aiPreviewCheckMtime === mtime ? file.aiPreviewCheck : undefined
     enqueueTask(async () => {
+      if (!isCurrent()) return
       let dataUrl = ''
       let check: AiPreviewCheck | undefined = sharedAiChecks.get(key) ?? persistedCheck
       // 未经验证的 .ai 磁盘缩略图先拿在手里：第一页文字判定通过后才敢沿用（避免显示历史占位页）。
@@ -261,6 +275,7 @@ export function useViewportThumbnails(
           const cached = await api.files.thumbDataUrl(id)
           if (cached.ok && cached.data && cached.data.dataUrl) untrustedDiskThumb = cached.data.dataUrl
         }
+        if (!isCurrent()) return
         // 2) 磁盘上没有可信缩略图（缓存被清理 / 旧版本的占位页 / 从没生成过）→ 重新生成一次。
         if (!dataUrl && !NATIVE_IMAGE_EXTENSIONS.has(ext)) {
           if (isAi && isAiPlaceholderCheck(check)) {
@@ -304,17 +319,17 @@ export function useViewportThumbnails(
       } catch {
         dataUrl = ''
       }
+      if (!isCurrent()) return
       inflightRef.current.delete(key)
-      if (genRef.current !== gen) return // 期间重置过，丢弃本次结果
       if (dataUrl) {
         sharedAttempts.delete(key)
         cachePut(key, { dataUrl, stamp: file.mtime ?? 0 })
       } else {
         sharedAttempts.set(key, (sharedAttempts.get(key) ?? 0) + 1)
       }
-      if (aliveRef.current && genRef.current === gen) setCacheVersion((v) => v + 1)
+      schedule()
     })
-  }, [])
+  }, [schedule])
 
   /** 读取缓存：命中即刷新 LRU 顺序（渲染期读，只改动模块级 Map，不触发额外渲染）。 */
   const thumbOf = useCallback(

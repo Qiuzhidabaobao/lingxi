@@ -31,6 +31,22 @@ export interface AboutReleaseNote {
 
 export const APP_RELEASE_NOTES: readonly AboutReleaseNote[] = [
   {
+    version: '1.5.5',
+    date: '2026-12-15',
+    items: [
+      '品牌和摄影项目都可以在管理器内快速编辑图片和设计稿，支持多画板、素材和项目文件历史版本。',
+      '已安装灵析编辑器的用户可以从文件详情直接打开原稿。管理器也支持识别程序旁的便携目录。'
+    ]
+  },
+  {
+    version: '1.5.1',
+    date: '2026-12-15',
+    items: [
+      '品牌文件库和摄影图片管理分批刷新缩略图，合并缓存写入，减少连续浏览时的停顿。',
+      'AI 链接图读取和解析移至子进程，主程序记录明显的响应延迟，方便排查偶发卡顿。'
+    ]
+  },
+  {
     version: '1.5.0',
     date: '2026-12-15',
     items: [

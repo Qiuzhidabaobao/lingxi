@@ -44,7 +44,23 @@ app.whenReady().then(async () => {
   const info = await run('inspect', input, { digest: true, preview: false, exif: false })
   assert.equal(info.digest, createHash('sha256').update(doc).digest('hex'))
   await run('color', input)
-  console.log('Source jobs complete')
+  const source = join(temp, 'index.ai')
+  const xmp = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' +
+    '<rdf:Description xmlns:stRef="http://ns.adobe.com/xap/1.0/sType/ResourceRef#" xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/">' +
+    '<xmpMM:Ingredients><rdf:Bag><rdf:li rdf:parseType="Resource"><stRef:filePath>design.pdf</stRef:filePath></rdf:li></rdf:Bag></xmpMM:Ingredients>' +
+    '</rdf:Description></rdf:RDF></x:xmpmeta>'
+  fs.writeFileSync(source, '%PDF-1.4\n<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n' + xmp + '\n<?xpacket end="w"?>\n%%EOF')
+  for (const mib of [24, 72]) {
+    fs.truncateSync(source, mib * 1024 * 1024)
+    const [meta, invalid] = await run('linkStats', temp, ['index.ai', '../outside.ai'])
+    assert.ok(!meta.skipped && invalid.skipped)
+    const links = await run('readLinks', temp, 'index.ai', meta.mtime, meta.size)
+    assert.deepEqual(links, ['design.pdf'])
+    assert.equal(await run('readLinks', temp, 'index.ai', meta.mtime, meta.size, 'missing.pdf'), null)
+    const [link] = await run('classifyLinks', temp, source, links)
+    assert.ok(link.exists && link.insideProject)
+  }
+  console.log('Source jobs complete, including 24/72 MiB AI indexing')
 
   protocol.handle('lingxi-photo', request => new Response(doc, {
     headers: { 'Access-Control-Allow-Origin': request.headers.get('Origin') || 'null' }

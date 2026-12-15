@@ -1,5 +1,5 @@
 import { lstat, readFile, realpath, readdir, unlink } from 'fs/promises'
-import { join, relative, resolve } from 'path'
+import { extname, join, relative, resolve } from 'path'
 import { inspectPhotoSource } from './rawPreview'
 
 // 只从主进程接收已解析的路径。子进程不加载用户数据库，也不向页面公开通道。
@@ -31,6 +31,28 @@ async function removeCache(dir: string, ids: string[], sizesOnly: boolean): Prom
 }
 
 export const jobs = {
+  async importAdobe(path: string, destination:string) {
+    const save=extname(path).toLowerCase()==='.ai'
+      ? (await import('../designDocuments/illustratorImport')).importIllustratorEditable
+      : (await import('../designDocuments/photoshopImport')).importPhotoshopEditable
+    await save(path,destination)
+    return true
+  },
+  async openAdobe(path: string) {
+    const {openAdobeForDisplay}=await import('../designDocuments/displaySource')
+    const {document,preview,compatibility}=await openAdobeForDisplay(path)
+    return { manifest:document?.manifest, blobs:document?Array.from(document.blobs):[], preview, compatibility }
+  },
+  async linkStats(root: string, names: string[]) {
+    return (await import('../ai/linkSource')).linkStats(root, names)
+  },
+  async readLinks(root: string, name: string, mtime: number, size: number, target?: string) {
+    return (await import('../ai/linkSource')).readLinks(root, name, mtime, size, target)
+  },
+  async classifyLinks(root: string, abs: string, paths: string[]) {
+    const { classifyLinkedPath } = await import('../ai/linkSource')
+    return paths.map((path) => classifyLinkedPath(path, abs, root))
+  },
   readCache,
   removeCache,
   inspect: inspectPhotoSource,

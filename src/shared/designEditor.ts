@@ -1,8 +1,29 @@
 import type { DesignColorData } from './designColors'
 import type { RasterAdjustment, RasterBlendMode, RasterDesign, RasterMask, RasterSmartFilters, RasterVectorMask } from './rasterDesign'
-import type { VectorDesign, VectorNode, VectorLiveEffect, VectorPaint, VectorTextLayout, VectorTextRun } from './vectorDesign'
+import type { VectorBezierPoint, VectorPoint, VectorDesign, VectorNode, VectorLiveEffect, VectorPaint, VectorTextLayout, VectorTextRun } from './vectorDesign'
 
 export type EditorEdit =
+  | {type:'layout';id:'';board:number;boxes:{x:number;y:number;w:number;h:number;dx:number;dy:number}[];owners:number[]}
+  | {type:'artboard';id:'';board:number;add:boolean;name:string;x:number;y:number;w:number;h:number}
+  | { type:'clipboard';id:'';ids:string[];cut:boolean }
+  | { type:'paste';id:'';inPlace:boolean;relativeTo?:string;behind?:boolean }
+  | { type:'group';id:'';ids:string[] }
+  | { type:'ungroup';id:string }
+  | { type:'arrange';id:string;front:boolean }
+  | { type:'matrix';id:string;matrix:number[] }
+  | { type:'selection-copy';id:string;rect:number[] }
+  | { type:'batch';id:'';edits:EditorEdit[] }
+  | { type:'draw';id:'';board:number;name:string;rgb:number[];width:number;closed:boolean;points:VectorBezierPoint[] }
+  | { type:'duplicate';id:string;dx?:number;dy?:number }
+  | { type:'lock'; id:string;locked:boolean }
+  | { type: 'font'; id:string; font:string }
+  | { type: 'insert'; id:''; kind:'rect'|'ellipse'|'text'; board:number;at?:VectorPoint;rgb?:number[];text?:string }
+  | { type:'transform'; id:string; degrees:number; sx:number; sy:number }
+  | { type:'stroke'; id:string; width:number; rgb?:number[] }
+  | { type: 'delete'; id:string }
+  | { type: 'text-size'; id: string; size: number }
+  | { type: 'swap'; id: string; sibling: string }
+  | { type: 'move'; id: string; dx: number; dy: number }
   | { type: 'text'; id: string; text: string; runs?: VectorTextRun[] }
   | { type: 'path'; id: string; points: Extract<VectorNode, { type: 'path' }>['points']; closed?: boolean }
   | { type: 'text-layout'; id: string; layout: VectorTextLayout }
@@ -17,9 +38,20 @@ export type EditorEdit =
 
 export type EditorResource = 'pixels' | 'mask'
 
+/** Sent once when opening. Never copied into undo entries or a saved working document. */
+export type SourcePreview =
+  | { kind: 'pdf'; bytes: Uint8Array; thumbnail?: string }
+  | { kind: 'composite'; bytes: Uint8Array }
+  | { kind: 'thumbnail'; url: string }
+
 export interface EditorSessionView {
+  preview?: SourcePreview
+  previewOnly?: boolean
+  compatibility?: string[]
   sessionId: string
   revision: number
+  canUndo?: boolean
+  canRedo?: boolean
   document: VectorDesign | RasterDesign
   colors?: DesignColorData
   sourceColorWarnings?: string[]

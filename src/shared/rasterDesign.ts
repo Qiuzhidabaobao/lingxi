@@ -68,6 +68,16 @@ export interface RasterSmartFilters {
 }
 
 export interface RasterLayer {
+  /** Session-only reference for a duplicate until a fresh archive key is assigned. */
+  pixelSourceId?:string
+  /** 以文档像素为坐标的非破坏性二维仿射变换。 */
+  placement?: number[]
+  /** Authoritative text data. The original cached pixels stay in the archive. */
+  text?: import('ag-psd').LayerTextData
+  vectorStroke?: import('ag-psd').Layer['vectorStroke']
+  vectorFill?: import('ag-psd').VectorContent
+  vectorOrigination?: import('ag-psd').Layer['vectorOrigination']
+  documentPath?: 'work' | 'saved'
   id: string
   parentId: string
   name: string

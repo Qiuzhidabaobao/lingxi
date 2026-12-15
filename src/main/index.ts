@@ -16,13 +16,13 @@ import { handlePhotoProtocol } from './files/photoProtocol'
 import { handleBrandProtocol } from './brand'
 import { registerScreenshotIpc } from './screenshot'
 import { refreshGlobalCanvasShortcuts, registerShortcutIpc, unregisterGlobalCanvasShortcuts } from './shortcuts'
-import { destroyTray, isTrayActive, setupTray, showMainWindow } from './tray'
+import { cancelPendingQuit, destroyTray, isTrayActive, setupTray, showMainWindow } from './tray'
 import { setMainWindow } from './window/state'
 import { CANVAS_PROTOCOL, BRAND_PROTOCOL } from '@shared/types'
 import { flushLogQueueSync, initLogger, logError, logInfo } from '@/util/logger'
 import { disposeEncodeWindow } from './media/encode'
 import { isSafeExternalUrl } from '@/util/security'
-import { setIpcOwner, waitForStorageMigration } from '@/util/ipc'
+import { monitorResponsiveness, setIpcOwner, waitForStorageMigration } from '@/util/ipc'
 
 // 自定义协议必须在 app ready 之前注册为特权协议，渲染进程才能用 <img>/<video> 加载本地素材。
 // 只放行标准 / 安全协议，不绕过 CSP；真正的文件路径校验在各自的 protocol handler 内完成。
@@ -143,6 +143,14 @@ function createWindow(): void {
   })
 
   const webContents = mainWindow.webContents
+  // The editor handles dirty documents in its own dialog. A tray quit may have hidden the window.
+  webContents.on('will-prevent-unload', () => {
+    if (!mainWindow) return
+    cancelPendingQuit()
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show()
+    mainWindow.focus()
+  })
 
   // 只允许 http/https/mailto 交给系统浏览器；其余 scheme 一律拒绝
   webContents.setWindowOpenHandler((details) => {
@@ -212,6 +220,7 @@ if (gotSingleInstanceLock) {
     migrateLegacyPointer()
     migrateLegacyDataDir()
     initStore()
+    monitorResponsiveness()
     // 默认拒绝所有网页权限请求（摄像头 / 麦克风 / 通知 / 定位等），只放行复制到剪贴板
     const allowedPermissions = new Set(['clipboard-sanitized-write'])
     session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {

@@ -2,6 +2,7 @@
 // 2026-12-01 · 0.28.2 补充 0.28.2 版本确认和导出信息。
 // 渲染进程的类型化 IPC 客户端。
 // 子代理的功能组件统一通过 window.api / 本文件调用主进程，不要自行拼通道字符串。
+import type { EditorEdit, EditorResource, EditorSessionView } from '@shared/designEditor'
 import {
   CH,
   type IpcResult,
@@ -80,6 +81,26 @@ import type {
 const invoke = window.api.invoke as (channel: string, ...args: unknown[]) => Promise<any>
 
 export const api = {
+  designEditor: {
+    launchStudio: (id:string):Promise<IpcResult<void>> => invoke(CH.designEditorLaunchStudio,id),
+    choose: (projectId?:string): Promise<IpcResult<{name:string; session:EditorSessionView; entry?:ProjectFile}|null>> => invoke(CH.designEditorChoose,projectId),
+    image: (id:string,versionId:string): Promise<IpcResult<Uint8Array>> => invoke(CH.designVersionImage,id,versionId),
+    open: (id:string,versionId?:string): Promise<IpcResult<EditorSessionView>> => invoke(CH.designEditorOpen,id,versionId),
+    edit: (id:string, rev:number, change:EditorEdit): Promise<IpcResult<EditorSessionView>> =>
+      invoke(CH.designEditorEdit,id,rev,change),
+    history: (id:string, rev:number, redo:boolean): Promise<IpcResult<EditorSessionView>> =>
+      invoke(CH.designEditorHistory,id,rev,redo),
+    pixels: (id:string, layer:string, resource:EditorResource): Promise<IpcResult<Uint8Array>> =>
+      invoke(CH.designEditorReadPixels,id,layer,resource),
+    save: (id:string, rev:number): Promise<IpcResult<{path:string; session:EditorSessionView}|null>> =>
+      invoke(CH.designEditorSaveAs,id,rev),
+    close: (id:string): Promise<IpcResult<null>> => invoke(CH.designEditorClose,id)
+  },
+  artboard: {
+    save: (name:string,format:'png'|'lxart',bytes:Uint8Array):Promise<IpcResult<boolean>> =>
+      invoke(CH.artboardSave, name, format, bytes),
+    window: (action:'minimize'|'maximize'):Promise<void> => invoke(CH.artboardWindow,action)
+  },
   projects: {
     list: (): Promise<IpcResult<Project[]>> => invoke(CH.projectList),
     get: (id: string): Promise<IpcResult<Project>> => invoke(CH.projectGet, { id }),
@@ -172,7 +193,13 @@ export const api = {
     restoreVersion: (fileId: string, versionId: string): Promise<IpcResult<ProjectFile>> =>
       invoke(CH.fileRestoreVersion, { fileId, versionId }),
     reveal: (id: string): Promise<IpcResult<null>> => invoke(CH.fileReveal, { id }),
-    open: (id: string): Promise<IpcResult<null>> => invoke(CH.fileOpen, { id }),
+    open: async (id: string): Promise<IpcResult<null>> => {
+      const result: IpcResult<{ editorFile: ProjectFile } | null> = await invoke(CH.fileOpen, { id })
+      if (result.ok && result.data?.editorFile) {
+        window.dispatchEvent(new CustomEvent('lingxi:open-editor', { detail: result.data.editorFile }))
+      }
+      return { ...result, data: null }
+    },
     importAdobe: (id: string): Promise<IpcResult<string | null>> => invoke(CH.fileImportAdobe, { id }),
     copy: (id: string, mode: FileCopyMode): Promise<IpcResult<ProjectFile>> =>
       invoke(CH.fileCopy, { id, mode }),

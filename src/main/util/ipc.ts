@@ -1,6 +1,7 @@
 // 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
 import { ipcMain, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import { CH } from '@shared/types'
+import { logPerf } from './logger'
 
 const inFlight = new Set<Promise<unknown>>()
 let owner: WebContents | undefined
@@ -14,6 +15,26 @@ export function setIpcOwner(contents: WebContents, isAppUrl: (url: string) => bo
 
 export function waitForStorageMigration(): Promise<unknown> | undefined {
   return migration
+}
+
+// 只记录主线程同步执行的部分，文件读写或对话框的异步等待不计入。
+export function monitorResponsiveness(): void {
+  const interval = 250
+  let previous = performance.now()
+  const timer = setInterval(() => {
+    const now = performance.now()
+    const lag = now - previous - interval
+    previous = now
+    if (lag >= 120 && lag < 15_000) logPerf('main.eventLoopLag', lag, { pending: inFlight.size })
+  }, interval)
+  timer.unref()
+
+  let nextReport = 0
+  handleIpc(CH.appLongTask, (_event, ms: number) => {
+    if (!Number.isFinite(ms) || ms < 120 || ms > 60_000 || performance.now() < nextReport) return
+    nextReport = performance.now() + 5000
+    logPerf('renderer.longTask', ms)
+  })
 }
 
 /** 存储切换期间暂停业务入口，等此前已受理的请求全部结束。 */
@@ -38,7 +59,15 @@ export function handleIpc<Args extends unknown[]>(
         migration = undefined
       }
     }
-    const pending = Promise.resolve().then(() => handler(event, ...args))
+    const pending = Promise.resolve().then(() => {
+      const start = performance.now()
+      try {
+        return handler(event, ...args)
+      } finally {
+        const elapsed = performance.now() - start
+        if (elapsed >= 100) logPerf('main.syncIpc', elapsed, { channel })
+      }
+    })
     inFlight.add(pending)
     try {
       return await pending

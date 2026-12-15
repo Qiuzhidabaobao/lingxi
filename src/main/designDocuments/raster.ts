@@ -100,6 +100,22 @@ export function readRasterDocument(document: DesignDocument): RasterDesign {
     if ((layer.blendMode !== undefined && !RASTER_BLEND_MODES.includes(layer.blendMode)) ||
         (layer.blendMode === 'pass through' && layer.type !== 'group') ||
         (layer.clipping !== undefined && typeof layer.clipping !== 'boolean')) throw new Error('位图混合方式无效')
+    if (layer.placement !== undefined && (layer.type !== 'pixels' || !Array.isArray(layer.placement) ||
+        layer.placement.length !== 6 || !layer.placement.every(n => Number.isFinite(n) && Math.abs(n) <= 1e8))) {
+      throw new Error('位图变换矩阵无效')
+    }
+    const text = layer.text
+    if (text !== undefined && (!text || layer.type !== 'pixels' || typeof text.text !== 'string' ||
+        (text.transform !== undefined && (!Array.isArray(text.transform) || text.transform.length !== 6 ||
+          !text.transform.every(Number.isFinite))) ||
+        [text.styleRuns, text.paragraphStyleRuns].some(runs => runs !== undefined && (!Array.isArray(runs) ||
+          runs.some(run => !run || !Number.isSafeInteger(run.length) || run.length < 0 || !run.style))))) {
+      throw new Error('文字图层数据无效')
+    }
+    if (layer.documentPath !== undefined && (!['saved','work'].includes(layer.documentPath) ||
+        !layer.vectorMask || layer.type !== 'pixels' || layer.pixels)) throw new Error('文档路径无效')
+    if (layer.vectorFill !== undefined && (layer.vectorFill?.type !== 'color' || !layer.vectorFill.color ||
+        typeof layer.vectorFill.color !== 'object')) throw new Error('形状填充无效')
     const mask = layer.mask
     if (mask && (![mask.x, mask.y, mask.width, mask.height, mask.defaultColor].every(Number.isSafeInteger) ||
         mask.width < 0 || mask.height < 0 || mask.defaultColor < 0 || mask.defaultColor > 255 ||

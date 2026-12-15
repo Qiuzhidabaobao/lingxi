@@ -1,5 +1,6 @@
 // 2026-12-03 · 1.0.0 摄影版统一「图片管理」：合并原「文件库 / 选片台 / 拍摄管理」，提供筛选、批量打标、初筛建议与页内全屏选片。
 // 2026-12-03 · 1.0.1 增加照片右键菜单的三个流程：打开 RAW（按设置直开 / 询问弹窗）、文件标注、修改场次。
+import { useThumbnailRefresh } from '../files/useThumbnailRefresh'
 import { visibleSelection } from '@shared/workflow'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -250,6 +251,10 @@ export default function PhotoManager({
   const thumbQueueRef = useRef<string[]>([])
   const thumbInflightRef = useRef<Set<string>>(new Set())
   const thumbCacheRef = useRef<Map<string, string>>(new Map())
+  const refreshThumbs = useCallback(() => {
+    setThumbs(Object.fromEntries(thumbCacheRef.current))
+  }, [])
+  const { schedule: scheduleThumbs, cancel: cancelThumbs } = useThumbnailRefresh(refreshThumbs)
   const thumbRunningRef = useRef(0)
   const requestedThumbs = useRef(new Set<string>())
   const [analysis, setAnalysis] = useState<PhotoProgress | null>(null)
@@ -282,13 +287,13 @@ export default function PhotoManager({
             if (result.ok && result.data && result.data.dataUrl) {
               const url = result.data.dataUrl
               thumbCacheRef.current.set(fileId, url)
-              setThumbs((previous) => (previous[fileId] === url ? previous : { ...previous, [fileId]: url }))
+              scheduleThumbs()
             }
           })
           .catch(() => undefined)
           .finally(() => {
             thumbRunningRef.current -= 1
-            thumbInflightRef.current.delete(fileId)
+            if (epoch === thumbEpochRef.current) thumbInflightRef.current.delete(fileId)
             // 旧项目的在途请求结束时也要继续泵：切换项目后队列已清空，
             // 这里只处理新项目队列（每次请求出队时才读取当前 epoch）。
             if (aliveRef.current) pump()
@@ -296,7 +301,7 @@ export default function PhotoManager({
       }
     }
     pump()
-  }, [])
+  }, [scheduleThumbs])
 
   const requestThumb = useCallback(
     (fileId: string): void => {
@@ -391,6 +396,7 @@ export default function PhotoManager({
     setSessionDraft(UNGROUPED)
     setSessionLoading(false)
     setSessionSaving(false)
+    cancelThumbs()
     setThumbs({})
     setAnalysis(null)
     requestedThumbs.current.clear()
@@ -398,7 +404,7 @@ export default function PhotoManager({
     thumbQueueRef.current = []
     thumbInflightRef.current.clear()
     void loadData()
-  }, [loadData])
+  }, [loadData, cancelThumbs])
 
   useEffect(() => {
     const imported = (event: Event): void => {

@@ -11,8 +11,9 @@
 // - 解析失败 / 文件缺失不抛错，计入 skipped。
 // =====================================================================
 import { handleIpc } from '@/util/ipc'
-import { basename, extname, isAbsolute, resolve } from 'path'
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, statSync } from 'fs'
+import { basename, extname, resolve } from 'path'
+import { existsSync } from 'fs'
+import { runMedia } from '@/media/process'
 import { CH } from '@shared/types'
 import type {
   AiLinkUsage,
@@ -22,36 +23,8 @@ import type {
 } from '@shared/types'
 import { store } from '@/store'
 import { toPosix } from '@/util/paths'
-import { isPathInside, isUnlinkedPath, resolveProjectFile } from '@/util/security'
-import {
-  MAX_AI_PARSE_BYTES,
-  collectIngredients,
-  dedupeStrings,
-  isEmbeddedLinkForm,
-  linkPathCandidates,
-  resolveAsset
-} from './index'
-
-/** 单份 .ai 最多保留的链接路径数：防御畸形 XMP 里的海量条目。 */
-const MAX_LINKED_PATHS_PER_AI = 10000
-/** 首次建索引时每处理多少份 .ai 让出一次事件循环，避免同步解析把窗口卡死。 */
-const INDEX_YIELD_EVERY = 20
-/** 超大 .ai 只读文件头这么多字节：XMP / DSC 注释都在前 1MB 内（实测 xpacket 在 206 字节处、1~100KB 结束）。 */
-const HEAD_SCAN_BYTES = 4 * 1024 * 1024
-
-/** 链接路径分类结果（纯数据，便于单元测试）。 */
-export interface ClassifiedLinkedPath {
-  /** AI 里记录的原始路径。 */
-  path: string
-  fileName: string
-  /** 能定位时的绝对路径（正斜杠）。 */
-  resolvedPath?: string
-  exists: boolean
-  /** 是否在项目根目录之外。 */
-  outsideProject: boolean
-  /** 解析后的绝对路径是否落在项目根内（用于区分「项目内未登记」与真正的项目外文件）。 */
-  insideProject: boolean
-}
+import { isUnlinkedPath, resolveProjectFile } from '@/util/security'
+export { classifyLinkedPath, type ClassifiedLinkedPath } from './linkSource'
 
 /** 项目根查询结果。 */
 export type ProjectRootLookup = { root: string } | { error: string }
@@ -83,16 +56,6 @@ function normProjectPath(target: string): string {
   return process.platform === 'win32' ? abs.toLowerCase() : abs
 }
 
-/** 磁盘上的普通文件（拒绝目录 / 设备 / 符号链接 / 目录联接）。 */
-function isRegularFileOnDisk(abs: string): boolean {
-  try {
-    const st = lstatSync(abs)
-    return st.isFile() && !st.isSymbolicLink()
-  } catch {
-    return false
-  }
-}
-
 /** 文件扩展名（统一小写并补点）。 */
 function fileExt(file: ProjectFile): string {
   const raw = (file.ext || extname(file.relativePath) || '').trim().toLowerCase()
@@ -118,124 +81,18 @@ export function resolveRegisteredProjectRoot(projectId: string): ProjectRootLook
   return { root }
 }
 
-/**
- * 把 AI 里记录的原始路径分类成「项目内 / 项目外 / 无法定位」。
- * 项目内判定与 parseAiFile 共用 resolveAsset（候选顺序只维护一份）；
- * 项目外则额外检查绝对路径本身是否存在（复制到「链接图」功能要用）。
- */
-export function classifyLinkedPath(
-  rawPath: string,
-  aiAbs: string,
-  projectRoot: string
-): ClassifiedLinkedPath {
-  const raw = typeof rawPath === 'string' ? rawPath.trim() : ''
-  const fallbackName = raw ? basename(raw.replace(/[\\/]+$/, '')) : raw
-  const missing = (resolvedPath?: string, fileName = fallbackName): ClassifiedLinkedPath => ({
-    path: rawPath,
-    fileName,
-    ...(resolvedPath ? { resolvedPath } : {}),
-    exists: false,
-    outsideProject: true,
-    insideProject: false
-  })
-
-  if (!raw || raw.includes('\u0000')) return missing()
-  const root = projectRoot ? resolve(projectRoot) : ''
-
-  // 1）项目根内的真实普通文件：与 parseAiFile 完全同一套解析规则
-  const inside = resolveAsset(raw, aiAbs, root || null)
-  if (inside.exists) {
-    return {
-      path: rawPath,
-      fileName: basename(inside.resolvedPath),
-      resolvedPath: inside.resolvedPath,
-      exists: true,
-      outsideProject: false,
-      insideProject: true
-    }
+async function statEntries(root: string, files: ProjectFile[]): Promise<AiEntry[]> {
+  const entries: AiEntry[] = []
+  for (let i = 0; i < files.length; i += 32) {
+    const batch = files.slice(i, i + 32)
+    const stats = await runMedia('linkStats', root, batch.map((f) => f.relativePath))
+    stats.forEach((stat, j) => entries.push({ ...stat, file: batch[j], paths: [] }))
   }
-
-  const candidates = linkPathCandidates(raw, aiAbs, root || null)
-
-  // 2）项目外的真实文件（绝对路径，或相对路径按 .ai 目录 / 项目根解析到项目外）
-  for (const candidate of candidates) {
-    if (root && isPathInside(root, candidate)) continue
-    if (isRegularFileOnDisk(candidate)) {
-      return {
-        path: rawPath,
-        fileName: basename(candidate),
-        resolvedPath: toPosix(candidate),
-        exists: true,
-        outsideProject: true,
-        insideProject: false
-      }
-    }
-  }
-
-  // 3）文件已不存在：仍按解析后的绝对路径判断它在项目内还是项目外，
-  //    前端需要把「项目内缺失」与「项目外缺失」分开提示。
-  for (const candidate of candidates) {
-    if (root && isPathInside(root, candidate)) {
-      return {
-        path: rawPath,
-        fileName: basename(candidate),
-        resolvedPath: toPosix(candidate),
-        exists: false,
-        outsideProject: false,
-        insideProject: true
-      }
-    }
-  }
-
-  // 4）完全无法定位（UNC / 空路径 / 非法字符）
-  const first = candidates[0] ?? (isAbsolute(raw) ? resolve(raw) : '')
-  return missing(first ? toPosix(first) : undefined, first ? basename(first) : fallbackName)
+  return entries
 }
 
-/**
- * 读取 .ai 用于解析链接：超过 MAX_AI_PARSE_BYTES 时只读文件头。
- * XMP 的 xpacket 紧跟在 %PDF 头之后（实测 206 字节处，1~100KB 内结束），DSC 注释同样在文件头，
- * 所以大文件不需要整份读进内存也能拿到全部链接路径。
- */
-function readAiBytes(abs: string, size: number): Buffer {
-  if (size <= MAX_AI_PARSE_BYTES) return readFileSync(abs)
-  const fd = openSync(abs, 'r')
-  try {
-    const buf = Buffer.allocUnsafe(HEAD_SCAN_BYTES)
-    const read = readSync(fd, buf, 0, HEAD_SCAN_BYTES, 0)
-    return buf.subarray(0, read)
-  } finally {
-    closeSync(fd)
-  }
-}
-
-/** 统计单份 .ai 的磁盘状态；文件缺失 / 不是普通文件时标记 skipped。 */
-function statAiEntry(root: string, file: ProjectFile): AiEntry {
-  const skipped = (abs = ''): AiEntry => ({
-    file,
-    abs,
-    mtime: 0,
-    size: 0,
-    paths: [],
-    skipped: true
-  })
-  const abs = resolveProjectFile(root, file.relativePath)
-  if (!abs) return skipped()
-  try {
-    const st = statSync(abs)
-    if (!st.isFile()) return skipped(abs)
-    return {
-      file,
-      abs,
-      mtime: st.mtimeMs,
-      size: st.size,
-      paths: [],
-      // 超过上限的文件由 readAiBytes() 只读文件头，不再整份跳过
-      skipped: false
-    }
-  } catch {
-    return skipped(abs)
-  }
+async function classifyPaths(root: string, entry: AiEntry, paths: string[]) {
+  return paths.length ? runMedia('classifyLinks', root, entry.abs, paths) : []
 }
 
 /**
@@ -292,7 +149,7 @@ function byUsage(a: AiLinkUsage, b: AiLinkUsage): number {
 }
 
 /** 把每份 .ai 的原始路径聚合成「被引用文件 → 使用它的 .ai 列表」。 */
-function aggregate(projectId: string, root: string, entries: AiEntry[]): ProjectLinkIndex {
+async function aggregate(projectId: string, root: string, entries: AiEntry[]): Promise<ProjectLinkIndex> {
   const projectFiles = store.data.files.filter((f) => f.projectId === projectId)
   const byAbs = new Map<string, ProjectFile>()
   for (const file of projectFiles) {
@@ -310,8 +167,7 @@ function aggregate(projectId: string, root: string, entries: AiEntry[]): Project
     }
     // 同一份 .ai 里不同写法可能解析到同一目标：先按目标聚合次数
     const insideCounts = new Map<string, number>()
-    for (const rawPath of entry.paths) {
-      const classified = classifyLinkedPath(rawPath, entry.abs, root)
+    for (const classified of await classifyPaths(root, entry, entry.paths)) {
       const target =
         classified.insideProject && classified.resolvedPath
           ? byAbs.get(normProjectPath(classified.resolvedPath))
@@ -390,7 +246,7 @@ export async function getProjectLinkIndex(
   const files = store.data.files
     .filter((f) => f.projectId === projectId && fileExt(f) === '.ai')
     .sort((a, b) => a.relativePath.localeCompare(b.relativePath, 'zh-CN'))
-  const entries = files.map((file) => statAiEntry(root, file))
+  const entries = await statEntries(root, files)
   const signature = computeSignature(projectId, root, entries)
 
   const cached = indexCache.get(projectId)
@@ -401,19 +257,11 @@ export async function getProjectLinkIndex(
     const entry = entries[i]
     if (entry.skipped) continue
     const file = entry.file
-    let parsedNow = false
     if (Array.isArray(file.linkedPaths) && file.linkedPathsMtime === entry.mtime) {
       entry.paths = file.linkedPaths.filter((p): p is string => typeof p === 'string')
     } else {
-      parsedNow = true
       try {
-        const ingredients = collectIngredients(readAiBytes(entry.abs, entry.size))
-        const paths = dedupeStrings(
-          ingredients
-            .filter((ingredient) => !isEmbeddedLinkForm(ingredient.linkForm))
-            .map((ingredient) => ingredient.filePath.trim())
-            .filter(Boolean)
-        ).slice(0, MAX_LINKED_PATHS_PER_AI)
+        const paths = await runMedia('readLinks', root, file.relativePath, entry.mtime, entry.size) ?? []
         entry.paths = paths
         file.linkedPaths = paths
         file.linkedPathsMtime = entry.mtime
@@ -423,16 +271,13 @@ export async function getProjectLinkIndex(
         entry.skipped = true
       }
     }
-    // 首次索引要逐个读几十 MB 的 .ai：每解析一份就让出一次事件循环，
-    // 只用缓存时则批量让出，避免窗口在索引期间完全无响应。
-    if (parsedNow || (i + 1) % INDEX_YIELD_EVERY === 0) {
-      await new Promise<void>((done) => setImmediate(done))
-    }
   }
-  if (dirty) store.save()
+  if (dirty) store.save('cache')
 
-  const result = aggregate(projectId, root, entries)
-  indexCache.set(projectId, { signature, result })
+  const result = await aggregate(projectId, root, entries)
+  // 部分结果可以展示，但不能作为删除保护的完整依据。下次查询重新尝试。
+  if (result.skipped) indexCache.delete(projectId)
+  else indexCache.set(projectId, { signature, result })
   return result
 }
 
@@ -440,60 +285,36 @@ export async function getProjectLinkIndex(
 async function lookupUsageIncrementally(
   root: string,
   projectId: string,
-  target: ProjectFile
+  target: ProjectFile,
+  entries: AiEntry[]
 ): Promise<AiLinkUsage[]> {
   const targetAbs = resolveProjectFile(root, target.relativePath)
   if (!targetAbs) return []
   const targetKey = normProjectPath(targetAbs)
   // XMP 里记录的路径一定包含目标文件名；先做字节预筛，未命中的 .ai 连 XML 都不用解析。
-  // Windows 下大小写不敏感，额外准备一份小写文件名。
   const baseName = basename(toPosix(target.relativePath))
-  const variants = new Set<string>([baseName])
-  const lower = baseName.toLowerCase()
-  if (lower !== baseName) variants.add(lower)
-  const needles = [...variants].map((name) => Buffer.from(name, 'utf8'))
 
-  const files = store.data.files.filter(
-    (f) => f.projectId === projectId && fileExt(f) === '.ai'
-  )
   const result: AiLinkUsage[] = []
   let dirty = false
 
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i]
-    const entry = statAiEntry(root, file)
+  for (const entry of entries) {
+    const file = entry.file
     if (entry.skipped) continue
 
     let paths: string[] | null = null
     if (Array.isArray(file.linkedPaths) && file.linkedPathsMtime === entry.mtime) {
       paths = file.linkedPaths.filter((p): p is string => typeof p === 'string')
     } else {
-      let bytes: Buffer
-      try {
-        bytes = readAiBytes(entry.abs, entry.size)
-      } catch {
-        continue
-      }
-      if (!needles.some((needle) => bytes.includes(needle))) continue
-      try {
-        paths = dedupeStrings(
-          collectIngredients(bytes)
-            .filter((ingredient) => !isEmbeddedLinkForm(ingredient.linkForm))
-            .map((ingredient) => ingredient.filePath.trim())
-            .filter(Boolean)
-        ).slice(0, MAX_LINKED_PATHS_PER_AI)
-        // 顺手落盘缓存：下次删除 / 打开链接图时不必再读这份 .ai
-        file.linkedPaths = paths
-        file.linkedPathsMtime = entry.mtime
-        dirty = true
-      } catch {
-        continue
-      }
+      // 删除前无法完成校验时由上层中止删除，不能把子进程故障当作无引用。
+      paths = await runMedia('readLinks', root, file.relativePath, entry.mtime, entry.size, baseName)
+      if (!paths) continue
+      file.linkedPaths = paths
+      file.linkedPathsMtime = entry.mtime
+      dirty = true
     }
 
     let count = 0
-    for (const rawPath of paths) {
-      const classified = classifyLinkedPath(rawPath, entry.abs, root)
+    for (const classified of await classifyPaths(root, entry, paths)) {
       if (
         classified.resolvedPath &&
         normProjectPath(classified.resolvedPath) === targetKey
@@ -509,11 +330,8 @@ async function lookupUsageIncrementally(
         count
       })
     }
-    if ((i + 1) % INDEX_YIELD_EVERY === 0) {
-      await new Promise<void>((done) => setImmediate(done))
-    }
   }
-  if (dirty) store.save()
+  if (dirty) store.save('cache')
   return result.sort(byUsage)
 }
 
@@ -536,16 +354,14 @@ export async function lookupFileLinkUsage(
   if (!target) return []
 
   const cached = indexCache.get(projectId)
-  if (cached) {
-    const files = store.data.files.filter(
-      (f) => f.projectId === projectId && fileExt(f) === '.ai'
-    )
-    const entries = files.map((file) => statAiEntry(root, file))
-    if (computeSignature(projectId, root, entries) === cached.signature) {
-      return cached.result.usages[fileId] ?? []
-    }
+  const files = store.data.files.filter(
+    (f) => f.projectId === projectId && fileExt(f) === '.ai'
+  ).sort((a, b) => a.relativePath.localeCompare(b.relativePath, 'zh-CN'))
+  const entries = await statEntries(root, files)
+  if (cached && computeSignature(projectId, root, entries) === cached.signature) {
+    return cached.result.usages[fileId] ?? []
   }
-  return lookupUsageIncrementally(root, projectId, target)
+  return lookupUsageIncrementally(root, projectId, target, entries)
 }
 
 /** 注册 CH.aiLinkIndex：入参 { projectId, refresh? }。 */
