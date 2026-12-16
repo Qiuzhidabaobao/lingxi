@@ -1,6 +1,6 @@
 {
   "name": "design-file-manager",
-  "version": "1.5.5",
+  "version": "1.5.8",
   "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "秋栀大宝宝",
@@ -107,7 +107,7 @@
       "shortcutName": "灵析管理",
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
-      "artifactName": "${productName}-Setup-${version}.${ext}"
+      "artifactName": "Lingxi-Setup-${version}.${ext}"
     },
     "portable": {
       "artifactName": "${productName}-${version}-便携版.${ext}",
@@ -116,6 +116,8 @@
     }
   },
   "scripts": {
+    "release:sign": "node scripts/release-sign.cjs sign",
+    "release:verify": "node scripts/release-sign.cjs verify",
     "dev": "electron-vite dev",
     "editor:preview": "node scripts/editor-preview.cjs",
     "build": "electron-vite build",

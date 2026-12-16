@@ -31,6 +31,23 @@ export interface AboutReleaseNote {
 
 export const APP_RELEASE_NOTES: readonly AboutReleaseNote[] = [
   {
+    version: '1.5.8',
+    date: '2026-12-16',
+    items: ['确认更新后自动安装并重启。AI 文件优先读取 Illustrator 文档色彩模式，修复灰度和混合色误判。']
+  },
+  {
+    version: '1.5.7',
+    date: '2026-12-16',
+    items: ['自动更新会验证发布签名和安装包内容，验证失败时停止更新。']
+  },
+  {
+    version: '1.5.6',
+    date: '2026-12-16',
+    items: [
+      '打开文件库或图片管理时自动检查项目目录。扫描后才保存或复制进来的文件也会自动出现在列表中。'
+    ]
+  },
+  {
     version: '1.5.5',
     date: '2026-12-15',
     items: [

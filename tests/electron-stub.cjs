@@ -5,7 +5,10 @@ const { EventEmitter } = require('node:events')
 const fixture = process.env.LINGXI_TEST_ROOT
 const handlers = new Map()
 const frame = { url: 'file:///lingxi/index.html', processId: 10, routingId: 20 }
-const contents = { id: 1, mainFrame: frame, send() {} }
+const contents = Object.assign(new EventEmitter(), {
+  id: 1, mainFrame: frame, isDestroyed: () => false,
+  send(channel, ...args) { this.emit(channel, ...args) }
+})
 const window = { webContents: contents }
 
 const choices = {

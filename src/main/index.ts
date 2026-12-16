@@ -6,6 +6,7 @@ import { ensureDirSync, existsSync } from 'fs-extra'
 import { initStore, store } from './store'
 import { registerCommonIpc } from './common'
 import { registerAllFeatures } from './features'
+import { cancelUpdateQuit, launchPendingUpdate } from './update'
 import { registerWindowIpc } from './window'
 import { migrateLegacyDataDir, migrateLegacyPointer } from './config'
 import { runAutoCleanIfDue } from './settings'
@@ -147,6 +148,7 @@ function createWindow(): void {
   webContents.on('will-prevent-unload', () => {
     if (!mainWindow) return
     cancelPendingQuit()
+    cancelUpdateQuit()
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.show()
     mainWindow.focus()
@@ -288,9 +290,15 @@ app.on('will-quit', (event) => {
     .catch((err) => logError('退出前的数据迁移失败', err))
     .then(() => store.flush())
     .catch((err) => logError('退出前保存数据库失败', err))
-    .finally(() => {
+    .finally(async () => {
       clearTimeout(forceExitTimer)
       store.flushSync()
+      try {
+        await launchPendingUpdate()
+      } catch (err) {
+        logError('静默更新启动失败', err)
+        dialog.showErrorBox('更新未完成', '无法启动安装程序，请重新打开灵析管理检查更新。\n' + String(err))
+      }
       flushLogQueueSync()
       // 此时数据已落盘；直接 exit，避免在 will-quit 里再次 quit 被 Electron 挂起。
       app.exit(0)

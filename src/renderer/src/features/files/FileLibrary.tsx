@@ -86,6 +86,7 @@ import {
   UserAddOutlined
 } from '@ant-design/icons'
 import { api } from '@/api'
+import { useProjectWatch } from './useProjectWatch'
 import { useAppStore } from '@/store/appStore'
 import { isDocx, isRasterPreviewable, renderDocxPreview } from '@/utils/preview'
 import { finalLabelName } from '@/utils/industryLabels'
@@ -1249,6 +1250,7 @@ function FileHoverPopover({
 
 export default function FileLibrary(): JSX.Element {
   const currentProjectId = useAppStore((s) => s.currentProjectId)
+  useProjectWatch(currentProjectId)
 
   const [files, setFiles] = useState<ProjectFile[]>([])
   const [categories, setCategories] = useState<Category[]>([])
