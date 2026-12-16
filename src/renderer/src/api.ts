@@ -80,6 +80,20 @@ import type {
 // IPC 边界本身是动态的，这里统一视为 any 以适配各方法声明的 IpcResult<T> 返回类型。
 const invoke = window.api.invoke as (channel: string, ...args: unknown[]) => Promise<any>
 
+// 扫描期间的写入需要在本轮结束后再检查，不能让「正在扫描」丢掉最后一次变化。
+const scans = new Map<string, Promise<IpcResult<ProjectStats>>>()
+async function scanProject(id: string, automatic = false): Promise<IpcResult<ProjectStats>> {
+  const previous = scans.get(id)
+  const pending = Promise.resolve(previous).catch(() => undefined)
+    .then(() => invoke(CH.projectScan, { id, automatic }))
+  scans.set(id, pending)
+  try {
+    return await pending
+  } finally {
+    if (scans.get(id) === pending) scans.delete(id)
+  }
+}
+
 export const api = {
   designEditor: {
     launchStudio: (id:string):Promise<IpcResult<void>> => invoke(CH.designEditorLaunchStudio,id),
@@ -120,7 +134,8 @@ export const api = {
     remove: (id: string, options?: { deleteFiles?: boolean }): Promise<IpcResult<null>> =>
       invoke(CH.projectRemove, { id, deleteFiles: options?.deleteFiles === true }),
     stats: (id: string): Promise<IpcResult<ProjectStats>> => invoke(CH.projectStats, { id }),
-    scan: (id: string): Promise<IpcResult<ProjectStats>> => invoke(CH.projectScan, { id })
+    scan: scanProject,
+    watch: (id: string, enabled: boolean): Promise<IpcResult<null>> => invoke(CH.projectWatch, { id, enabled })
   },
   categories: {
     plan: (projectId: string, mode?: CategoryMode, apply = false): Promise<IpcResult<CategoryPlan>> =>

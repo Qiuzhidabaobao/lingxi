@@ -107,6 +107,50 @@ function removeVersionsDir(fileId: string): void {
 }
 
 export function registerProjectsIpc(): void {
+  // 只监听当前文件库，离开时释放 Windows 目录句柄。
+  let active: { id: string; close: () => void } | undefined
+  const stopWatch = (id: string): void => {
+    if (active?.id === id) active.close()
+  }
+  handleIpc(CH.projectWatch, (event, { id, enabled }: { id: string; enabled: boolean }) => {
+    if (!enabled) {
+      stopWatch(id)
+      return ok(null)
+    }
+    active?.close()
+    const project = store.data.projects.find(p => p.id === id)
+    if (!project?.rootPath) return fail('项目目录不可用')
+    let timer: NodeJS.Timeout | undefined
+    try {
+      const watcher = fs.watch(project.rootPath, { recursive: true, persistent: false }, (_, name) => {
+        if (active?.close !== close) return
+        const parts = name?.toLowerCase().split(/[\\/]/) ?? []
+        if (parts.some(part => part.startsWith('.') || SKIP_DIR_NAMES.has(part)) ||
+            SKIP_FILE_NAMES.has(parts.at(-1) ?? '')) return
+        clearTimeout(timer)
+        timer = setTimeout(() => {
+          if (!event.sender.isDestroyed()) event.sender.send(EVT.projectDirty, id)
+        }, 650)
+      })
+      const close = (): void => {
+        clearTimeout(timer)
+        watcher.close()
+        event.sender.removeListener('destroyed', close)
+        if (active?.close === close) active = undefined
+      }
+      active = { id, close }
+      event.sender.once('destroyed', close)
+      watcher.on('error', err => {
+        logWarn('项目目录监听中断', { id, error: msg(err) })
+        close()
+        if (!event.sender.isDestroyed()) event.sender.send(EVT.projectDirty, id, true)
+      })
+      return ok(null)
+    } catch (err) {
+      logWarn('无法监听项目目录', { id, error: msg(err) })
+      return fail(msg(err))
+    }
+  })
   // ---------------- 项目 ----------------
   handleIpc(CH.projectList, async () => {
     try {
@@ -273,7 +317,9 @@ export function registerProjectsIpc(): void {
           if (changedRootError) return fail(changedRootError)
           if (overlappingProject(rootPath, p.id)) return fail('项目目录已绑定或与其他项目重叠')
           // 目录换了：关掉旧目录的属性监听，下次读取属性时会在新目录重新建立
+          if (scanning.has(p.id)) return fail('项目正在扫描，请稍后更改目录')
           closePropertiesWatch(p.id)
+          stopWatch(p.id)
           p.rootPath = resolve(rootPath)
         }
       }
@@ -307,6 +353,7 @@ export function registerProjectsIpc(): void {
       const p = store.data.projects.find((x) => x.id === id)
       if (!p) return fail('项目不存在')
       // 属性文件监听（哪怕改成轮询）没有保留的意义，先关掉：
+      if (scanning.has(id)) return fail('项目正在扫描，请稍后删除项目')
       // 旧版原生监听会持有项目目录句柄，Windows 下会让回收站操作直接失败。
       // 删除磁盘文件：先做安全校验并移入回收站；失败时一条记录都不删，方便用户修正后重试
       if (args?.deleteFiles === true) {
@@ -329,7 +376,9 @@ export function registerProjectsIpc(): void {
           const confirmedRootError = validateProjectRoot(target)
           if (confirmedRootError) return fail(confirmedRootError)
           if (overlappingProject(target, id)) return fail('该目录与其他项目重叠，请选择保留文件')
+          if (scanning.has(id)) return fail('项目正在扫描，请稍后删除项目')
           closePropertiesWatch(id)
+          stopWatch(id)
           try {
             // 移入系统回收站而非直接删除，用户可从回收站还原
             await shell.trashItem(target)
@@ -344,6 +393,7 @@ export function registerProjectsIpc(): void {
         }
       }
       if (id) closePropertiesWatch(id)
+      stopWatch(id)
       const fileIds = new Set(store.data.files.filter((f) => f.projectId === id).map((f) => f.id))
       for (const fid of fileIds) removeVersionsDir(fid)
       store.data.versions = store.data.versions.filter((v) => !fileIds.has(v.fileId))
@@ -362,7 +412,7 @@ export function registerProjectsIpc(): void {
   })
 
   const scanning = new Set<string>()
-  handleIpc(CH.projectScan, async (e, args: { id: string }) => {
+  handleIpc(CH.projectScan, async (e, args: { id: string; automatic?: boolean }) => {
     if (scanning.has(args?.id)) return fail('当前项目正在扫描，请稍后重试')
     scanning.add(args?.id)
     const startedAt = Date.now()
@@ -440,8 +490,11 @@ export function registerProjectsIpc(): void {
         const name = basename(full)
         const ext = extname(name).toLowerCase()
         // 扫描时顺带探测 CMYK / RGB（PDF 会解析内容流），让文件列表不用打开详情就能显示标签
-        const colorMode = COLOR_MODE_EXTS.has(ext) ? await runMedia('color', full).catch(() => undefined) : undefined
         const prev = byRel.get(rel)
+        // 后台补扫跳过未变文件，避免重复解析整库 AI/PDF 或覆盖已有分类。
+        if (args.automatic && prev && !prev.offline && prev.mtime === st.mtimeMs && prev.size === st.size &&
+            (ext !== '.ai' || prev.aiColorRevision === 1)) return
+        const colorMode = COLOR_MODE_EXTS.has(ext) ? await runMedia('color', full).catch(() => undefined) : undefined
         let record: ProjectFile
         if (prev) {
           // 内容变化（mtime 变了）时清掉旧缩略图，避免磁盘缓存一直显示旧图
@@ -464,7 +517,7 @@ export function registerProjectsIpc(): void {
           prev.mtime = st.mtimeMs
           // 文件重新出现：清除离线标记
           prev.offline = false
-          if (colorMode && colorMode !== 'UNKNOWN') prev.colorMode = colorMode
+          if (colorMode || ext === '.ai') prev.colorMode = colorMode
           prev.isFinal = prev.labelIds.some((labelId) => finalIds.has(labelId))
           record = prev
         } else {
@@ -487,6 +540,7 @@ export function registerProjectsIpc(): void {
           byRel.set(rel, record)
         }
 
+        if (ext === '.ai') record.aiColorRevision = colorMode ? 1 : undefined
         const targets = classify(record)
         if (targets) {
           record.categoryIds = targets.map(c => c.id)
@@ -550,6 +604,13 @@ export function registerProjectsIpc(): void {
       }
 
       await walk(rootPath)
+      if (args.automatic && !scanned && !scanErrors.length) {
+        const previous = store.data.directories.filter(d => d.projectId === id)
+        if (previous.length === dirs.length && previous.every((d, i) => d.relativePath === dirs[i].relativePath) &&
+            ![...byRel.values()].some(f => !f.offline && !scannedRels.has(f.relativePath))) {
+          return ok(computeStats(id))
+        }
+      }
       // 扫描结束强制 flush 剩余的节流进度
       await removeThumbCache(invalidated)
       pushProgress(true)
@@ -567,7 +628,8 @@ export function registerProjectsIpc(): void {
         const missing = [...byRel.values()].filter((f) => !scannedRels.has(f.relativePath))
         // 旧版本已经扫描进文件库的导出 zip：若同名导出文件夹带标记，说明是导出产物，
         // 直接从索引移除（不删磁盘文件），避免升级后仍残留导出包记录。
-        const exportZipIds = new Set(
+        // 后台检查只标记离线，不自动清理历史导出记录或版本。
+        const exportZipIds = new Set<string>(args.automatic ? [] :
           missing
             .filter(
               (f) =>

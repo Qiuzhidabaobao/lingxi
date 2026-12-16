@@ -309,6 +309,7 @@ export interface ProjectFile {
   offline?: boolean
   /** 最近一次解析出的色彩模式；详情页 / 列表用于标注 CMYK / RGB。 */
   colorMode?: ColorMode
+  aiColorRevision?: number
   /**
    * .ai 文件里记录的原始链接路径（按字符串去重）。
    * 链接图索引的落盘缓存：mtime 不变时直接复用，避免每次打开都重新解析几十 MB 的 .ai。
@@ -536,6 +537,7 @@ export interface PhotoProgress {
 /** 主进程主动推送的事件通道（渲染端用 window.api.on 订阅）。 */
 export const EVT = {
   scanProgress: 'scan:progress',
+  projectDirty: 'projects:dirty',
   photoProgress: 'photo:progress',
   propertiesChanged: 'properties:changed',
   /** 截图覆盖层确认后，主进程把裁剪结果推给主窗口。 */
@@ -1367,6 +1369,7 @@ export const CH = {
   projectRemove: 'projects:remove',
   projectStats: 'projects:stats',
   projectScan: 'projects:scan',
+  projectWatch: 'projects:watch',
   // 分类
   categoryList: 'categories:list',
   categoryPlan: 'categories:plan',

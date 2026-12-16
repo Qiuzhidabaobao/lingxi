@@ -1,6 +1,8 @@
 // 2026-12-03 · 1.0.0 启动时从 GitHub 检查最新版本，支持打开下载页与跳过指定版本。
 import { app, shell } from 'electron'
-import { createHash } from 'crypto'
+import { spawn } from 'node:child_process'
+import { createHash, verify } from 'crypto'
+import publisher from './publisher.json'
 import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'fs'
 import { pipeline } from 'stream/promises'
 import { basename, join } from 'path'
@@ -353,9 +355,50 @@ function checkUpdate(force: boolean): Promise<IpcResult<UpdateInfo>> {
 }
 
 /** 最近一次下载完成的安装包：updateInstall 只接受这里记录的路径。 */
-let downloadedPackage: (UpdateDownloadResult & { sha256: string }) | null = null
+type VerifiedInstaller = UpdateDownloadResult & { sha256: string }
+let downloadedPackage: VerifiedInstaller | null = null
 let downloadInProgress = false
 let installInProgress = false
+let pendingInstall: VerifiedInstaller | null = null
+let quitTimer: NodeJS.Timeout | undefined
+
+export function cancelUpdateQuit(): void {
+  if (!pendingInstall) return
+  clearTimeout(quitTimer)
+  downloadedPackage = pendingInstall
+  pendingInstall = null
+  installInProgress = false
+}
+
+// 仅在编辑器允许关闭、项目数据落盘后执行。NSIS 完成更新后负责启动新版。
+export async function launchPendingUpdate(): Promise<void> {
+  const pkg = pendingInstall
+  if (!pkg) return
+  pendingInstall = null
+  clearTimeout(quitTimer)
+  try {
+    await startInstaller(pkg)
+  } finally {
+    installInProgress = false
+  }
+}
+
+async function startInstaller(pkg: VerifiedInstaller): Promise<void> {
+  if (!(await matchesInstallerDigest(pkg.path, pkg.size, pkg.sha256))) {
+    throw new Error('安装包已改变，已停止更新')
+  }
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(pkg.path, ['--updated', '/S', '--force-run'], {
+      detached: true, windowsHide: true, stdio: 'ignore', shell: false
+    })
+    child.once('error', reject)
+    child.once('spawn', () => {
+      child.unref()
+      resolve()
+    })
+  })
+  logInfo('已启动静默更新，安装完成后自动重启', { version: pkg.version })
+}
 let downloadDirectory: string | undefined
 
 async function matchesInstallerDigest(path: string, size: number, expected: string): Promise<boolean> {
@@ -379,6 +422,45 @@ async function fetchInstaller(url: string, headers: Record<string, string>, sign
     url = new URL(location, url).href
   }
   throw new Error('安装包下载重定向无效')
+}
+
+/** 使用内置公钥验证原始 payload，服务器返回的摘要不能单独授权安装。 */
+async function verifyRelease(info: UpdateInfo, asset: UpdateAsset): Promise<void> {
+  const manifest = info.assets.find(item => item.name === 'Lingxi-update.json')
+  if (!manifest) throw new Error('缺少灵析发布签名清单，已停止更新')
+  const limit = 8192
+  if (!manifest.size || manifest.size > limit) throw new Error('发布签名清单大小不正确')
+  const response = await fetchInstaller(manifest.url, {
+    ...GITHUB_HEADERS, Accept: 'application/octet-stream'
+  }, AbortSignal.timeout(REQUEST_TIMEOUT_MS))
+  if (!response.ok || !response.body) throw new Error('无法获取发布签名清单')
+  const reader = response.body.getReader()
+  const chunks: Buffer[] = []
+  let length = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      length += value.length
+      if (length > manifest.size) throw new Error('发布签名清单超出声明大小')
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined)
+  }
+  if (length !== manifest.size) throw new Error('发布签名清单不完整')
+  const signed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  if (typeof signed?.payload !== 'string' || typeof signed.signature !== 'string' ||
+      !/^[A-Za-z0-9+/]{86}==$/.test(signed.signature) ||
+      !verify(null, Buffer.from(signed.payload), publisher.pem, Buffer.from(signed.signature, 'base64'))) {
+    throw new Error('灵析发布签名验证失败，已停止更新')
+  }
+  const data = JSON.parse(signed.payload)
+  if (data?.product !== REPO_SLUG || data.version !== info.latestVersion ||
+      data.name !== asset.name || data.name !== 'Lingxi-Setup-' + data.version + '.exe' ||
+      data.size !== asset.size || data.sha256 !== asset.sha256) {
+    throw new Error('安装包与签名清单不一致，已停止更新')
+  }
 }
 
 /** 从 Release assets 中挑选 Windows 安装包：优先 Setup，其次任意 Lingxi exe。 */
@@ -482,6 +564,7 @@ async function downloadUpdate(versionArg: unknown): Promise<IpcResult<UpdateDown
   if (!asset) return fail('该版本没有提供 Windows 安装包，请稍后重试')
   const { sha256, size } = asset
   if (!sha256 || !size) return fail('发布信息缺少安装包校验值或文件大小，已取消下载')
+  await verifyRelease(info, asset)
 
   downloadDirectory ??= mkdtempSync(join(app.getPath('temp'), 'lingxi-update-'))
   const dir = join(downloadDirectory, version)
@@ -547,15 +630,14 @@ export function registerUpdateIpc(): void {
         rmSync(pkg.path, { force: true })
         return fail('安装包 SHA-256 校验失败，请重新下载')
       }
-      const error = await shell.openPath(pkg.path)
-      if (error) return fail(`启动安装程序失败：${error}`)
-      logInfo('已启动更新安装包，准备退出软件', { version: pkg.version, path: pkg.path })
-      setTimeout(() => app.quit(), 800)
+      if (process.platform !== 'win32') return fail('仅支持 Windows 安装版自动更新')
+      pendingInstall = pkg
+      quitTimer = setTimeout(() => app.quit(), 400)
       return ok(null)
     } catch (error) {
       return fail(`启动安装程序失败：${errorMessage(error)}`)
     } finally {
-      installInProgress = false
+      if (!pendingInstall) installInProgress = false
     }
   })
 

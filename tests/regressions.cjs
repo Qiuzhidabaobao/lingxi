@@ -132,6 +132,16 @@ writeJson(path.join(oldData, 'db.json'), {
   quotations: [legacyQuote]
 })
 
+// 测试仅替换打包输入中的公钥，不使用发布私钥，也不绕过真实验签算法。
+const crypto = require('node:crypto')
+const signer = crypto.generateKeyPairSync('ed25519')
+const updateFixture = fs.mkdtempSync(path.join(project, '.lingxi-tests-update-'))
+process.once('exit', () => fs.rmSync(updateFixture, { recursive: true, force: true }))
+const testPublisher = path.join(updateFixture, 'publisher.json')
+writeJson(testPublisher, { pem: signer.publicKey.export({ format: 'pem', type: 'spki' }) })
+const updateSource = path.join(project, 'src/main/update/index.ts')
+const testUpdate = path.join(updateFixture, 'update.ts')
+fs.copyFileSync(updateSource, testUpdate)
 esbuild.buildSync({
   absWorkingDir: project,
   stdin: {
@@ -140,7 +150,8 @@ esbuild.buildSync({
       export { store } from './src/main/store'
       export { setIpcOwner } from './src/main/util/ipc'
       export { readZipEntry } from './src/main/util/zipEntry'
-      export { registerUpdateIpc } from './src/main/update'
+      export { registerUpdateIpc, cancelUpdateQuit, launchPendingUpdate } from 'test-update'
+      export { detectColorMode, parseAiFile } from './src/main/ai'
       export { isProjectRegularFile } from './src/main/util/security'
       export { closeAllPropertiesWatch } from './src/main/properties'
       export { registerAllFeatures } from './src/main/features'
@@ -153,6 +164,7 @@ esbuild.buildSync({
     loader: 'ts'
   },
   alias: {
+    'test-update': testUpdate,
     '@/media/process': path.join(__dirname, 'media-inline.ts'),
     '@': path.join(project, 'src/main'),
     '@shared': path.join(project, 'src/shared'),
@@ -243,6 +255,45 @@ test('历史库、既有交付与 0.29.0 客户对账回归', async (t) => {
   })
   release()
   let approval
+
+  await t.test('空目录扫描后写入文件，监听触发补扫并保留原文件标注', async (t) => {
+    const id = 'watch-test'
+    const rootPath = path.join(root, id)
+    fs.mkdirSync(rootPath)
+    app.store.data.projects.push({ id, name: id, rootPath, createdAt: 1, updatedAt: 1 })
+    t.after(async () => {
+      await invoke('projects:watch', { id, enabled: false })
+      for (const key of ['files', 'directories', 'categories']) {
+        app.store.data[key] = app.store.data[key].filter(item => item.projectId !== id)
+      }
+      app.store.data.projects = app.store.data.projects.filter(p => p.id !== id)
+    })
+    const watch = await invoke('projects:watch', { id, enabled: true })
+    assert.equal(watch.ok, true, watch.error)
+    assert.equal((await invoke('projects:scan', { id })).data.fileCount, 0)
+    const target = path.join(rootPath, '素材', 'logo.ai')
+    async function change(content) {
+      const dirty = require('node:events').once(fixture.contents, 'projects:dirty', {
+        signal: AbortSignal.timeout(5000)
+      })
+      write(target, content)
+      assert.deepEqual(await dirty, [id])
+      const result = await invoke('projects:scan', { id, automatic: true })
+      assert.equal(result.ok, true, result.error)
+      const files = (await invoke('files:list', { projectId: id })).data
+      assert.equal(files.length, 1)
+      assert.equal(files[0].relativePath, '素材/logo.ai')
+      assert.equal(files[0].size, Buffer.byteLength(content))
+      return files[0]
+    }
+    const file = await change('first')
+    file.labelIds = ['label-1']
+    const updated = await change('updated')
+    assert.equal(updated.id, file.id)
+    assert.deepEqual(updated.labelIds, ['label-1'])
+    await invoke('projects:watch', { id, enabled: false })
+    assert.equal(fixture.contents.listenerCount('destroyed'), 0)
+  })
 
   const exportOptions = {
     projectId: 'p1', scope: 'final', includeFonts: true, includeLinkedImages: true,
@@ -856,6 +907,41 @@ test('ZIP 条目读取验证输出大小并停止读取超限的流', async () =
   assert.equal(stream.destroyed, true)
 })
 
+test('Illustrator 文档模式优先于灰度预览、置入图和混合填色', async t => {
+  const { PDFDocument, PDFName } = require('pdf-lib')
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'lingxi-color-'))
+  t.after(() => fs.rmSync(folder, {recursive: true, force: true}))
+  const check = async (file, expected) => {
+    assert.equal(await app.detectColorMode(file), expected)
+    assert.equal((await app.parseAiFile(file, {originalPath:file, projectRoot:folder})).colorMode, expected)
+  }
+  const legacy = path.join(folder, 'legacy.ai')
+  write(legacy, '%!PS-Adobe-3.0\r%%Creator: Adobe Illustrator(R) 8.0\r%%DocumentProcessColors: Magenta Yellow Black\r%%EndComments\r/R {setrgbcolor} def\r/K {setcmykcolor} def')
+  await check(legacy, 'CMYK')
+  for (const [model, mode] of [[1, 'RGB'], [2, 'CMYK']]) {
+    const file = path.join(folder, mode + '.AI')
+    const header = '%!PS-Adobe-3.0\r%%Creator: Adobe Illustrator\r%AI9_ColorModel: ' + model + '\r%%EndComments\r'
+    write(file, header + '0.8 setgray\n1 0 0 setrgbcolor\n0 0 0 1 setcmykcolor')
+    await check(file, mode)
+    const pdf = await PDFDocument.create()
+    const page = pdf.addPage()
+    const context = pdf.context
+    const meta = model === 1 ? context.flateStream(header) : context.stream(header)
+    page.node.set(PDFName.of('PieceInfo'), context.obj({
+      Illustrator: { Private: { AIMetaData: context.register(meta) } }
+    }))
+    page.node.set(PDFName.of('Contents'), context.register(context.stream('0.5 g\n0 1 1 0 k\n')))
+    write(file, await pdf.save({useObjectStreams:false}))
+    await check(file, mode)
+    if (model === 2) {
+      const large = path.join(folder, 'large.ai')
+      write(large, '%PDF-1.7\n/AIMetaData 42 0 R\n42 0 obj\n<</Length 200>>stream\n' + header)
+      fs.truncateSync(large, 65*1024*1024)
+      await check(large, mode)
+    }
+  }
+})
+
 test('更新包校验：拒绝不符的摘要，缓存复用和安装前均重新验证', async (t) => {
   app.setIpcOwner(fixture.contents, (url) => url === 'file:///lingxi/index.html')
   app.registerUpdateIpc()
@@ -872,14 +958,23 @@ test('更新包校验：拒绝不符的摘要，缓存复用和安装前均重�
   let digest
   let payload = changed
   let downloadCount = 0
+  const manifestUrl = url + '.json'
+  const fields = { product: 'Qiuzhidabaobao/lingxi', name, version: '9.0.0', size: original.length, sha256 }
+  function signed(data, key = signer.privateKey) {
+    const payload = JSON.stringify(data)
+    return JSON.stringify({payload, signature: crypto.sign(null, Buffer.from(payload), key).toString('base64')})
+  }
+  let manifest
   t.mock.method(globalThis, 'fetch', async (target) => {
+    if (target === manifestUrl) return new Response(manifest)
     if (target === url) {
       downloadCount++
       return new Response(payload)
     }
     return Response.json({ tag_name: 'v9.0.0', assets: [{
       name, browser_download_url: url, size: original.length, digest
-    }] })
+    }, ...(manifest ? [{name: 'Lingxi-update.json', browser_download_url: manifestUrl,
+      size: Buffer.byteLength(manifest)}] : [])] })
   })
   const open = t.mock.method(shell, 'openPath', async () => '')
   const request = () => invoke('update:download', { version: '9.0.0' })
@@ -887,6 +982,24 @@ test('更新包校验：拒绝不符的摘要，缓存复用和安装前均重�
   assert.equal(downloadCount, 0)
   digest = 'sha256:' + sha256
   assert.equal((await invoke('update:check', { force: true })).ok, true)
+  assert.match((await request()).error, /缺少灵析发布签名/)
+  for (const invalid of [
+    signed(fields, crypto.generateKeyPairSync('ed25519').privateKey),
+    signed(fields).replace('lingxi', 'Lingxi'),
+    signed({...fields, product: 'Qiuzhidabaobao/LingHue'}),
+    signed({...fields, version: '8.0.0'}),
+    signed({...fields, name: 'other.exe'}),
+    signed({...fields, size: original.length + 1}),
+    signed({...fields, sha256: '0'.repeat(64)})
+  ]) {
+    manifest = invalid
+    await invoke('update:check', { force: true })
+    assert.match((await request()).error, /签名/)
+    assert.equal(downloadCount, 0)
+    assert.equal((await invoke('update:install')).ok, false)
+  }
+  manifest = signed(fields)
+  await invoke('update:check', { force: true })
   assert.match((await request()).error, /SHA-256/)
   assert.equal((await invoke('update:install')).ok, false)
   payload = original
@@ -900,5 +1013,32 @@ test('更新包校验：拒绝不符的摘要，缓存复用和安装前均重�
   assert.equal(downloadCount, 3)
   fs.writeFileSync(replacement.data.path, changed)
   assert.match((await invoke('update:install')).error, /SHA-256/)
+  assert.equal(open.mock.callCount(), 0)
+  if (process.platform !== 'win32') return
+  const { EventEmitter } = require('node:events')
+  const spawn = t.mock.method(require('node:child_process'), 'spawn', () => {
+    const child = Object.assign(new EventEmitter(), {unref() {}})
+    queueMicrotask(() => child.emit('spawn'))
+    return child
+  })
+  const valid = await request()
+  assert.equal((await invoke('update:install')).ok, true)
+  assert.equal(spawn.mock.callCount(), 0)
+  app.cancelUpdateQuit()
+  await app.launchPendingUpdate()
+  assert.equal(spawn.mock.callCount(), 0)
+  assert.equal((await invoke('update:install')).ok, true)
+  fs.writeFileSync(valid.data.path, changed)
+  await assert.rejects(app.launchPendingUpdate(), /安装包已改变/)
+  assert.equal(spawn.mock.callCount(), 0)
+  const clean = await request()
+  assert.equal((await invoke('update:install')).ok, true)
+  await app.launchPendingUpdate()
+  await app.launchPendingUpdate()
+  assert.equal(spawn.mock.callCount(), 1)
+  assert.deepEqual(spawn.mock.calls[0].arguments, [
+    clean.data.path, ['--updated', '/S', '--force-run'],
+    {detached:true, windowsHide:true, stdio:'ignore', shell:false}
+  ])
   assert.equal(open.mock.callCount(), 0)
 })

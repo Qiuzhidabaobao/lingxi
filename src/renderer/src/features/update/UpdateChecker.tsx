@@ -63,7 +63,7 @@ function askInstall(info: UpdateInfo, result: UpdateDownloadResult): void {
     content: (
       <Space direction="vertical" size={8} style={{ width: '100%' }}>
         <Text>
-          安装包：{result.fileName}（{formatSize(result.size)}）
+          发布签名和文件校验已通过 · {result.fileName}（{formatSize(result.size)}）
         </Text>
         {notes && (
           <Text type="secondary" style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>
@@ -73,7 +73,7 @@ function askInstall(info: UpdateInfo, result: UpdateDownloadResult): void {
           </Text>
         )}
         <Text type="secondary" style={{ fontSize: 12 }}>
-          点击「立即更新」将启动安装程序并退出当前软件；已保存的数据不会丢失。
+          请先保存工作。点击「立即更新」后，灵析会退出并在后台安装，完成后自动重启。
         </Text>
       </Space>
     ),
@@ -86,7 +86,7 @@ function askInstall(info: UpdateInfo, result: UpdateDownloadResult): void {
           message.error(res.error || '启动安装程序失败')
           return
         }
-        message.success('正在启动安装程序，软件即将退出…')
+        message.success('正在准备更新，安装完成后将自动重启')
       } catch (error) {
         message.error(errorMessage(error, '启动安装程序失败'))
       }

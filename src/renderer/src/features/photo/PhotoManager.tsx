@@ -19,6 +19,7 @@ import {
   message
 } from 'antd'
 import { api } from '@/api'
+import { useProjectWatch } from '../files/useProjectWatch'
 import { useAppStore } from '@/store/appStore'
 import { EVT, type PhotoProgress } from '@shared/types'
 import type {
@@ -194,6 +195,7 @@ export default function PhotoManager({
   const storeProjectName = useAppStore((state) => state.currentProjectName)
   const projects = useAppStore((state) => state.projects)
   const projectId = projectIdProp || storeProjectId
+  useProjectWatch(projectId)
 
   const [data, setData] = useState<PickerData | null>(null)
   const [loading, setLoading] = useState(true)

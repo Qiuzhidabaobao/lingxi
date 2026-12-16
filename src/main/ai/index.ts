@@ -727,6 +727,59 @@ function pdfColorInfo(doc: PDFDocument): ColorScanResult {
 /** 扫描阶段只读文件头这么多字节，用于快速判断 CMYK（不读整文件）。 */
 const COLOR_MODE_SCAN_BYTES = 256 * 1024
 
+// Illustrator 的文档模式独立于 PDF 预览中的置入图、灰色遮罩及实际填色。
+function illustratorHeaderMode(text: string): ColorMode | undefined {
+  const header = text.slice(0, 32768).split(/^%%(?:EndComments|BeginDocument|BeginProlog)\b/m, 1)[0]
+  const model = /^%{1,2}AI\d+_ColorModel:[ \t]*([12])[ \t]*$/m.exec(header)?.[1]
+  if (model) return model === '1' ? 'RGB' : 'CMYK'
+  // AI 8 兼容稿的序言会定义 setrgbcolor 等过程，不能据此推断正文使用了 RGB。
+  if (/^%%Creator: Adobe Illustrator(?:\(R\))? [1-8]\./m.test(header) &&
+      /^%%DocumentProcessColors:[^\r\n]*\b(?:Cyan|Magenta|Yellow)\b/m.test(header)) return 'CMYK'
+  return undefined
+}
+
+function illustratorPdfMode(doc: PDFDocument): ColorMode | undefined {
+  try {
+    for (const page of doc.getPages()) {
+      const piece = page.node.lookupMaybe(PDFName.of('PieceInfo'), PDFDict)
+      const ai = piece?.lookupMaybe(PDFName.of('Illustrator'), PDFDict)
+      const data = ai?.lookupMaybe(PDFName.of('Private'), PDFDict)
+      const metadata = data?.lookup(PDFName.of('AIMetaData'))
+      if (!(metadata instanceof PDFRawStream) || metadata.getContentsSize() > COLOR_MODE_SCAN_BYTES) continue
+      const bytes = metadata.dict.has(PDFName.of('Filter'))
+        ? decodePDFRawStream(metadata).decode() : metadata.contents
+      const mode = illustratorHeaderMode(bytesToLatin1(bytes, 32768))
+      if (mode) return mode
+    }
+  } catch { /* 旧版或损坏的私有字典交给兼容内容检测 */ }
+  return undefined
+}
+
+// 大文件不整体载入。只接受由 /AIMetaData 指向的 PS 头，避免读取置入稿件的标记。
+function largeAiMode(path: string, size: number): ColorMode | undefined {
+  const fd = openSync(path, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(1024 * 1024)
+    let tail = ''
+    let ref: RegExp | undefined
+    for (let offset = 0; offset < Math.min(size, MAX_AI_PARSE_BYTES);) {
+      const n = readSync(fd, buf, 0, buf.length, offset)
+      if (!n) break
+      offset += n
+      const text = tail + buf.toString('latin1', 0, n)
+      const match = /\/AIMetaData\s+(\d{1,10})\s+(\d{1,5})\s+R\b/.exec(text)
+      if (match) ref = new RegExp('\\b' + match[1] + '\\s+' + match[2] + '\\s+obj\\s*<<[^>]{0,1024}>>\\s*stream\\s*(?=%!PS)')
+      const stream = ref?.exec(text)
+      if (stream) {
+        const mode = illustratorHeaderMode(text.slice(stream.index + stream[0].length))
+        if (mode) return mode
+      }
+      tail = text.slice(-65536)
+    }
+  } finally { closeSync(fd) }
+  return undefined
+}
+
 /** 头扫描：只根据 256KB 文件头里的颜色空间声明 / 着色算子填命中位。 */
 function headColorFlags(text: string): ColorFlags {
   const flags = createColorFlags()
@@ -761,11 +814,20 @@ export async function detectColorMode(absolutePath: string): Promise<ColorMode> 
     }
 
     const isPdf = head.subarray(0, 4).toString('latin1') === '%PDF'
+    const isAi = extname(absolutePath).toLowerCase() === '.ai'
+    if (isAi && !isPdf) {
+      const mode = illustratorHeaderMode(head.toString('latin1', 0, 32768))
+      if (mode) return mode
+    }
+    if (isAi && isPdf && size > MAX_AI_PARSE_BYTES) {
+      const mode = largeAiMode(absolutePath, size)
+      if (mode) return mode
+    }
     const flags = headColorFlags(head.toString('latin1'))
     // 快速路径：文件头里已经出现 CMYK 着色算子、且没有任何 RGB 线索，不必再整文件解析。
     // 这里只认「算子」不认「声明」：/DeviceCMYK 声明常作为默认资源出现，正文里可能实际用 rg，
     // 声明误判成 CMYK 会让印刷交付校验放过本该拦截的 RGB 稿。
-    if (flags.cmykUsed && !flags.rgb && !flags.rgbUsed) return 'CMYK'
+    if (!isAi && flags.cmykUsed && !flags.rgb && !flags.rgbUsed) return 'CMYK'
 
     // 超过 64MB 不整文件读入：只保留头扫描结果，避免主进程内存 / 时间失控
     if (size > MAX_AI_PARSE_BYTES) return colorModeOf(flags)
@@ -781,17 +843,25 @@ export async function detectColorMode(absolutePath: string): Promise<ColorMode> 
       // PDF / PDF 兼容 .ai：结构化解析对象与内容流（压缩流里的算子也能读到）
       try {
         const doc = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false })
-        mergeFlags(flags, pdfColorInfo(doc).flags)
+        const mode = isAi ? illustratorPdfMode(doc) : undefined
+        if (mode) return mode
+        const structured = pdfColorInfo(doc)
+        if (isAi) return mergeScan(scanPdfColors(bytes.toString('latin1')), structured).colorMode
+        mergeFlags(flags, structured.flags)
         return colorModeOf(flags)
       } catch {
         /* PDF 结构损坏 / 加密：退回整文件字符串扫描 */
       }
-      mergeFlags(flags, scanPdfColors(bytes.toString('latin1')).flags)
+      const scanned = scanPdfColors(bytes.toString('latin1'))
+      if (isAi) return scanned.colorMode
+      mergeFlags(flags, scanned.flags)
       return colorModeOf(flags)
     }
 
     // PostScript / EPS：着色算子通常在内嵌 PS 代码里，同样整文件扫描
-    mergeFlags(flags, scanPostScriptColors(bytes.toString('latin1')).flags)
+    const scanned = scanPostScriptColors(bytes.toString('latin1'))
+    if (isAi) return scanned.colorMode
+    mergeFlags(flags, scanned.flags)
     return colorModeOf(flags)
   } catch {
     return 'UNKNOWN'
@@ -1549,14 +1619,18 @@ export async function parseAiFile(
 
     // 大文件绝不整体 readFileSync：直接给空结果，避免主进程卡死 / 内存爆掉
     if (size > MAX_AI_PARSE_BYTES) {
-      return { ...emptyResult(), metadata: { 兼容性: '文件过大，已跳过解析' } }
+      const colorMode = extname(originalPath).toLowerCase() === '.ai' ? await detectColorMode(absolutePath) : 'UNKNOWN'
+      return { ...emptyResult(), colorMode, metadata: { 兼容性: '文件过大，已跳过完整解析' } }
     }
 
     const bytes = readFileSync(absolutePath)
 
     // 1. 非 PDF 兼容内容（旧版 .ai 纯 PostScript / .ps / .eps）
     if (!isPdfCompatible) {
-      return parsePostScriptResult(bytes.toString('latin1'), originalPath, projectRoot)
+      const raw = bytes.toString('latin1')
+      const result = parsePostScriptResult(raw, originalPath, projectRoot)
+      if (extname(originalPath).toLowerCase() === '.ai') result.colorMode = illustratorHeaderMode(raw) ?? result.colorMode
+      return result
     }
 
     const raw = bytes.toString('latin1')
@@ -1565,10 +1639,12 @@ export async function parseAiFile(
     let pdfProducer = ''
     let pdfCreator = ''
     let pdfColors: ColorScanResult | null = null
+    let documentMode: ColorMode | undefined
     try {
       // updateMetadata: false —— 不让 pdf-lib 覆盖文件里真实的 Producer / ModDate
       const doc = await PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false })
       // 先取颜色：Info 字典损坏 / 加密不影响已经解析出来的对象树
+      if (extname(originalPath).toLowerCase() === '.ai') documentMode = illustratorPdfMode(doc)
       pdfColors = pdfColorInfo(doc)
       try {
         pdfProducer = doc.getProducer() ?? ''
@@ -1610,7 +1686,7 @@ export async function parseAiFile(
     const scanned = scanPdfColors(raw)
     const merged = pdfColors ? mergeScan(scanned, pdfColors) : scanned
 
-    return { linkedAssets, fonts, metadata, colorMode: merged.colorMode, colors: merged.colors }
+    return { linkedAssets, fonts, metadata, colorMode: documentMode ?? merged.colorMode, colors: merged.colors }
   } catch {
     return emptyResult()
   }
