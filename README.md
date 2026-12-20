@@ -1,6 +1,6 @@
 # 灵析管理（Lingxi Manager）
 
-2026-12-15 更新至 1.5.5。详见 [发布说明](docs/发布说明-1.5.5.md)。
+2026-12-20 更新至 1.5.9。详见 [发布说明](docs/发布说明-1.5.9.md)。
 
 > 本地优先的设计 / 摄影文件管理桌面应用。在你自己指定的项目目录上建立索引，管住源文件、版本、分类、标注、交付导出与报价单；不上传、不搬迁、不接管原有文件夹。一份代码同时支持「品牌设计」与「摄影」两个方向。
 
@@ -27,7 +27,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | **1.5.5** |
+| 当前版本 | **1.5.9** |
 | 应用名 / npm 包名 | 灵析管理 / `design-file-manager` |
 | 作者 | 秋栀大宝宝 |
 | 桌面框架 | Electron 45.5.0 + electron-vite |
@@ -423,4 +423,3 @@ PDF 兼容的 `.ai` 与 `.pdf` 由 pdfjs 渲染；纯 PostScript 文件优先读
 - 软件名称「灵析管理 / Lingxi Manager」、Logo 与图标不随代码许可授权，使用规则见 [`TRADEMARK.md`](TRADEMARK.md)。
 - 界面字体随包分发 **MiSans**（Apache 2.0），授权文件路径不变：`src/renderer/src/assets/fonts/misans/LICENSE.txt`；打包后位于安装目录的 `resources/MiSans-LICENSE.txt`。
 - 原项目地址：<https://github.com/Qiuzhidabaobao/lingxi>
-

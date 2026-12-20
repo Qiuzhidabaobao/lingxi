@@ -16,6 +16,7 @@ import ExternalFileDrop from './features/files/ExternalFileDrop'
 import InfiniteCanvas from './features/canvas/InfiniteCanvas'
 import FirstRunWizard from './features/onboarding/FirstRunWizard'
 import UpdateChecker from './features/update/UpdateChecker'
+import EditorErrorBoundary from './features/editor/EditorErrorBoundary'
 import { contrastTextFor, useAppearanceStore } from './appearance/store'
 import { api } from './api'
 import { DEFAULT_CANVAS_SHORTCUTS, normalizeCanvasShortcuts } from '@shared/canvasShortcuts'
@@ -206,10 +207,12 @@ export default function App(): JSX.Element {
   }
 
   if (editor) return (
-    <Suspense fallback={<div style={{height:'100vh',background:'#001319'}}/>}>
-      <DesktopEditor projectId={currentProjectId} project={currentProjectName}
-        file={editor.file} exit={()=>setEditor(undefined)}/>
-    </Suspense>
+    <EditorErrorBoundary onBack={()=>setEditor(undefined)}>
+      <Suspense fallback={<div style={{height:'100vh',background:'#001319'}}/>}>
+        <DesktopEditor projectId={currentProjectId} project={currentProjectName}
+          file={editor.file} exit={()=>setEditor(undefined)}/>
+      </Suspense>
+    </EditorErrorBoundary>
   )
 
   // 无限画布：纯黑全屏，隐藏顶栏、侧栏、项目属性条和其他所有信息，
