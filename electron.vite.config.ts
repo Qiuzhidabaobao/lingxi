@@ -46,11 +46,19 @@ function injectCsp(): Plugin {
   }
 }
 
-export default defineConfig({
+// 两个进程分别执行同一份本地 PDF.js Worker。开发模式仍使用各自的模块解析。
+const pdfWorker = 'pdfjs-dist/build/pdf.worker.mjs'
+export default defineConfig(({ command }) => ({
   main: {
     build: {
+      minify: 'esbuild',
       externalizeDeps: false,
       rollupOptions: {
+        external: command === 'build' ? [pdfWorker] : [],
+        output: {
+          chunkFileNames: '[name]-[hash].js',
+          paths: { [pdfWorker]: '../renderer/assets/pdf.worker.min.mjs' }
+        },
         input: { index: resolve('src/main/index.ts'), mediaWorker: resolve('src/main/media/worker.ts') }
       },
       // 保留 unzipper 的可选 S3 依赖在调用分支内，本地 ZIP 处理无需加载它。
@@ -65,6 +73,7 @@ export default defineConfig({
   },
   preload: {
     build: {
+      minify: 'esbuild',
       rollupOptions: {
         input: { index: resolve('src/preload/index.ts'), photo: resolve('src/preload/photo.ts') }
       }
@@ -77,7 +86,14 @@ export default defineConfig({
   },
   renderer: {
     build: {
+      target: 'chrome140',
+      minify: 'esbuild',
+      cssMinify: true,
       rollupOptions: {
+        output: {
+          assetFileNames: asset => asset.names.includes('pdf.worker.min.mjs')
+            ? 'assets/pdf.worker.min.mjs' : 'assets/[name]-[hash][extname]'
+        },
         input: { index: resolve('src/renderer/index.html'), thumbnails: resolve('src/renderer/thumbnails.html') }
       }
     },
@@ -89,4 +105,4 @@ export default defineConfig({
     },
     plugins: [react(), injectCsp()]
   }
-})
+}))

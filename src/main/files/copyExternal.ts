@@ -4,6 +4,7 @@
 // （Illustrator 不会因为 XMP 或文件位置变化自动重链接）。
 // 目标固定为 <项目根>/链接图，文件名冲突时自动加 " (2)" / " (3)" … 后缀。
 // =====================================================================
+import { normalizedKey, copyErrorText } from './copyUtils'
 import { handleIpc } from '@/util/ipc'
 import { constants } from 'fs'
 import type { Stats } from 'fs'
@@ -29,37 +30,11 @@ const MAX_EXTERNAL_COPY_BYTES = 512 * 1024 * 1024
 /** 同名冲突时的最大尝试次数，防御异常情况下死循环。 */
 const MAX_NAME_ATTEMPTS = 10000
 
-/** Windows 下路径大小写不敏感。 */
-function normalizedKey(target: string): string {
-  const abs = resolve(target)
-  return process.platform === 'win32' ? abs.toLowerCase() : abs
-}
-
 /** 同名冲突时生成 `名称 (n).扩展名`（n ≥ 2）。纯函数，便于单元测试。 */
 export function withConflictSuffix(fileName: string, seq: number): string {
   const ext = extname(fileName)
   const stem = ext ? fileName.slice(0, fileName.length - ext.length) : fileName
   return `${stem} (${seq})${ext}`
-}
-
-/** 复制失败的底层错误码 → 中文提示（不暴露完整路径）。 */
-function copyErrorText(code: string | undefined): string {
-  switch (code) {
-    case 'ENOSPC':
-      return '复制失败：磁盘空间不足'
-    case 'EACCES':
-    case 'EPERM':
-      return '复制失败：没有写入权限'
-    case 'ENOENT':
-      return '复制失败：源文件已被移动或删除'
-    case 'EBUSY':
-      return '复制失败：文件被其他程序占用'
-    case 'EMFILE':
-    case 'ENFILE':
-      return '复制失败：系统打开的文件过多，请稍后重试'
-    default:
-      return '复制文件失败'
-  }
 }
 
 /** 校验来源文件：存在、普通文件、非链接、大小合理，且不在本项目目录内。 */

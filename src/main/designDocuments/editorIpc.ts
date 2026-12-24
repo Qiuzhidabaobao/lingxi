@@ -2,7 +2,7 @@ import { app, BrowserWindow, dialog } from 'electron'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import type { StudioProject } from '@shared/studio'
-import { findStudioExecutable } from './studioLauncher'
+import { findStudioExecutable, registeredStudioFolder } from './studioLauncher'
 import { readFile, writeFile, unlink } from 'node:fs/promises'
 import { basename, dirname, extname, join, relative } from 'node:path'
 import type { EditorEdit, EditorResource } from '@shared/designEditor'
@@ -83,7 +83,8 @@ export function registerDesignEditorIpc(): void {
     // The renderer can supply only a managed file ID, never a program path.
     const exe = findStudioExecutable(
       app.isPackaged ? join(dirname(process.execPath), 'LingxiStudio') : join(app.getAppPath(), 'release', 'LingxiStudio-0.6.2'),
-      process.platform === 'win32' ? process.env.LOCALAPPDATA : undefined
+      process.platform === 'win32' ? process.env.LOCALAPPDATA : undefined,
+      await registeredStudioFolder()
     )
     if (!exe) throw new Error('未找到灵析编辑器。可以直接选择“快速编辑”，或先安装灵析编辑器。')
     const folder = dirname(exe)

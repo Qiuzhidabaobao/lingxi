@@ -5,6 +5,9 @@ minimumReleaseAgeExclude:
   - minimatch@11.0.11
   - tar@8.1.5
 overrides:
+  'app-builder-lib>semver': 7.8.6
+  # lcms-wasm 的 dist 只需 JS 和 WASM，无需上游测试框架。
+  'lcms-wasm>tape': '-'
   tar: 8.1.5
   cross-spawn: 7.1.2
   'exceljs>unzipper': 0.12.5

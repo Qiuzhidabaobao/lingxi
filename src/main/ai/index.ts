@@ -597,7 +597,7 @@ const MAX_STREAM_SCAN_CHARS = 1024 * 1024
 const MAX_STREAM_DECODE_BYTES = 8 * 1024 * 1024
 
 /** Uint8Array 前 maxChars 字节 → latin1 字符串（内容流里的算子都是 ASCII）。 */
-function bytesToLatin1(bytes: Uint8Array, maxChars: number): string {
+function bytesToLatin1(bytes: Uint8Array | Uint8ClampedArray, maxChars: number): string {
   const len = Math.min(bytes.length, maxChars)
   if (len <= 0) return ''
   return Buffer.from(bytes.buffer, bytes.byteOffset, len).toString('latin1')
@@ -653,7 +653,8 @@ function scanPdfContentStream(
     const filtered = stream.dict.get(PDFName.of('Filter')) !== undefined
     if (filtered && stream.getContentsSize() <= MAX_STREAM_DECODE_BYTES) {
       try {
-        const decoded = decodePDFRawStream(stream).decode()
+        // 只读取颜色扫描窗口，不为取前缀而解码整条压缩流。
+        const decoded = decodePDFRawStream(stream).getBytes(MAX_STREAM_SCAN_CHARS)
         const text = bytesToLatin1(decoded, MAX_STREAM_SCAN_CHARS)
         if (text) {
           scanPdfOperators(text, flags, map)
@@ -747,7 +748,7 @@ function illustratorPdfMode(doc: PDFDocument): ColorMode | undefined {
       const metadata = data?.lookup(PDFName.of('AIMetaData'))
       if (!(metadata instanceof PDFRawStream) || metadata.getContentsSize() > COLOR_MODE_SCAN_BYTES) continue
       const bytes = metadata.dict.has(PDFName.of('Filter'))
-        ? decodePDFRawStream(metadata).decode() : metadata.contents
+        ? decodePDFRawStream(metadata).getBytes(32768) : metadata.contents
       const mode = illustratorHeaderMode(bytesToLatin1(bytes, 32768))
       if (mode) return mode
     }

@@ -1,4 +1,5 @@
 // 2026-12-03 · 1.1.0 摄影版一键导出面板：范围、预览 / 交付、水印、命名与交付清单。
+import { formatBytes } from '@/utils/displayFormat'
 import { useEffect, useMemo, useState } from 'react'
 import {
   Alert,
@@ -45,15 +46,6 @@ const WATERMARK_POSITION_OPTIONS: Array<{ label: string; value: WatermarkPositio
   { label: '平铺', value: 'tile' },
   { label: '右下', value: 'bottom-right' }
 ]
-
-/** 体积显示：与主进程清单口径一致。 */
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`
-  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${bytes} B`
-}
 
 export interface PhotoExportPanelProps {
   /** 可选：不传时回退到全局当前项目，方便菜单注册表统一渲染。 */

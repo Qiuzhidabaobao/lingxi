@@ -194,6 +194,12 @@ test('管理器优先识别已安装的编辑器，保留便携目录回退，�
   write(view(installed), '')
   assert.equal(app.findStudioExecutable(portable, local), exe(installed))
   assert.equal(app.findStudioExecutable(portable, undefined), exe(portable))
+  const custom = path.join(root, '自选 目录', 'LingxiStudio')
+  write(exe(custom), '')
+  assert.equal(app.findStudioExecutable(portable, local, custom), exe(installed))
+  write(view(custom), '')
+  if (process.platform === 'win32') assert.equal(app.findStudioExecutable(portable, local, custom), exe(custom))
+  assert.equal(app.findStudioExecutable(portable, local, 'relative'), exe(installed))
 })
 
 test('缓存写入按首个变更计时，用户操作优先，退出等待在途写入', async (t) => {

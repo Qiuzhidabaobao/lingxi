@@ -1,4 +1,5 @@
 // 2026-12-03 · 1.0.0 选片批次记录抽屉：查看每轮导出 / 导入留痕，并对已导入批次撤销（恢复三轨快照）。
+import { formatSessionTime as formatTime } from '@/utils/displayFormat'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Alert,
@@ -27,20 +28,6 @@ const ROUND_STATUS: Record<
   exported: { label: '已导出', color: 'blue' },
   imported: { label: '已导入', color: 'green' },
   done: { label: '已完成', color: 'cyan' }
-}
-
-function formatTime(ms?: number): string {
-  if (!ms) return '—'
-  const date = new Date(ms)
-  if (Number.isNaN(date.getTime())) return '—'
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  })
 }
 
 export interface PickRoundDrawerProps {

@@ -1,4 +1,5 @@
 // 2026-12-03 · 1.0.0 选片回传核对对话框：展示包信息 / 统计 / 冲突与警告，人工裁决后写入客户轨并支持撤销。
+import { formatSessionTime as formatTime } from '@/utils/displayFormat'
 import { useEffect, useRef, useState } from 'react'
 import {
   Alert,
@@ -90,20 +91,6 @@ const ACTION_PLACEHOLDER: Record<PickVerdictStrategy, string> = {
   'studio-first': '按策略：保留本地',
   'take-high': '按策略：取高优先级',
   manual: '请选择处理方式'
-}
-
-function formatTime(ms?: number): string {
-  if (!ms) return '—'
-  const date = new Date(ms)
-  if (Number.isNaN(date.getTime())) return '—'
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  })
 }
 
 function StatusTag({ status }: { status?: PickStatus }): JSX.Element {

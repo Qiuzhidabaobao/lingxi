@@ -1,5 +1,7 @@
 // 品牌资产库 —— LOGO / 色值 / 字体 / 标准版式的统一管理页。
 // 版本只追加不覆盖：项目引用绑定具体版本，母版更新后由用户在「项目引用」区主动同步。
+import { formatFileTime as formatTime } from '@/utils/displayFormat'
+import { formatFileSize as formatSize } from '@/utils/displayFormat'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import {
@@ -103,14 +105,6 @@ interface FileFilter {
   extensions: string[]
 }
 
-/** 时间显示与文件库保持一致。 */
-function formatTime(ms: number): string {
-  if (!ms) return '-'
-  const d = new Date(ms)
-  if (Number.isNaN(d.getTime())) return '-'
-  return d.toLocaleString('zh-CN', { hour12: false })
-}
-
 function fileNameOf(path: string): string {
   const parts = path.split(/[\\/]/)
   return parts[parts.length - 1] || path
@@ -140,13 +134,6 @@ function normalizeExt(ext: string): string {
 
 function extLabel(ext: string): string {
   return normalizeExt(ext).replace(/^\./, '').toUpperCase() || '未知'
-}
-
-/** 文件大小按 KB / MB 显示。 */
-function formatSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 KB'
-  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-  return `${(bytes / 1024).toFixed(1)} KB`
 }
 
 /** 当前版本自动识别出的品牌色，最多展示 6 个。 */

@@ -1,5 +1,6 @@
 // 2026-12-03 · 1.0.0 摄影版统一「图片管理」：合并原「文件库 / 选片台 / 拍摄管理」，提供筛选、批量打标、初筛建议与页内全屏选片。
 // 2026-12-03 · 1.0.1 增加照片右键菜单的三个流程：打开 RAW（按设置直开 / 询问弹窗）、文件标注、修改场次。
+import { formatSessionTime } from '@/utils/displayFormat'
 import { useThumbnailRefresh } from '../files/useThumbnailRefresh'
 import { visibleSelection } from '@shared/workflow'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -79,21 +80,6 @@ const RAW_APP_LABEL: Record<RawAppChoice, string> = {
 
 /** 场次 Select 的「未分组」哨兵值：antd Select 的 value 不接受 null，保存时再转回 null。 */
 const UNGROUPED = ''
-
-/** 场次时间展示（与拍摄管理页一致：zh-CN、24 小时制）。 */
-function formatSessionTime(ms?: number): string {
-  if (!ms) return '—'
-  const date = new Date(ms)
-  if (Number.isNaN(date.getTime())) return '—'
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  })
-}
 
 /** 场次时间范围：两端都没有时间时返回空串（Select 里只显示场次名）。 */
 function formatSessionRange(session: PhotoSession): string {

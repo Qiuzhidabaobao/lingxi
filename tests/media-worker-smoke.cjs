@@ -44,6 +44,12 @@ app.whenReady().then(async () => {
   const info = await run('inspect', input, { digest: true, preview: false, exif: false })
   assert.equal(info.digest, createHash('sha256').update(doc).digest('hex'))
   await run('color', input)
+  // 没有 Illustrator 私有数据的兼容稿必须能通过打包后共享的 PDF.js Worker 导入。
+  const compatible = join(temp, 'compatible.ai')
+  const vector = join(temp, 'compatible.lxvt')
+  fs.writeFileSync(compatible, doc)
+  assert.equal(await run('importAdobe', compatible, vector), true)
+  assert.ok(fs.statSync(vector).size > 0)
   const source = join(temp, 'index.ai')
   const xmp = '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' +
     '<rdf:Description xmlns:stRef="http://ns.adobe.com/xap/1.0/sType/ResourceRef#" xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/">' +

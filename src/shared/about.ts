@@ -31,6 +31,16 @@ export interface AboutReleaseNote {
 
 export const APP_RELEASE_NOTES: readonly AboutReleaseNote[] = [
   {
+    version: '1.5.10',
+    date: '2026-12-24',
+    items: ['从项目打开灵析编辑器时，优先使用安装程序记录的自定义目录，找不到时检查默认安装位置和便携目录。']
+  },
+  {
+    version: '1.5.9',
+    date: '2026-12-18',
+    items: ['压缩安装包，合并重复打包的 PDF 处理代码，启用应用文件完整性验证。']
+  },
+  {
     version: '1.5.8',
     date: '2026-12-16',
     items: ['确认更新后自动安装并重启。AI 文件优先读取 Illustrator 文档色彩模式，修复灰度和混合色误判。']

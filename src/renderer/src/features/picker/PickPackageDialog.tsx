@@ -1,4 +1,5 @@
 // 2026-12-03 · 1.0.0 选片包导出对话框：水印预览参数、套餐额度与工作室信息，选择保存位置后打包 zip 并展示结果。
+import { formatBytes } from '@/utils/displayFormat'
 import { useEffect, useState } from 'react'
 import {
   Alert,
@@ -50,14 +51,6 @@ function sanitizeFilePart(value: string): string {
 function dirnameOf(path: string): string {
   const index = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'))
   return index > 0 ? path.slice(0, index) : path
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`
-  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${bytes} B`
 }
 
 export interface PickPackageDialogProps {

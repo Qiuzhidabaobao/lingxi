@@ -1,4 +1,5 @@
 // 2026-12-03 · 1.0.0 摄影版拍摄场次管理：项目统计、按目录 + 拍摄日期重新归组、场次改名与按场次浏览照片、拍摄参数分布。
+import { formatSessionTime as formatTime } from '@/utils/displayFormat'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
@@ -60,20 +61,6 @@ const PARAM_SECTIONS: ParamSection[] = [
   { key: 'byCamera', title: '机身分布', format: (raw) => raw },
   { key: 'byLens', title: '镜头分布', format: (raw) => raw }
 ]
-
-function formatTime(ms?: number): string {
-  if (!ms) return '—'
-  const date = new Date(ms)
-  if (Number.isNaN(date.getTime())) return '—'
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  })
-}
 
 function formatRange(startAt?: number, endAt?: number): string {
   if (!startAt && !endAt) return '—'

@@ -1,6 +1,6 @@
 {
   "name": "design-file-manager",
-  "version": "1.5.8",
+  "version": "1.5.10",
   "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "秋栀大宝宝",
@@ -19,6 +19,13 @@
     ],
     "compression": "maximum",
     "asar": true,
+    "electronFuses": {
+      "runAsNode": false,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true
+    },
     "electronLanguages": [
       "zh-CN",
       "en-US"
@@ -98,6 +105,7 @@
       "artifactName": "${productName}-${version}-mac-${arch}.${ext}"
     },
     "nsis": {
+      "differentialPackage": false,
       "oneClick": false,
       "unicode": true,
       "perMachine": false,

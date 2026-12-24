@@ -1,4 +1,5 @@
 // 2026-12-07 · 项目包：把整个项目导出为一个可搬家的 zip，拖回软件即可还原成新项目。
+import { formatBytes } from '@/utils/displayFormat'
 import { useEffect, useMemo, useState } from 'react'
 import {
   Alert,
@@ -61,15 +62,6 @@ const DEFAULT_SCOPE: ProjectPackageScope = {
   quotations: true,
   brand: true,
   accounting: true
-}
-
-/** 体积显示：B / KB / MB / GB。 */
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`
-  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${bytes} B`
 }
 
 /** 从 zip 绝对路径取父目录（组件内不做 Node path，只做字符串处理）。 */

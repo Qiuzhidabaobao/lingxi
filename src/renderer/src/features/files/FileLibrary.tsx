@@ -1,3 +1,4 @@
+import { formatFileTime as formatTime } from '@/utils/displayFormat'
 import { visibleSelection } from '@shared/workflow'
 import { photoMime, photoUrl } from '@shared/photoSource'
 import { supported as editableImage } from '../editor/model'
@@ -166,13 +167,6 @@ function formatSize(n: number): string {
     i += 1
   }
   return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`
-}
-
-function formatTime(ms: number): string {
-  if (!ms) return '-'
-  const d = new Date(ms)
-  if (Number.isNaN(d.getTime())) return '-'
-  return d.toLocaleString('zh-CN', { hour12: false })
 }
 
 function normalizePath(p: string): string {

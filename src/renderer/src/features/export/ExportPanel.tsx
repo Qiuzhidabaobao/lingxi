@@ -5,6 +5,7 @@
 // 导出位置默认取当前项目根目录，导出文件夹名称默认按文件标注 / 范围生成，用户可修改。
 // 印刷交付（标注名「印刷交付」）要求所有文件为 CMYK：主进程拦截时不建导出目录，
 // 只回传不符合的文件，本页整页切换为「印刷交付色彩检查」页，支持重新扫描与重新检查并导出。
+import { formatFileSize as formatSize } from '@/utils/displayFormat'
 import { brandDeliveryRows, deliveryKey } from '@shared/workflow'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -49,13 +50,6 @@ const { Text } = Typography
 
 /** 手动选择列表每页条数：文件可能上千，分页渲染避免一次全画导致卡顿。 */
 const PAGE_SIZE = 50
-
-/** 文件大小按 KB / MB 显示。 */
-function formatSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 KB'
-  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-  return `${(bytes / 1024).toFixed(1)} KB`
-}
 
 /** 类型显示为扩展名大写（如 AI / PSD / PDF）。 */
 function extLabel(ext: string): string {
