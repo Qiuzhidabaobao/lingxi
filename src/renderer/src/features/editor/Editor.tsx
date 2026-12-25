@@ -19,7 +19,7 @@ import {BoardTransform,Field,type BoardEdit} from './BoardEdit'
 import { composite,trimPixels } from './trim'
 import { layerBounds,type Box,type ArtFile,type LibraryItem } from './model'
 import Stage from './Stage'
-import { clamp, draw, empty, fileData, imageAccept, layer, loadImage, parseSheet, serialize,
+import { clamp, draw, empty, imageSheet, fileData, imageAccept, layer, loadImage, parseSheet, serialize,
   validSize, type Layer, type Sheet, type Tool } from './model'
 import logo from '../../../../../build/icon.png'
 import './editor.css'
@@ -89,10 +89,12 @@ type Action = [string, ()=>void, string?, boolean?]
 export default function Editor({ assetEdit,initialSheet, project, owner, materials=[], initial, versions, newVector, dropSource, openSource, save, minimize, maximize, closeWindow, exit }: Props) {
   const [fileId,setFileId] = useState<string>()
   const [history,setHistory] = useState<RecordItem[]>(()=>{
-    const start=initial?empty(1080,1920,initial.name):empty(1080,1350,'未命名画板')
-    return [{name:'打开画板',previous:0,...(initialSheet??{boards:[start],active:0})}]
+    const file=initialSheet??{boards:[empty()],active:0}
+    return [{name:'打开画板',previous:file.active,...file}]
   })
   const [board,setBoard]=useState(initialSheet?.active??0)
+  const [opening,setOpening]=useState(!!initial&&!initialSheet)
+  const [openError,setOpenError]=useState('')
   const [frame,setFrame]=useState<Box>()
   const [shift,setShift]=useState({x:0,y:0})
   const [grid,setGrid]=useState<Grid>()
@@ -437,6 +439,11 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
     }
     setEditing(undefined);showPanel(2);view('fit')
   }
+  async function readImageSheet(source:File|Material) {
+    const src=await readAsset(source)
+    const image=await cache(src)
+    return imageSheet(source.name,src,image.naturalWidth,image.naturalHeight)
+  }
   function load(source:File|Material, insert:boolean) {
     const art=source instanceof File&&/\.lxart$/i.test(source.name)
     if(insert&&!art){placeImages([source]);return}
@@ -446,12 +453,7 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
       if(art){
         if(source.size>180*1024*1024)throw new Error('画板文件过大')
         file=parseSheet(await source.text())
-      }else{
-        const src=await readAsset(source)
-        const image=await cache(src)
-        const w=image.naturalWidth,h=image.naturalHeight,name=source.name.replace(/\.[^.]+$/,'')
-        file={...empty(w,h,name),layers:[layer('image',{name,src,w,h})]}
-      }
+      }else file=await readImageSheet(source)
       const swap=()=>open(file,source instanceof File?undefined:source.fileId)
       if(dirty)confirmSwitch(()=>void task(swap))
       else await swap()
@@ -552,9 +554,18 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
   }
   if(assetEdit)menus.文件=[['应用到素材',()=>output('lxart'),'Ctrl+S'],['置入图片',()=>chooseFile(true)],['返回文档',close,'Ctrl+W']]
   useEffect(()=>{
+    let cancelled=false
     if(initialSheet)void task(()=>open(initialSheet))
-    else if(initial)load(initial,false)
-    return ()=>window.clearTimeout(timer.current)
+    else if(initial){
+      void readImageSheet(initial).then(async file=>{
+        if(cancelled)return
+        await open(file,initial.fileId)
+        if(!cancelled)setOpening(false)
+      }).catch(error=>{
+        if(!cancelled)setOpenError(error instanceof Error?error.message:'无法读取图片')
+      })
+    }
+    return ()=>{cancelled=true;window.clearTimeout(timer.current)}
   },[])
   useEffect(()=>{
     const allBoards=new Set(history.flatMap(record=>record.boards))
@@ -567,7 +578,7 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
     const blur=()=>setSpace(false)
     const up=(e:KeyboardEvent)=>{if(e.code==='Space')blur()}
     function key(e:KeyboardEvent) {
-      if(e.isComposing||editing||dialog)return
+      if(opening||e.isComposing||editing||dialog)return
       if(frame){
         if(e.target instanceof HTMLInputElement&&(e.ctrlKey||e.metaKey)&&['a','v','c','x'].includes(e.key.toLowerCase()))return
         if(e.key==='Enter'||e.key==='Escape'){e.preventDefault();finishResize(e.key==='Enter')}
@@ -667,6 +678,11 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
   const subjects = [...assets,...materials].filter(a=>a.name.toLowerCase().includes(filter.toLowerCase()))
   const [limit,setLimit] = useState(18)
   const full = ()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen()
+  if(opening)return <main className="lx"><div className="lx-shade"><div className="lx-dialog" role="dialog">
+    <h3>{openError?'无法打开图片':'正在打开图片…'}</h3>
+    <p>{openError||initial?.name}</p>
+    <button onClick={close}>{openError?'返回':'取消'}</button>
+  </div></div></main>
   if(editing)return <Editor initialSheet={editing.file} assetEdit={{apply:applyImage,parentDirty:dirty}} exit={()=>{setEditing(undefined);view('fit')}}
     minimize={minimize} maximize={maximize} save={save}/>
   function drop(e:React.DragEvent){
@@ -857,7 +873,7 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
       </aside>
     </div>
     <footer><span>{owner?'负责　'+owner:project?'项目　'+project:'本地画板'}</span>
-      <span className="lx-info">{frame?frame.w+' × '+frame.h+' px　画板工具':<>{transformDraft?'拖动角点等比缩放 · Shift 切换比例 · Alt 从中心缩放　':region?region.w+' × '+region.h+' px 选区　':tool==='crop'?'拖出裁剪框，回车确认，Esc 取消　':multi?chosen.length+' 个对象　':selected?selected.name+'　':''}{sheet.w} × {sheet.h} px　{dirty?'未保存':''}</>}</span><span>灵析编辑器　{openSource||assetEdit?'v0.6.2':'v0.1'}</span></footer>
+      <span className="lx-info">{frame?frame.w+' × '+frame.h+' px　画板工具':<>{transformDraft?'拖动角点等比缩放 · Shift 切换比例 · Alt 从中心缩放　':region?region.w+' × '+region.h+' px 选区　':tool==='crop'?'拖出裁剪框，回车确认，Esc 取消　':multi?chosen.length+' 个对象　':selected?selected.name+'　':''}{sheet.w} × {sheet.h} px　{dirty?'未保存':''}</>}</span><span>灵析编辑器　v0.1</span></footer>
     {typing&&<InlineType draft={typing} close={()=>setTyping(undefined)}/>}
     {(notice||busy)&&<div role="status" className="lx-notice">{busy?'处理中…':notice}</div>}
     {(popup==='new'||popup==='add')&&<BoardDialog mode={popup} name={popup==='new'?'未命名画板':'画板 '+(boards.length+1)}

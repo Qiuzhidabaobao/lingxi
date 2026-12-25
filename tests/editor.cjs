@@ -8,7 +8,67 @@ const { outputFiles } = esbuild.buildSync({
 })
 const target = {}
 new Function('module',outputFiles[0].text)(target)
-const { empty, layer, serialize, parseSheet, hit, validSize } = target.exports
+const { empty, imageSheet, layer, serialize, parseSheet, hit, validSize } = target.exports
+
+test('构建前拒绝源码内的未审核图片、项目文件和内联素材', () => {
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const approved = new Set(['build/icon.ico','build/icon.icns','build/icon.png','build/installer.nsh',
+    'src/main/update/publisher.json','src/renderer/src/assets/fonts/misans/LICENSE.txt'])
+  for (const root of ['src','build']) {
+    for (const entry of fs.readdirSync(root,{recursive:true,withFileTypes:true})) {
+      const file = path.join(entry.parentPath,entry.name).split(path.sep).join('/')
+      assert.ok(!entry.isSymbolicLink(), '禁止链接外部资源 '+file)
+      if (entry.isDirectory() || approved.has(file)) continue
+      if (/^src\/renderer\/src\/assets\/fonts\/misans\/MiSans-Regular\.[\w.]+\.woff2$/.test(file)) continue
+      assert.match(file, /\.(?:tsx?|css|html)$/, '请检查未审核的资源文件 '+file)
+      assert.doesNotMatch(fs.readFileSync(file,'utf8'), /;base64,[A-Za-z0-9+/]{64}/i, '请移除内嵌素材 '+file)
+    }
+  }
+})
+
+test('快捷编辑默认显示一块居中空白画板，指定图片时不先绘制其他内容', () => {
+  const { createElement } = require('react')
+  const { renderToStaticMarkup } = require('react-dom/server')
+  const { outputFiles, metafile } = esbuild.buildSync({
+    entryPoints: ['src/renderer/src/features/editor/Editor.tsx'],
+    bundle: true, platform: 'node', format: 'cjs', write: false, jsx: 'automatic',
+    external: ['react', '@ant-design/icons', './Stage'],
+    loader: { '.png': 'empty', '.css': 'empty' }, metafile: true
+  })
+  const assets = Object.keys(metafile.inputs).filter(path => !/\.(tsx?|css)$/.test(path))
+  assert.deepEqual(assets, ['build/icon.png'], '编辑器仅可静态引用应用图标')
+  const module = {}
+  const stages = []
+  const icons = new Proxy({}, { get: () => () => null })
+  new Function('module', 'require', outputFiles[0].text)(module, id => {
+    if (id === '@ant-design/icons') return icons
+    if (id === './Stage') return props => { stages.push(props); return null }
+    return require(id)
+  })
+  const render = initial => renderToStaticMarkup(createElement(module.exports.default, { openSource() {}, initial }))
+  render()
+  assert.equal(stages.length, 1)
+  assert.deepEqual(stages[0].boards, [{ name: '未命名画板', w: 1080, h: 1350, bg: '#ffffff', layers: [] }])
+  assert.equal(stages[0].images.size, 0)
+  assert.equal(stages[0].command.type, 'fit')
+  assert.notEqual(stages[0].color, stages[0].sheet.bg)
+  const pending = render({ name: 'test.png', url: 'lingxi-photo://source/test', fileId: 'test' })
+  assert.match(pending, /test\.png/)
+  assert.equal(stages.length, 1, '等待指定图片解码时不能挂载默认画板')
+})
+
+test('项目图片以原始尺寸直接建板，只使用选中的文件，关闭后新画板保持空白', () => {
+  const src = 'data:image/png;base64,AA=='
+  const board = imageSheet('test.v2.png', src, 141, 231)
+  assert.equal(board.name, 'test.v2')
+  assert.deepEqual([board.w, board.h], [141, 231])
+  assert.equal(board.layers.length, 1)
+  const image = board.layers[0]
+  assert.deepEqual([image.kind, image.src, image.x, image.y, image.w, image.h], ['image', src, 0, 0, 141, 231])
+  assert.deepEqual(JSON.parse(serialize(board)).assets, [src])
+  assert.deepEqual(JSON.parse(serialize(empty())).assets, [])
+})
 
 test('锚点移动转换 AI 的纵坐标，保留曲线手柄和 PSD 独立子路径', () => {
   const module = {}

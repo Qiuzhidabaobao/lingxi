@@ -128,15 +128,15 @@
     "release:verify": "node scripts/release-sign.cjs verify",
     "dev": "electron-vite dev",
     "editor:preview": "node scripts/editor-preview.cjs",
-    "build": "electron-vite build",
+    "build": "node --test tests/editor.cjs && electron-vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
     "start": "electron-vite preview",
-    "pack": "electron-vite build && electron-builder --dir --config.electronDist=node_modules/electron/dist",
-    "dist": "electron-vite build && electron-builder --config.electronDist=node_modules/electron/dist",
-    "dist:mac": "electron-vite build && electron-builder --mac --config.electronDist=node_modules/electron/dist",
-    "dist:win": "electron-vite build && electron-builder --win nsis --x64 --config.electronDist=node_modules/electron/dist",
+    "pack": "node --test tests/editor.cjs && electron-vite build && electron-builder --dir --config.electronDist=node_modules/electron/dist",
+    "dist": "node --test tests/editor.cjs && electron-vite build && electron-builder --config.electronDist=node_modules/electron/dist",
+    "dist:mac": "node --test tests/editor.cjs && electron-vite build && electron-builder --mac --config.electronDist=node_modules/electron/dist",
+    "dist:win": "node --test tests/editor.cjs && electron-vite build && electron-builder --win nsis --x64 --config.electronDist=node_modules/electron/dist",
     "test": "node --test tests/regressions.cjs tests/photography.cjs tests/project-package-export.cjs tests/project-package-import.cjs tests/project-package-roundtrip.cjs tests/design-documents.cjs tests/editor.cjs",
-    "dist:win:cross": "electron-vite build && node tools/build-windows-cross.cjs"
+    "dist:win:cross": "node --test tests/editor.cjs && electron-vite build && node tools/build-windows-cross.cjs"
   },
   "dependencies": {
     "@ant-design/icons": "^5.5.1",

@@ -612,7 +612,7 @@ test('历史库、既有交付与 0.29.0 客户对账回归', async (t) => {
   let olderOrder
   let currentOrder
   let currentQuote
-  const customerName = '象往印制客户'
+  const customerName = '测试印制客户'
   const october = '2024-10'
   const november = '2024-11'
   const requested = (quotation, args) => ({

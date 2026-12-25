@@ -32,8 +32,8 @@ export interface AboutReleaseNote {
 export const APP_RELEASE_NOTES: readonly AboutReleaseNote[] = [
   {
     version: '1.5.10',
-    date: '2026-12-24',
-    items: ['从项目打开灵析编辑器时，优先使用安装程序记录的自定义目录，找不到时检查默认安装位置和便携目录。']
+    date: '2026-12-25',
+    items: ['快速编辑默认新建空白画板。从文件进入时直接打开所选文件。已移除内置示例和相关素材。', '从项目打开灵析编辑器时，优先使用安装程序记录的自定义目录，找不到时检查默认安装位置和便携目录。']
   },
   {
     version: '1.5.9',

@@ -603,7 +603,7 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
         </>}
       </aside>
     </div>
-    <footer><span>{project||'本地源稿'}</span><span className="lx-info">{matrix?'自由变换 · Shift 切换比例 · Alt 从中心缩放':region?region.width+' × '+region.height+' px 选区':multi?ids.length+' 个对象':item?.name}　{changed||draft?'未保存':'原件保留'}</span><span>灵析编辑器　v0.6.2</span></footer>
+    <footer><span>{project||'本地源稿'}</span><span className="lx-info">{matrix?'自由变换 · Shift 切换比例 · Alt 从中心缩放':region?region.width+' × '+region.height+' px 选区':multi?ids.length+' 个对象':item?.name}　{changed||draft?'未保存':'原件保留'}</span><span>灵析编辑器　v0.1</span></footer>
     {arranging&&<ArrangeDialog boxes={boxes} unit="pt" initial={grid} cancel={()=>setArranging(false)}
       apply={(next,g)=>{setGrid(g);setArranging(false);placeBoards(next,board)}}/>}
     {adding&&vector&&<BoardDialog mode="add" unit="pt" name={'画板 '+(vector.artboards.length+1)} w={br-bx} h={by-bb}
