@@ -15,6 +15,7 @@ import { DEFAULT_SETTINGS, store } from '@/store'
 import { resolveIndustry } from '@shared/industry'
 import { normalizeCanvasShortcuts } from '@shared/canvasShortcuts'
 import { applyGlobalCanvasShortcuts } from '@/shortcuts'
+import { syncMcpServer } from '@/mcp'
 import { logInfo } from '@/util/logger'
 
 /** 自动清理的最小间隔：24 小时；启动与手动触发都受此节流，避免频繁全盘扫描。 */
@@ -325,9 +326,22 @@ export function registerSettingsIpc(): void {
           }
           next.rawOpenApp = patch.rawOpenApp
         }
+        if (patch.mcpEnabled !== undefined) {
+          next.mcpEnabled = patch.mcpEnabled === true
+        }
+        if (patch.mcpPort !== undefined) {
+          const port = Number(patch.mcpPort)
+          if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+            return fail('MCP 端口必须是 1024~65535 之间的整数')
+          }
+          next.mcpPort = port
+        }
 
         store.data.settings = next
         store.save()
+        if (patch.mcpEnabled !== undefined || patch.mcpPort !== undefined) {
+          await syncMcpServer()
+        }
         // 回读一遍，保证返回的就是已落盘的最新设置
         return ok(readSettings())
       } catch (e) {

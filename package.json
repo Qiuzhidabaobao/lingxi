@@ -1,6 +1,6 @@
 {
   "name": "design-file-manager",
-  "version": "1.5.10",
+  "version": "1.6.0",
   "description": "灵析管理（Adobe AI 项目管理 / 分类 / 版本 / 标注 / 一键导出 / 项目属性条 / GitHub 开源资源导入）",
   "main": "./out/main/index.js",
   "author": "秋栀大宝宝",
@@ -139,6 +139,8 @@
     "dist:win:cross": "node --test tests/editor.cjs && electron-vite build && node tools/build-windows-cross.cjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/node": "2.1.3",
+    "@modelcontextprotocol/server": "2.6.0",
     "@ant-design/icons": "^5.5.1",
     "ag-psd": "^34.2.3",
     "antd": "^5.21.0",
@@ -160,6 +162,7 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "unzipper": "0.12.5",
+    "zod": "4.6.7",
     "zustand": "^4.5.5"
   },
   "devDependencies": {
@@ -179,5 +182,5 @@
   "engines": {
     "node": ">=22.12.0"
   },
-  "_changeNotice": "2026-12-14: Release 1.4.0 adds asynchronous photo processing and project classification presets."
+  "_changeNotice": "2026-12-29: Release 1.6.0 adds local read-only MCP server."
 }

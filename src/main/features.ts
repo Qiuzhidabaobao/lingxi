@@ -24,6 +24,7 @@ import { registerBrandIpc } from './brand'
 import { registerPhotoIpc } from './photo'
 import { registerPickIpc } from './pick'
 import { registerUpdateIpc } from './update'
+import { registerMcpIpc } from './mcp'
 
 export function registerAllFeatures(): void {
   registerProjectsIpc()
@@ -48,4 +49,5 @@ export function registerAllFeatures(): void {
   registerPhotoIpc()
   registerPickIpc()
   registerUpdateIpc()
+  registerMcpIpc()
 }

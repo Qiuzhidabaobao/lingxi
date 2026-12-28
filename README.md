@@ -1,6 +1,6 @@
 # 灵析管理（Lingxi Manager）
 
-2026-12-25 更新至 1.5.10。快速编辑默认新建空白画板，从文件进入时只打开所选文件。
+2026-12-29 更新至 1.6.0。新增本机 MCP 只读服务，供 AI 客户端查询项目、文件、报价和对账。
 
 > 本地优先的设计 / 摄影文件管理桌面应用。在你自己指定的项目目录上建立索引，管住源文件、版本、分类、标注、交付导出与报价单；不上传、不搬迁、不接管原有文件夹。一份代码同时支持「品牌设计」与「摄影」两个方向。
 
@@ -27,7 +27,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | **1.5.10** |
+| 当前版本 | **1.6.0** |
 | 应用名 / npm 包名 | 灵析管理 / `design-file-manager` |
 | 作者 | 秋栀大宝宝 |
 | 桌面框架 | Electron 45.5.0 + electron-vite |
@@ -414,6 +414,7 @@ PDF 兼容的 `.ai` 与 `.pdf` 由 pdfjs 渲染；纯 PostScript 文件优先读
 | [安全审查 0.20.0](docs/安全审查-0.20.0.md) · [0.20.1](docs/安全审查-0.20.1.md) · [0.23.1](docs/安全审查-0.23.1.md) | 安全加固与复核结论 |
 | [构建-mac](docs/构建-mac.md) | 在 macOS 上构建 dmg / zip 与首次打开处理 |
 | [发布流程](docs/发布流程.md) | 源码推送、版本标签与 Release 附件上传流程 |
+| [MCP 连接](docs/MCP.md) | 本机 MCP 服务开启、鉴权、客户端配置与只读工具列表 |
 | [交接说明](docs/交接说明.md) | 项目背景、历史演进与已知注意点 |
 
 ## 许可与字体
@@ -423,4 +424,3 @@ PDF 兼容的 `.ai` 与 `.pdf` 由 pdfjs 渲染；纯 PostScript 文件优先读
 - 软件名称「灵析管理 / Lingxi Manager」、Logo 与图标不随代码许可授权，使用规则见 [`TRADEMARK.md`](TRADEMARK.md)。
 - 界面字体随包分发 **MiSans**（Apache 2.0），授权文件路径不变：`src/renderer/src/assets/fonts/misans/LICENSE.txt`；打包后位于安装目录的 `resources/MiSans-LICENSE.txt`。
 - 原项目地址：<https://github.com/Qiuzhidabaobao/lingxi>
-
