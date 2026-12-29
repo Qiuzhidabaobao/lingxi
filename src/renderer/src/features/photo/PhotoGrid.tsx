@@ -560,7 +560,7 @@ export default function PhotoGrid({
                     标为{STATUS_META[status].label}
                   </Button>
                 ))}
-                {(isEditableSource(activeFile.ext)||editableImage(activeFile.ext))&&<StudioButton id={activeFile.id} small/>}
+                {(isEditableSource(activeFile.ext)||editableImage(activeFile.ext)||/^\.(dng|cr[23w]|nef|arw|raf|rw2|orf|pef|srw|raw|iiq|3fr|fff|nrw|tiff?)$/i.test(activeFile.ext))&&<StudioButton id={activeFile.id} small/>}
                 {(isEditableSource(activeFile.ext)||editableImage(activeFile.ext)) && <Button size="small" onClick={()=>window.dispatchEvent(new CustomEvent('lingxi:open-editor',{detail:activeFile}))}>快速编辑</Button>}
                 <Button size="small" onClick={() => openOriginal(activeFile.id)}>打开原图</Button>
                 <Button size="small" type="primary" ghost onClick={() => onOpen(activeFile.id)}>

@@ -1015,6 +1015,15 @@ function buildBrandLibrary(
       const versionNo = integer(versionRaw.version, versions.length + 1)
       if (versionNo < 1 || usedVersions.has(versionNo)) continue
       const version: BrandAssetVersion = { version: versionNo, createdAt: finite(versionRaw.createdAt, now) }
+      if(typeof versionRaw.studioData==='string'&&versionRaw.studioData.length<=2_000_000){
+        try{
+          const {category,variant,scheme,title,kind,geometry}=JSON.parse(versionRaw.studioData)
+          if([category,variant,scheme,title].every(v=>typeof v==='string'&&v.length<=120)&&['graphic','color','font'].includes(kind)){
+            const shapes=Array.isArray(geometry)?geometry.map(({points,closed,fillRule,appearance,subpaths,outlineColors,name})=>({type:'path',points,closed,fillRule,appearance,subpaths,outlineColors,name})):undefined
+            version.studioData=JSON.stringify({category,variant,scheme,title,kind,geometry:shapes})
+          }
+        }catch{warnings.push('已忽略无效的编辑器资产结构')}
+      }
       const fileName = text(versionRaw.fileName, 300)
       if (fileName) version.fileName = fileName
       const relativePath = rewriteBrandPath(versionRaw.relativePath, oldId, id)
@@ -1060,6 +1069,7 @@ function buildBrandLibrary(
     const sourceFileOld = text(item.sourceFileId, 200)
     const sourceFileMapped = sourceFileOld ? maps.files.get(sourceFileOld) : undefined
     if (sourceFileMapped && acceptedFiles.has(sourceFileMapped)) asset.sourceFileId = sourceFileMapped
+    asset.studioAlias=text(item.studioAlias,200)||oldId
     const sourceProject = text(item.sourceProjectId, 200)
     if (sourceProject) asset.sourceProjectId = oldProjectId && sourceProject === oldProjectId ? project.id : sourceProject
     used.add(id)
@@ -1091,6 +1101,8 @@ function buildBrandLibrary(
       createdAt: finite(item.createdAt, now),
       updatedAt: finite(item.updatedAt, now)
     }
+    const studioId=maps.files.get(text(item.studioFile,200))
+    if(studioId&&acceptedFiles.has(studioId))reference.studioFile=studioId
     const label = text(item.label, 300)
     if (label) reference.label = label
     references.push(reference)
@@ -1133,7 +1145,7 @@ function buildCanvasAssets(value: unknown): CanvasAsset[] {
 }
 
 /** 画布节点：只保留结构完整的记录；素材引用必须存在。 */
-function buildCanvasNodes(value: unknown, assetIds: Set<string>): CanvasNode[] {
+function buildCanvasNodes(value: unknown, assetIds: Set<string>,files:Map<string,string>): CanvasNode[] {
   if (!Array.isArray(value)) return []
   if (value.length > MAX_CANVAS_ITEMS) throw new Error(`画布节点数量超过上限（${MAX_CANVAS_ITEMS}）`)
   const result: CanvasNode[] = []
@@ -1158,6 +1170,8 @@ function buildCanvasNodes(value: unknown, assetIds: Set<string>): CanvasNode[] {
       updatedAt: finite(raw.updatedAt, Date.now())
     }
     if (typeof raw.rotation === 'number' && Number.isFinite(raw.rotation)) node.rotation = raw.rotation
+    const link=/^studio\/([\w-]+)\/(\d+)$/.exec(text(raw.studioLink,300))
+    if(link&&files.has(link[1]))node.studioLink='studio/'+files.get(link[1])+'/'+link[2]
     const assetId = text(raw.assetId, 200)
     const needsAsset = kind !== 'text' && kind !== 'group'
     // 素材节点必须引用本项目素材；引用丢失时整条节点丢弃，避免画布加载时被判为坏数据。
@@ -1179,11 +1193,11 @@ function buildCanvasBoard(
   raw: Record<string, unknown>,
   projectId: string,
   now: number,
-  warnings: string[]
+  warnings: string[],files:Map<string,string>
 ): CanvasBoard {
   const assets = buildCanvasAssets(raw.assets)
   const assetIds = new Set(assets.map((asset) => asset.id))
-  const nodes = buildCanvasNodes(raw.nodes, assetIds)
+  const nodes = buildCanvasNodes(raw.nodes, assetIds,files)
   if (nodes.length === 0 && Array.isArray(raw.nodes) && raw.nodes.length > 0) {
     warnings.push('项目包中有画布节点结构不完整，已忽略')
   }
@@ -1406,7 +1420,7 @@ export async function runProjectPackageImport(raw: unknown): Promise<ProjectPack
     warnings,
     now
   )
-  const board = boardRaw ? buildCanvasBoard(boardRaw, project.id, now, warnings) : null
+  const board = boardRaw ? buildCanvasBoard(boardRaw, project.id, now, warnings,maps.files) : null
 
   const dataDir = store.getDataDir()
   const versionsRoot = join(dataDir, 'versions')

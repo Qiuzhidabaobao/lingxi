@@ -1,4 +1,5 @@
 // 2026-12-02 · 0.31.2 记住退出时的项目，下次启动自动恢复。
+import { CH } from '@shared/types'
 import { projectHome } from '@shared/workflow'
 import { create } from 'zustand'
 import { api } from '@/api'
@@ -75,6 +76,7 @@ export const useAppStore = create<AppState>((set) => ({
   canvasShortcuts: { ...DEFAULT_CANVAS_SHORTCUTS },
   openProject: (project) => {
     writeLastProject(project.id, project.name)
+    void window.api.invoke(CH.projectVisited,project.id).catch(()=>{})
     set({ currentProjectId: project.id, currentProjectName: project.name,
       activeFeature: projectHome(project.industry), accountingOrderId: null })
   },

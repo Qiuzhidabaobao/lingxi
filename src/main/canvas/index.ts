@@ -631,6 +631,7 @@ function checkNode(
     createdAt: finiteNumber(obj.createdAt) ?? Date.now(),
     updatedAt: finiteNumber(obj.updatedAt) ?? Date.now()
   }
+  if(kind==='image'&&typeof obj.studioLink==='string'&&/^studio\/[a-z0-9_-]+\/\d+$/i.test(obj.studioLink))node.studioLink=obj.studioLink
   const rotation = finiteNumber(obj.rotation)
   if (rotation !== null) node.rotation = rotation
   if (typeof obj.text === 'string') {
@@ -1392,4 +1393,11 @@ export async function handleCanvasProtocol(request: Request): Promise<Response> 
     logError('画布素材协议处理失败', err)
     return notFoundResponse()
   }
+}
+
+export function studioCanvasFile(projectId:string,id:string){
+ const paths=projectPaths(projectId)
+ const r=findAsset(paths,id)
+ if(!r.ok||r.value.asset.kind!=='image')throw Error('找不到画布图片')
+ return r.value.abs
 }

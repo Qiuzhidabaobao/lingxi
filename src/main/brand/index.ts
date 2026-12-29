@@ -265,6 +265,7 @@ function normalizeVersion(raw: unknown): BrandAssetVersion | null {
     version,
     createdAt: finiteNumber(raw.createdAt, Date.now())
   }
+  if(typeof raw.studioData==='string'&&raw.studioData.length<=2_000_000)result.studioData=raw.studioData
   const fileName = textValue(raw.fileName)
   if (fileName) result.fileName = fileName
   const relativePath = normalizeStoredRelativePath(raw.relativePath)
@@ -324,6 +325,7 @@ function normalizeAsset(raw: unknown): BrandAsset | null {
   if (description) asset.description = description
   const sourceFileId = textValue(raw.sourceFileId)
   if (sourceFileId && isValidFileId(sourceFileId)) asset.sourceFileId = sourceFileId
+  if(typeof raw.studioAlias==='string'&&isValidFileId(raw.studioAlias))asset.studioAlias=raw.studioAlias
   const sourceProjectId = textValue(raw.sourceProjectId)
   if (sourceProjectId) asset.sourceProjectId = sourceProjectId
   return asset
@@ -347,6 +349,7 @@ function normalizeReference(raw: unknown): BrandReference | null {
     createdAt,
     updatedAt: finiteNumber(raw.updatedAt, createdAt)
   }
+  if(typeof raw.studioFile==='string')reference.studioFile=raw.studioFile
   const label = textValue(raw.label)
   if (label) reference.label = label
   return reference
@@ -1173,6 +1176,7 @@ async function syncReference(payload: BrandSyncPayload): Promise<BrandReference>
   const asset = lib.assets.find((item) => item.id === reference.assetId)
   if (!asset) fail('品牌资产不存在或已被删除')
 
+  if(reference.studioFile)fail('请在编辑器更新并保存引用稿')
   reference.assetVersion = asset.currentVersion
   reference.updatedAt = Date.now()
   await saveLibrary(lib)
@@ -1852,4 +1856,72 @@ export async function mergeImportedBrandLibrary(incoming: BrandLibrary): Promise
   lib.assets.push(...incoming.assets)
   lib.references.push(...incoming.references)
   await saveLibrary(lib)
+}
+
+export function studioBrands(projectId:string){
+  const lib=getLibrary()
+  const refs=lib.references.filter(r=>r.projectId===projectId)
+  return lib.assets.filter(a=>!a.sourceProjectId||a.sourceProjectId===projectId||refs.some(r=>r.assetId===a.id)).map(a=>{
+    const v=a.versions.find(v=>v.version===a.currentVersion)!
+    const {studioData,...rest}=v
+    let props:any={}
+    if(studioData){const {category,variant,scheme,title,kind}=JSON.parse(studioData);props={category,variant,scheme,title,kind}}
+    return {...rest,id:a.id,alias:a.studioAlias,title:a.name,kind:a.kind==='logo'||a.kind==='layout'?'graphic':a.kind,
+      category:({logo:'品牌标志',layout:'标准版式',color:'品牌色',font:'品牌字体'})[a.kind],variant:'',scheme:'默认',...props,
+      versions:a.versions.map(x=>x.version),refs:refs.filter(r=>r.assetId===a.id),editable:a.sourceProjectId===projectId}
+  })
+}
+export async function studioBrandRead(projectId:string,id:string,version:number){
+  if(!studioBrands(projectId).some(a=>a.id===id))throw Error('未关联此品牌资产')
+  const v=getLibrary().assets.find(a=>a.id===id)?.versions.find(v=>v.version===version)
+  if(!v)throw Error('找不到指定品牌版本')
+  const path=resolveStoredFile(v.previewRelativePath||v.relativePath)
+  const src=path&&/\.(png|jpe?g|webp|svg)$/i.test(path)&&statSync(path).size<16*1024*1024?
+    'data:'+mimeForExt(extname(path).toLowerCase())+';base64,'+(await fsp.readFile(path)).toString('base64'):''
+  return {...(v.studioData?JSON.parse(v.studioData):{}),src,colorValue:v.colorValue,fontName:v.fontName}
+}
+export function studioPublish(projectId:string,p:any){
+ return withWriteLock(async()=>{
+  const {title,category,variant,scheme,kind,geometry,src}=p
+  if(![title,category,variant,scheme].every(v=>typeof v==='string'&&v.length<=120)||!title.trim()||!category.trim())throw Error('请填写名称和类型（最多 120 字）')
+  const lib=cloneLibrary(getLibrary()), now=Date.now()
+  const type=kind==='color'?'color':kind==='font'?'font':'logo'
+  let a=lib.assets.find(a=>a.id===p.id)
+  if(p.id&&(!a||a.sourceProjectId!==projectId||a.kind!==type||p.version!==a.currentVersion))throw Error('资产已更新或属于其他项目，请刷新')
+  if(!a){
+    a={id:nanoid(),kind:type,name:cleanName(title),sourceProjectId:projectId,currentVersion:0,versions:[],createdAt:now,updatedAt:now}
+    lib.assets.push(a)
+  }
+  const studioData=JSON.stringify({title,category,variant,scheme,kind,geometry})
+  if(studioData.length>2000000)throw Error('图形过大，请拆分后添加')
+  const v:BrandAssetVersion={version:a.currentVersion+1,createdAt:now,studioData,note:scheme+' · '+variant}
+  if(type==='color')v.colorValue=normalizeHex(p.colorValue)
+  else if(type==='font')v.fontName=cleanName(p.fontName)
+  else{
+    if(typeof src!=='string'||!src.startsWith('data:image/png;base64,'))throw Error('缺少图形预览')
+    const buf=Buffer.from(src.slice(22),'base64')
+    if(buf.length>16*1024*1024||buf.toString('hex',0,8)!=='89504e470d0a1a0a')throw Error('图形格式或大小不符合要求')
+    const path=join(assetsRootDir(),a.id,'v'+v.version+'-'+nanoid()+'.png')
+    await fsp.mkdir(dirname(path),{recursive:true})
+    await fsp.writeFile(path,buf,{flag:'wx'})
+    Object.assign(v,{relativePath:toBrandRelative(path),fileName:title+'.png',mime:'image/png',size:buf.length})
+  }
+  a.description=[category,variant,scheme].filter(Boolean).join(' · ')
+  a.versions.push(v);a.currentVersion=v.version;a.updatedAt=now
+  await saveLibrary(lib)
+  return {id:a.id,version:v.version}
+ })
+}
+export function studioUsage(projectId:string,fileId:string,name:string,rows:any[]){
+ return withWriteLock(async()=>{
+  const lib=cloneLibrary(getLibrary()), now=Date.now()
+  const brands=studioBrands(projectId)
+  const allowed=new Set(brands.map(a=>a.id))
+  for(const row of rows)if(!allowed.has(row.id))row.id=brands.find(a=>a.alias&&a.alias===row.id)?.id
+  lib.references=lib.references.filter(r=>r.projectId!==projectId||r.studioFile!==fileId)
+  for(const r of rows)if(allowed.has(r.id)&&Number.isInteger(r.version)&&r.version>0)
+    lib.references.push({projectId,studioFile:fileId,id:nanoid(),assetId:r.id,assetVersion:r.version,
+      label:(name+' · '+r.board+' · '+r.count+' 处').slice(0,300),createdAt:now,updatedAt:now})
+  await saveLibrary(lib)
+ })
 }

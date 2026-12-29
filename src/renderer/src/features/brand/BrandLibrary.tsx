@@ -595,6 +595,7 @@ export default function BrandLibrary(): JSX.Element {
 
   useEffect(() => {
     void loadAssets()
+    return window.api.on('studio:usage',()=>{void loadAssets();setRefsToken(v=>v+1)})
   }, [loadAssets])
 
   // 项目 id -> 项目名，供「其他资产」分组标题与来源标签使用。
@@ -878,7 +879,7 @@ export default function BrandLibrary(): JSX.Element {
   // 加载后发现过期引用：弹一次确认，确认后逐个同步。
   useEffect(() => {
     if (!currentProjectId || !refsState || refsState.projectId !== currentProjectId) return
-    const outdated = refsState.data.outdated
+    const outdated = refsState.data.outdated.filter(r=>!r.studioFile)
     if (outdated.length === 0) return
     const key = `${currentProjectId}:${outdated
       .map((r) => `${r.id}@${r.currentVersion}`)
@@ -901,7 +902,7 @@ export default function BrandLibrary(): JSX.Element {
 
   const syncAll = (): void => {
     void syncReferences(
-      outdatedRefs.map((r) => r.id),
+      outdatedRefs.filter(r=>!r.studioFile).map((r) => r.id),
       true
     )
   }
@@ -1466,7 +1467,7 @@ export default function BrandLibrary(): JSX.Element {
     return (
       <List.Item
         actions={[
-          ...(isOutdated
+          ...(isOutdated&&!ref.studioFile
             ? [
                 <Button
                   key="sync"
@@ -1502,6 +1503,7 @@ export default function BrandLibrary(): JSX.Element {
                 当前版本 <Text strong>v{currentVersion}</Text>
               </Text>
               <Text type="secondary">引用位置：{ref.label || '未填写'}</Text>
+              {ref.studioFile&&<Button size="small" onClick={()=>void api.designEditor.launchStudio(ref.studioFile!).then(r=>{if(!r.ok)message.error(r.error)})}>打开引用稿</Button>}
             </Space>
           }
         />

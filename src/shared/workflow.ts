@@ -27,6 +27,10 @@ export function effectiveStatus(file: ProjectFile) {
   return file.picks?.effective?.status ?? file.picks?.local?.status ?? 'unmarked'
 }
 
+export function retouchOrder(rows:readonly ProjectFile[]){
+  return rows.filter(f=>!f.offline&&effectiveStatus(f)==='selected'&&/\.(jpe?g|jfif|png|bmp|webp|avif|gif|tiff?|dng|cr[23w]|nef|arw|raf|rw2|orf|pef|srw|raw|iiq|3fr|fff|nrw)$/i.test(f.ext)).map(f=>f.id)
+}
+
 export function hasPickDifference(file: ProjectFile): boolean {
   return (file.picks?.local?.status ?? 'unmarked') !== effectiveStatus(file)
 }

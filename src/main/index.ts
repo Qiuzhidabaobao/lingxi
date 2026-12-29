@@ -3,6 +3,8 @@ import { app, shell, BrowserWindow, session, dialog, protocol } from 'electron'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { ensureDirSync, existsSync } from 'fs-extra'
+import {startStudioWelcome} from './designDocuments/studioWelcome'
+import {isProjectRegularFile,resolveProjectFile} from './util/security'
 import { initStore, store } from './store'
 import { registerCommonIpc } from './common'
 import { registerAllFeatures } from './features'
@@ -222,6 +224,13 @@ if (gotSingleInstanceLock) {
     migrateLegacyPointer()
     migrateLegacyDataDir()
     initStore()
+    void startStudioWelcome(app.getPath('appData'),()=>{
+      if(waitForStorageMigration())throw Error('数据迁移中，请稍后刷新')
+      return store.data
+    },(project,file)=>{
+      const path=resolveProjectFile(project.rootPath,file.relativePath)
+      return path&&isProjectRegularFile(project.rootPath,path)?path:null
+    }).then(stop=>{if(stop)app.once('will-quit',stop)}).catch(e=>logError('编辑器欢迎页连接不可用',e))
     monitorResponsiveness()
     // 默认拒绝所有网页权限请求（摄像头 / 麦克风 / 通知 / 定位等），只放行复制到剪贴板
     const allowedPermissions = new Set(['clipboard-sanitized-write'])

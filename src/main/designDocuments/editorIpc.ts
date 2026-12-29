@@ -1,4 +1,6 @@
 import { app, BrowserWindow, dialog } from 'electron'
+import {retouchOrder,inReviewOrder} from '@shared/workflow'
+import { projectLink } from './projectLink'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import type { StudioProject } from '@shared/studio'
@@ -73,16 +75,22 @@ export function registerDesignEditorIpc(): void {
     }
     return true
   }))
-  handleIpc(CH.designEditorLaunchStudio, (_event,id:string)=>response(async()=>{
+  handleIpc(CH.designEditorLaunchStudio, (_event,id:string,order?:string[])=>response(async()=>{
     const file=store.data.files.find(f=>f.id===id)
     const root=file&&store.getProjectRoot(file.projectId)
     const source=root&&file&&resolveProjectFile(root,file.relativePath)
     if(!root||!source||!isProjectRegularFile(root,source)||
-       !/\.(ai|psd|psb|lxvt|lxpx|jpe?g|jfif|png|bmp|webp|avif)$/i.test(source))
+       !/\.(ai|psd|psb|lxvt|lxpx|jpe?g|jfif|png|bmp|webp|avif|gif|tiff?|dng|cr[23w]|nef|arw|raf|rw2|orf|pef|srw|raw|iiq|3fr|fff|nrw)$/i.test(source))
       throw new Error('项目文件不可用或格式不支持')
+    if(order!==undefined){
+      if(!Array.isArray(order)||order[0]!==id||order.length>store.data.files.length||new Set(order).size!==order.length)
+        throw Error('修图顺序无效，请刷新图片管理')
+      const valid=retouchOrder(inReviewOrder(store.data.files.filter(f=>f.projectId===file.projectId),order))
+      if(valid.length!==order.length)throw Error('选片状态已变化，请刷新图片管理后重试')
+    }
     // The renderer can supply only a managed file ID, never a program path.
     const exe = findStudioExecutable(
-      app.isPackaged ? join(dirname(process.execPath), 'LingxiStudio') : join(app.getAppPath(), 'release', 'LingxiStudio-0.6.2'),
+      app.isPackaged ? join(dirname(process.execPath), 'LingxiStudio') : join(app.getAppPath(), '..', 'lingxi-studio','release','LingxiStudio-1.3.1'),
       process.platform === 'win32' ? process.env.LOCALAPPDATA : undefined,
       await registeredStudioFolder()
     )
@@ -101,11 +109,12 @@ export function registerDesignEditorIpc(): void {
     const token=randomUUID()
     const manifest=join(app.getPath('temp'),'lingxi-studio-'+token+'.json')
     if(project.snapshots.length)await writeFile(manifest,JSON.stringify(project),{flag:'wx',mode:0o600})
-    const cleanup=()=>{if(project.snapshots.length)void unlink(manifest).catch(()=>{})}
+    const bridge=await projectLink(_event,file.projectId,order)
+    const cleanup=()=>{bridge.close();if(project.snapshots.length)void unlink(manifest).catch(()=>{})}
     try{
       await new Promise<void>((resolve,reject)=>{
         const child=spawn(exe,[source],{cwd:folder,detached:true,stdio:'ignore',windowsHide:true,
-          env:{...process.env,LINGXI_PROJECT_TOKEN:project.snapshots.length?token:''}})
+          env:{...process.env,LINGXI_LINK:bridge.env,LINGXI_PROJECT_TOKEN:project.snapshots.length?token:''}})
         child.once('error',reject)
         child.once('exit',cleanup)
         child.once('spawn',()=>{child.unref();resolve()})

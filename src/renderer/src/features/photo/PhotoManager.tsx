@@ -2,7 +2,7 @@
 // 2026-12-03 · 1.0.1 增加照片右键菜单的三个流程：打开 RAW（按设置直开 / 询问弹窗）、文件标注、修改场次。
 import { formatSessionTime } from '@/utils/displayFormat'
 import { useThumbnailRefresh } from '../files/useThumbnailRefresh'
-import { visibleSelection } from '@shared/workflow'
+import { retouchOrder, visibleSelection } from '@shared/workflow'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -459,6 +459,19 @@ export default function PhotoManager({
       return matchesQuickFilter(file, filters.quick, burstSizes)
     })
   }, [files, filters, burstSizes])
+
+  const queue=useMemo(()=>retouchOrder(filtered),[filtered])
+  const [launching,setLaunching]=useState(false)
+  async function retouch(){
+    if(!queue.length||launching)return
+    setLaunching(true)
+    try{
+      const result=await api.designEditor.launchStudio(queue[0],queue)
+      if(!result.ok)message.error(result.error||'无法启动修图')
+      else message.success('已启动灵析编辑器，共 '+queue.length+' 张')
+    }catch{message.error('启动失败，请检查编辑器安装')}
+    finally{setLaunching(false)}
+  }
 
   const checkedIds = useMemo(() => visibleSelection(filtered, allCheckedIds), [filtered, allCheckedIds])
 
@@ -1016,6 +1029,9 @@ export default function PhotoManager({
                 setReviewIds(checkedIds.size ? [...checkedIds] : filtered.map(file => file.id))
                 setClientOpen(true)
               }}>客户选片（{checkedIds.size || filtered.length} 张）</Button>
+              <Button loading={launching} disabled={!queue.length||loading||scanning}
+                title="按当前列表顺序逐张修图，仅包含已标记为选中、在线且支持编辑的图片"
+                onClick={()=>void retouch()}>开始修图（{queue.length} 张）</Button>
               <CategoryPlanButton key={projectId} projectId={projectId} onApplied={() => {
                 patchFilters({ categoryId: ALL_VALUE })
                 void loadData(true)

@@ -96,7 +96,7 @@ async function scanProject(id: string, automatic = false): Promise<IpcResult<Pro
 
 export const api = {
   designEditor: {
-    launchStudio: (id:string):Promise<IpcResult<void>> => invoke(CH.designEditorLaunchStudio,id),
+    launchStudio: (id:string,order?:string[]):Promise<IpcResult<void>> => invoke(CH.designEditorLaunchStudio,id,order),
     choose: (projectId?:string): Promise<IpcResult<{name:string; session:EditorSessionView; entry?:ProjectFile}|null>> => invoke(CH.designEditorChoose,projectId),
     image: (id:string,versionId:string): Promise<IpcResult<Uint8Array>> => invoke(CH.designVersionImage,id,versionId),
     open: (id:string,versionId?:string): Promise<IpcResult<EditorSessionView>> => invoke(CH.designEditorOpen,id,versionId),

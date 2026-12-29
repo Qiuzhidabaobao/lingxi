@@ -152,6 +152,13 @@ export function registerProjectsIpc(): void {
     }
   })
   // ---------------- 项目 ----------------
+  handleIpc(CH.projectVisited, (_event,id:string)=>{
+    const project=store.data.projects.find(p=>p.id===id)
+    if(!project)return fail('项目不存在')
+    project.lastOpenedAt=Date.now()
+    store.save('cache')
+    return ok(null)
+  })
   handleIpc(CH.projectList, async () => {
     try {
       const list = [...store.data.projects]

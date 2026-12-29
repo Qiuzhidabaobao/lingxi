@@ -373,6 +373,7 @@ export interface ExternalImportResult {
 
 // ---------------- 项目 ----------------
 export interface Project {
+  lastOpenedAt?: number
   id: string
   name: string
   rootPath: string // 源文件目录（绝对路径）
@@ -536,6 +537,8 @@ export interface PhotoProgress {
 
 /** 主进程主动推送的事件通道（渲染端用 window.api.on 订阅）。 */
 export const EVT = {
+  studioBoard:'studio:board',
+  studioUsage:'studio:usage',
   scanProgress: 'scan:progress',
   projectDirty: 'projects:dirty',
   photoProgress: 'photo:progress',
@@ -866,6 +869,7 @@ export interface CanvasAsset {
 }
 
 export interface CanvasNode {
+  studioLink?:string
   id: string
   kind: CanvasNodeKind
   x: number
@@ -923,6 +927,7 @@ export interface AppAboutInfo {
 export type BrandAssetKind = 'logo' | 'color' | 'font' | 'layout'
 
 export interface BrandAssetVersion {
+  studioData?: string
   version: number
   fileName?: string
   /** 相对品牌资产目录（正斜杠）。 */
@@ -942,6 +947,7 @@ export interface BrandAssetVersion {
 }
 
 export interface BrandAsset {
+  studioAlias?:string
   id: string
   kind: BrandAssetKind
   name: string
@@ -970,6 +976,7 @@ export interface BrandLogoCandidate {
 }
 
 export interface BrandReference {
+  studioFile?:string
   id: string
   projectId: string
   assetId: string
@@ -1363,6 +1370,7 @@ export interface IpcResult<T = unknown> {
 export const CH = {
   // 项目
   projectList: 'projects:list',
+  projectVisited: 'projects:visited',
   projectGet: 'projects:get',
   projectCreate: 'projects:create',
   projectUpdate: 'projects:update',

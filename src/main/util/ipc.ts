@@ -3,6 +3,19 @@ import { ipcMain, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import { CH } from '@shared/types'
 import { logPerf } from './logger'
 
+// Only internal project operations registered here can be reused by the local editor.
+const projectHandlers = new Map<string, (event:IpcMainInvokeEvent, args:any)=>any>()
+export async function projectOperation(event:IpcMainInvokeEvent, channel:string, args:unknown) {
+  const fn=projectHandlers.get(channel)
+  if (!fn || !owner || event.sender!==owner || owner.isDestroyed() || migration) throw Error('管理器不可用或正在迁移')
+  const task=Promise.resolve().then(()=>fn(event,args))
+  inFlight.add(task)
+  try {
+    const result=await task
+    if (!result?.ok) throw Error(result?.error||'操作失败')
+    return result.data
+  } finally {inFlight.delete(task)}
+}
 const inFlight = new Set<Promise<unknown>>()
 let owner: WebContents | undefined
 let trustedUrl: ((url: string) => boolean) | undefined
@@ -42,6 +55,9 @@ export function handleIpc<Args extends unknown[]>(
   channel: string,
   handler: (event: IpcMainInvokeEvent, ...args: Args) => unknown
 ): void {
+  if(new Set<string>([CH.projectScan, CH.fileCreateVersion, CH.fileSetLabels, CH.fileReveal,
+    CH.quotationSave, CH.canvasLoad, CH.canvasSave, CH.canvasImportDataUrl, CH.deliveryHistory,
+    CH.brandAssetDataUrl, CH.exportRun]).has(channel))projectHandlers.set(channel,handler as any)
   ipcMain.handle(channel, async (event, ...args: Args) => {
     const frame = event.senderFrame
     const mainFrame = event.sender.mainFrame

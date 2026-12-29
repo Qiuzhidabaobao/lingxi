@@ -1603,8 +1603,19 @@ export default function InfiniteCanvas({
     [blurEditing, captureSnapshot, selectionBounds]
   )
 
+  useEffect(()=>window.api.on('studio:board',(pid,raw,rawAsset)=>{
+    if(pid!==projectIdRef.current)return
+    const node=raw as CanvasNode, asset=rawAsset as CanvasAsset
+    setBoard(prev=>({...prev,assets:[...prev.assets.filter(a=>a.id!==asset.id),asset],
+      nodes:prev.nodes.some(n=>n.id===node.id)?prev.nodes.map(n=>n.id===node.id?{...n,assetId:asset.id}:n):[...prev.nodes,node]}))
+  }),[])
   const handleNodeDoubleClick = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>, node: CanvasNode): void => {
+      if(node.kind==='image'&&node.studioLink?.startsWith('studio/')){
+        event.stopPropagation()
+        void api.designEditor.launchStudio(node.studioLink.split('/')[1]).then(r=>{if(!r.ok)message.error(r.error)})
+        return
+      }
       if (node.kind === 'text') {
         event.stopPropagation()
         setSelectedIds(new Set([node.id]))
