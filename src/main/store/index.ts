@@ -55,7 +55,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   onboardingDone: false,
   autoCheckUpdates: true,
   photoQuotaIncluded: 30,
-  photoExtraPrice: 80
+  photoExtraPrice: 80,
+  mcpEnabled: false,
+  mcpPort: 38765
 }
 
 const EMPTY: DBShape = {

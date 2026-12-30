@@ -86,6 +86,38 @@ async function boot() {
   assert.deepEqual(listing, { ok: true, data: [] })
   assert.ok(ipc.size > 50)
   assert.equal(mainWindow.webContents.mainFrame.url.startsWith('file:'), true)
+  if (process.env.LINGXI_TEST_MCP === '1') {
+    const { once } = require('node:events')
+    const probe = require('node:net').createServer()
+    probe.listen(0, '127.0.0.1')
+    await once(probe, 'listening')
+    const mcpPort = probe.address().port
+    await new Promise(resolve => probe.close(resolve))
+    const setEnabled = mcpEnabled => preloadAPI.invoke('settings:save', { patch: { mcpEnabled, mcpPort } })
+    assert.equal((await preloadAPI.invoke('mcp:status')).data.running, false)
+    try {
+      assert.equal((await setEnabled(true)).ok, true)
+      const { data } = await preloadAPI.invoke('mcp:status')
+      assert.equal(data.running, true, data.error)
+      assert.equal(data.url, 'http://127.0.0.1:' + mcpPort + '/mcp')
+      const reply = await fetch(data.url, {
+        method: 'POST', signal: AbortSignal.timeout(8000),
+        headers: { Authorization: 'Bearer ' + data.token, 'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })
+      })
+      const body = await reply.text()
+      assert.equal(reply.status, 200, body)
+      const event = body.split(/\r?\n/).find(line => line.startsWith('data:'))
+      const { result } = JSON.parse(event ? event.slice(5) : body)
+      assert.equal(result.tools.length, 6)
+      assert.ok(result.tools.every(tool => tool.annotations.readOnlyHint))
+      console.log('Packaged MCP tools verified:', result.tools.map(t => t.name).join(', '))
+    } finally {
+      await setEnabled(false)
+      assert.equal((await preloadAPI.invoke('mcp:status')).data.running, false)
+    }
+  }
   console.log(`Isolated packaged entry loads, preload API and ${ipc.size} IPC handlers initialized`)
 }
 boot().then(

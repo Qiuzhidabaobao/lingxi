@@ -9,6 +9,7 @@ import { initStore, store } from './store'
 import { registerCommonIpc } from './common'
 import { registerAllFeatures } from './features'
 import { cancelUpdateQuit, launchPendingUpdate } from './update'
+import { stopMcpServer, syncMcpServer } from './mcp'
 import { registerWindowIpc } from './window'
 import { migrateLegacyDataDir, migrateLegacyPointer } from './config'
 import { runAutoCleanIfDue } from './settings'
@@ -249,6 +250,7 @@ if (gotSingleInstanceLock) {
     registerAllFeatures()
     registerScreenshotIpc()
     registerShortcutIpc()
+    void syncMcpServer()
     // 启动时按设置执行一次「长时间无操作项目的缩略图」自动清理（内部有 24h 节流）
     runAutoCleanIfDue()
     createWindow()
@@ -303,6 +305,7 @@ app.on('will-quit', (event) => {
       clearTimeout(forceExitTimer)
       store.flushSync()
       try {
+        await stopMcpServer()
         await launchPendingUpdate()
       } catch (err) {
         logError('静默更新启动失败', err)

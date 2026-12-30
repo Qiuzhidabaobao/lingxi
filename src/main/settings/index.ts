@@ -15,6 +15,7 @@ import { DEFAULT_SETTINGS, store } from '@/store'
 import { resolveIndustry } from '@shared/industry'
 import { normalizeCanvasShortcuts } from '@shared/canvasShortcuts'
 import { applyGlobalCanvasShortcuts } from '@/shortcuts'
+import { syncMcpServer } from '@/mcp'
 import { logInfo } from '@/util/logger'
 
 /** 自动清理的最小间隔：24 小时；启动与手动触发都受此节流，避免频繁全盘扫描。 */
@@ -42,6 +43,13 @@ function idleResult(): AutoCleanResult {
 function readSettings(): AppSettings {
   const stored: Partial<AppSettings> = store.data.settings ?? {}
   return { ...DEFAULT_SETTINGS, ...stored }
+}
+
+// 访问令牌只随专用 MCP 状态返回，不进入通用设置缓存。
+function publicSettings(): AppSettings {
+  const settings = readSettings()
+  delete settings.mcpToken
+  return settings
 }
 
 /** 天数取整并夹到 0~3650（0 = 关闭自动清理）。 */
@@ -250,7 +258,7 @@ export function registerSettingsIpc(): void {
   // 读取设置（缺字段时补默认值）
   handleIpc(CH.settingsGet, async (): Promise<IpcResult<AppSettings>> => {
     try {
-      return ok(readSettings())
+      return ok(publicSettings())
     } catch (e) {
       return fail(`读取设置失败：${errorMessage(e)}`)
     }
@@ -325,11 +333,24 @@ export function registerSettingsIpc(): void {
           }
           next.rawOpenApp = patch.rawOpenApp
         }
+        if (patch.mcpEnabled !== undefined) {
+          next.mcpEnabled = patch.mcpEnabled === true
+        }
+        if (patch.mcpPort !== undefined) {
+          const port = Number(patch.mcpPort)
+          if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+            return fail('MCP 端口必须是 1024~65535 之间的整数')
+          }
+          next.mcpPort = port
+        }
 
         store.data.settings = next
         store.save()
+        if (patch.mcpEnabled !== undefined || patch.mcpPort !== undefined) {
+          await syncMcpServer()
+        }
         // 回读一遍，保证返回的就是已落盘的最新设置
-        return ok(readSettings())
+        return ok(publicSettings())
       } catch (e) {
         return fail(`保存设置失败：${errorMessage(e)}`)
       }

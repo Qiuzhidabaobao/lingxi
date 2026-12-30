@@ -46,7 +46,7 @@ import {
   APP_REPO_URL,
   APP_USAGE_STEPS
 } from '@shared/about'
-import type { AppAboutInfo, AppSettings, CacheStats, StorageInfo } from '@shared/types'
+import type { AppAboutInfo, AppSettings, CacheStats, McpStatus, StorageInfo } from '@shared/types'
 import { INDUSTRY_PROFILES, resolveIndustry, type Industry } from '@shared/industry'
 import { checkForUpdatesManually } from '@/features/update/UpdateChecker'
 import ShortcutSettings from './ShortcutSettings'
@@ -141,6 +141,11 @@ export default function SettingsDrawer({
   // 「通用」页签：默认方向 / 启动检查更新
   const [savingGeneral, setSavingGeneral] = useState(false)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
+  // MCP 本机服务状态
+  const [mcp, setMcp] = useState<McpStatus | null>(null)
+  const [mcpPort, setMcpPort] = useState<number | null>(null)
+  const [savingMcpPort, setSavingMcpPort] = useState(false)
+  const [rotatingMcpToken, setRotatingMcpToken] = useState(false)
   // 「关于」页运行时信息
   const [about, setAbout] = useState<AppAboutInfo | null>(null)
   const [aboutLoading, setAboutLoading] = useState(false)
@@ -212,12 +217,23 @@ export default function SettingsDrawer({
       if (res.ok && res.data) {
         setSettings(res.data)
         setAutoDays(res.data.thumbAutoCleanDays)
+        setMcpPort(res.data.mcpPort ?? 38765)
       } else {
         message.error(res.error || '读取设置失败')
       }
     } catch (err) {
       if (!aliveRef.current) return
       message.error(err instanceof Error ? err.message : '读取设置失败')
+    }
+  }, [])
+
+  const loadMcp = useCallback(async (): Promise<void> => {
+    try {
+      const res = await api.mcp.status()
+      if (!aliveRef.current) return
+      if (res.ok && res.data) setMcp(res.data)
+    } catch {
+      // 状态轮询失败不打扰用户，设置保存本身会给出错误
     }
   }, [])
 
@@ -258,7 +274,8 @@ export default function SettingsDrawer({
     if (!open) return
     void loadCacheStats()
     void loadSettings()
-  }, [open, activeTab, loadCacheStats, loadSettings])
+    void loadMcp()
+  }, [open, activeTab, loadCacheStats, loadSettings, loadMcp])
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>): void => {
     const file = event.target.files?.[0]
@@ -396,12 +413,50 @@ export default function SettingsDrawer({
       }
       setSettings(res.data)
       onSettingsSaved?.()
+      if (patch.mcpEnabled !== undefined || patch.mcpPort !== undefined) {
+        await loadMcp()
+      }
       message.success('已保存')
     } catch (err) {
       if (!aliveRef.current) return
       message.error(err instanceof Error ? err.message : '保存设置失败')
     } finally {
       if (aliveRef.current) setSavingGeneral(false)
+    }
+  }
+
+  const handleSaveMcpPort = async (): Promise<void> => {
+    const port = Number(mcpPort)
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      message.error('MCP 端口必须是 1024~65535 之间的整数')
+      setMcpPort(settings?.mcpPort ?? 38765)
+      return
+    }
+    if (port === (settings?.mcpPort ?? 38765)) return
+    setSavingMcpPort(true)
+    try {
+      await saveGeneral({ mcpPort: port })
+    } finally {
+      if (aliveRef.current) setSavingMcpPort(false)
+    }
+  }
+
+  const handleRotateMcpToken = async (): Promise<void> => {
+    setRotatingMcpToken(true)
+    try {
+      const res = await api.mcp.rotateToken()
+      if (!aliveRef.current) return
+      if (!res.ok || !res.data) {
+        message.error(res.error || '重置 MCP 令牌失败')
+        return
+      }
+      setMcp(res.data)
+      message.success('MCP 令牌已更新，旧令牌立即失效')
+    } catch (err) {
+      if (!aliveRef.current) return
+      message.error(err instanceof Error ? err.message : '重置 MCP 令牌失败')
+    } finally {
+      if (aliveRef.current) setRotatingMcpToken(false)
     }
   }
 
@@ -706,11 +761,91 @@ export default function SettingsDrawer({
             <Typography.Text>启动时自动检查 GitHub 新版本</Typography.Text>
           </Space>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            只检查版本号并提示，不会自动下载或安装；检查失败不影响正常使用。
+            发现新版本后会在后台下载安装包，下载完成后再询问是否更新；检查失败不影响正常使用。
           </Typography.Text>
           <Button loading={checkingUpdate} onClick={() => void handleCheckUpdate()}>
             立即检查更新
           </Button>
+        </Space>
+      </Card>
+
+      <Card size="small" title="MCP 连接（本机只读）">
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          <Space>
+            <Switch
+              checked={settings?.mcpEnabled === true}
+              disabled={savingGeneral}
+              onChange={(checked) => void saveGeneral({ mcpEnabled: checked })}
+            />
+            <Typography.Text>启用本机 MCP 服务</Typography.Text>
+            {mcp?.running ? (
+              <Tag color="green">运行中</Tag>
+            ) : settings?.mcpEnabled ? (
+              <Tag color="orange">未启动</Tag>
+            ) : (
+              <Tag>已关闭</Tag>
+            )}
+          </Space>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            仅监听本机 127.0.0.1。持有令牌的客户端可查询项目、文件路径、版本、报价和客户对账信息。请只向可信客户端提供令牌。
+          </Typography.Text>
+          {mcp?.error && <Alert type="error" showIcon message={mcp.error} />}
+          <Space>
+            <Typography.Text>端口</Typography.Text>
+            <InputNumber
+              min={1024}
+              max={65535}
+              precision={0}
+              value={mcpPort ?? undefined}
+              disabled={savingGeneral || savingMcpPort}
+              onChange={(value) => setMcpPort(typeof value === 'number' ? value : null)}
+              style={{ width: 130 }}
+            />
+            <Button
+              loading={savingMcpPort}
+              disabled={savingGeneral || savingMcpPort}
+              onClick={() => void handleSaveMcpPort()}
+            >
+              保存端口
+            </Button>
+          </Space>
+          {mcp?.token && (
+            <div>
+              <Typography.Text strong>访问令牌</Typography.Text>
+              <div style={{ marginTop: 6 }}>
+                <Typography.Paragraph
+                  code
+                  copyable={{ text: mcp.token, tooltips: ['复制访问令牌', '已复制'] }}
+                  style={{ marginBottom: 0, wordBreak: 'break-all', fontSize: 12 }}
+                >
+                  ••••••••••••••••
+                </Typography.Paragraph>
+              </div>
+              <Button
+                style={{ marginTop: 8 }}
+                loading={rotatingMcpToken}
+                onClick={() => void handleRotateMcpToken()}
+              >
+                重新生成令牌
+              </Button>
+              <Typography.Text type="secondary" style={{ display: 'block', marginTop: 4, fontSize: 12 }}>
+                重置后旧令牌立即失效，需要更新 MCP 客户端配置。
+              </Typography.Text>
+            </div>
+          )}
+          {mcp?.running && mcp.token && (
+            <div>
+              <Typography.Text strong>MCP 地址</Typography.Text>
+              <div style={{ marginTop: 6 }}>
+                <Typography.Text code copyable style={{ wordBreak: 'break-all' }}>
+                  {mcp.url}
+                </Typography.Text>
+              </div>
+              <Typography.Text type="secondary" style={{ display: 'block', marginTop: 4, fontSize: 12 }}>
+                客户端使用 Streamable HTTP，并在请求头中携带 Authorization: Bearer &lt;令牌&gt;。
+              </Typography.Text>
+            </div>
+          )}
         </Space>
       </Card>
     </Space>

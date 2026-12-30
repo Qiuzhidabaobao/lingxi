@@ -68,7 +68,8 @@ import {
   type PickRoundRecord,
   type PhotoStats,
   type UpdateInfo,
-  type UpdateDownloadResult
+  type UpdateDownloadResult,
+  type McpStatus
 } from '@shared/types'
 import type { Industry } from '@shared/industry'
 
@@ -556,6 +557,10 @@ export const api = {
     install: (): Promise<IpcResult<null>> => invoke(CH.updateInstall),
     open: (url?: string): Promise<IpcResult<null>> => invoke(CH.updateOpen, { url }),
     skip: (version: string): Promise<IpcResult<null>> => invoke(CH.updateSkip, { version })
+  },
+  mcp: {
+    status: (): Promise<IpcResult<McpStatus>> => invoke(CH.mcpStatus),
+    rotateToken: (): Promise<IpcResult<McpStatus>> => invoke(CH.mcpRotateToken)
   },
   cache: {
     stats: (): Promise<IpcResult<CacheStats>> => invoke(CH.cacheStats),

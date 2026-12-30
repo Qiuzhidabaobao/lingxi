@@ -437,6 +437,22 @@ export interface AppSettings {
   photoExtraPrice?: number
   /** 打开 RAW 时使用的软件：ask = 每次询问，default = 系统默认程序。 */
   rawOpenApp?: 'ask' | 'photoshop' | 'lightroom' | 'default'
+  /** 是否启用本机 MCP 只读服务；缺省关闭。 */
+  mcpEnabled?: boolean
+  /** 本机 MCP 服务端口；缺省 38765，仅监听 127.0.0.1。 */
+  mcpPort?: number
+  /** 本机 MCP 访问令牌；仅由主进程生成和重置。 */
+  mcpToken?: string
+}
+
+/** 本机 MCP 服务状态（仅主窗口可读取；token 不写日志）。 */
+export interface McpStatus {
+  enabled: boolean
+  running: boolean
+  url: string
+  port: number
+  token?: string
+  error?: string
 }
 
 /** 缓存占用统计（字节）。 */
@@ -1555,6 +1571,9 @@ export const CH = {
   updateSkip: 'update:skip',
   /** 下载当前版本对应的安装包到临时目录。 */
   updateDownload: 'update:download',
+  // 本机 MCP 只读查询
+  mcpStatus: 'mcp:status',
+  mcpRotateToken: 'mcp:rotateToken',
   /** 启动已下载的安装包并退出软件。 */
   updateInstall: 'update:install',
   // 窗口
