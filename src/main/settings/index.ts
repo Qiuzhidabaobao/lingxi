@@ -135,7 +135,7 @@ function groupThumbNames(dir: string): Map<string, string[]> {
     return grouped
   }
   for (const name of names) {
-    if (!name.toLowerCase().endsWith(THUMB_EXT)) continue
+    if (!name.toLowerCase().endsWith(THUMB_EXT) && !/@(?:raw\.jpg|(?:raw|thumb|\d+)\.sig)$/i.test(name)) continue
     const at = name.indexOf('@')
     const fileId = at >= 0 ? name.slice(0, at) : name.slice(0, name.length - THUMB_EXT.length)
     if (!fileId) continue

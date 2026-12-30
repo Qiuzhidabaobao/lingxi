@@ -88,7 +88,6 @@ export default function DesktopEditor({ projectId, project, file, exit }: {
     minimize={()=>void api.artboard.window('minimize')}
     maximize={()=>void api.artboard.window('maximize')}
     save={async(name,format,blob)=>{
-      if(blob.size>180*1024*1024)throw new Error('文件超过 180 MB，请减少图片素材')
       const result=await api.artboard.save(name,format,new Uint8Array(await blob.arrayBuffer()))
       if(!result.ok)throw new Error(result.error||'保存失败')
       return !!result.data

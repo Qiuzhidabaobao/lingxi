@@ -1,3 +1,4 @@
+import { availableBytes } from './localFiles'
 import { createWriteStream } from 'node:fs'
 import { link, lstat, mkdtemp, open, rename, rm } from 'node:fs/promises'
 import { dirname, extname, join, resolve } from 'node:path'
@@ -55,7 +56,7 @@ async function readArchive(path: string, options?: NativeDesignArchiveOptions): 
   const reads = new Set<Readable>()
   try {
     const stats = await file.stat()
-    if (!stats.isFile() || stats.size > MAX_DOCUMENT_BYTES + 4 * MAX_MANIFEST_BYTES) {
+    if (!stats.isFile() || stats.size > MAX_DOCUMENT_BYTES) {
       throw new Error('设计文档不是普通文件或超过大小上限')
     }
     const { files } = await Open.custom({
@@ -83,17 +84,17 @@ async function readArchive(path: string, options?: NativeDesignArchiveOptions): 
     }
     const manifestEntry = entries.get(MANIFEST_ENTRY)
     if (!manifestEntry) throw new Error('缺少灵析设计文档清单')
-    const manifest = parseManifest(JSON.parse((await readZipEntry(manifestEntry, MAX_MANIFEST_BYTES)).toString('utf8')))
+    const manifest = parseManifest(JSON.parse((await readZipEntry(manifestEntry, Math.min(MAX_MANIFEST_BYTES, availableBytes()))).toString('utf8')))
     checkExtension(path, { manifest })
     const historyEntry = entries.get(HISTORY_ENTRY)
     const history = historyEntry
-      ? parseDesignHistory(JSON.parse((await readZipEntry(historyEntry, MAX_MANIFEST_BYTES)).toString('utf8')), manifest)
+      ? parseDesignHistory(JSON.parse((await readZipEntry(historyEntry, Math.min(MAX_MANIFEST_BYTES, availableBytes()))).toString('utf8')), manifest)
       : updateDesignArchive({ manifest, blobs: new Map() }).history
     const blobs = new Map<string, Buffer>()
     for (const [sha256, size] of historyBlobSizes(history)) {
       const entry = entries.get(blobEntry(sha256))
       if (!entry || entry.uncompressedSize !== size) throw new Error('缺少有效分块')
-      blobs.set(sha256, await readZipEntry(entry, size))
+      blobs.set(sha256, await readZipEntry(entry, Math.min(size, availableBytes())))
     }
     if (entries.size !== blobs.size + (historyEntry ? 2 : 1)) {
       throw new Error('设计文档包含未声明的 ZIP 条目')

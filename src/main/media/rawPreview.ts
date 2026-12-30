@@ -2,7 +2,7 @@
 // 单独取预览时仍只读前 96 MiB 和后 16 MiB，不为导出额外计算摘要。
 import { createHash } from 'crypto'
 import { open, type FileHandle } from 'fs/promises'
-import { JPEG_MAX_SCAN, parseExifHeader, TIFF_MAX_BYTES } from './metadata'
+import { indexedJpeg, usableJpeg, JPEG_MAX_SCAN, parseExifHeader, TIFF_MAX_BYTES } from './metadata'
 import type { ExifData } from '@shared/types'
 
 const PREFIX_LIMIT = 96 * 1024 * 1024
@@ -89,6 +89,13 @@ export async function inspectPhotoSource(
       const { bytesRead } = await handle.read(chunk, overlap, count, pos)
       if (!bytesRead) throw new Error('分析时源文件发生变化')
       const data = chunk.subarray(overlap, overlap + bytesRead)
+      if (!pos && scanner && !hash && !header) {
+        const candidate = indexedJpeg(data, size)
+        if (candidate) {
+          const preview = await readPreview(handle, candidate)
+          if (preview && usableJpeg(preview)) return { preview, exif: null }
+        }
+      }
       hash?.update(data)
       if (header && pos < header.length) data.copy(header, pos)
       if (scanner && !gap) {

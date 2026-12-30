@@ -11,7 +11,7 @@ import { delimiter, extname, join } from 'path'
 import { shell } from 'electron'
 import { handleIpc } from '@/util/ipc'
 import { store } from '@/store'
-import { fileTypeOf } from '@shared/fileTypes'
+import { fileTypeOf, RAW_EXTENSIONS } from '@shared/fileTypes'
 import { CH } from '@shared/types'
 import type { IpcResult, ProjectFile, RawOpenResult } from '@shared/types'
 import { isProjectRegularFile, resolveProjectFile } from '@/util/security'
@@ -23,20 +23,6 @@ type RawOpenApp = 'ask' | 'photoshop' | 'lightroom' | 'default'
 type RawOpenedWith = 'photoshop' | 'lightroom' | 'default'
 
 /** 允许作为配对 RAW 的扩展名，与共享文件类型表的 raw 组保持一致。 */
-const RAW_EXTENSIONS = [
-  '.cr2',
-  '.cr3',
-  '.nef',
-  '.arw',
-  '.dng',
-  '.raf',
-  '.rw2',
-  '.orf',
-  '.srw',
-  '.pef',
-  '.x3f',
-  '.raw'
-] as const
 const RAW_EXTENSION_SET = new Set<string>(RAW_EXTENSIONS)
 
 /** 找不到配对的 RAW 时的统一提示。 */

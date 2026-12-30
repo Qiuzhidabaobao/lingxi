@@ -20,15 +20,15 @@ export function createClassifier(projectId: string, mode: CategoryMode, categori
     if (category.parentId === null) roots.set(category.name, category)
   }
 
-  return (file: ProjectFile): Category[] | null => {
+  return (file: ProjectFile, importCategory?: string): Category[] | null => {
     // 旧数据没有标记时，含有自定义分类就按手动处理。显式 false 区分自动命中的同名分类。
     if (file.categoryManual || (file.categoryManual === undefined && file.categoryIds.some(id => custom.has(id)))) {
       return null
     }
-    if (mode === 'manual') return null
+    if (!importCategory && mode === 'manual') return null
     const slash = file.relativePath.indexOf('/')
     const folder = slash > 0 ? file.relativePath.slice(0, slash) : ''
-    const name = mode === 'type' || (mode === 'mixed' && !folder) ? fileTypeOf(file.ext).label : folder
+    const name = importCategory ?? (mode === 'type' || (mode === 'mixed' && !folder) ? fileTypeOf(file.ext).label : folder)
     if (!name) return []
     let target = roots.get(name)
     if (!target) {
@@ -76,6 +76,7 @@ export function planCategories(
     }
     if (apply) {
       if (changed) file.categoryIds = ids
+      delete file.importCategory
       file.categoryManual = false
     }
   }

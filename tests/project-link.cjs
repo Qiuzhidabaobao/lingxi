@@ -8,7 +8,7 @@ const stub=require('./electron-stub.cjs')
 stub.nativeImage.createFromDataURL=()=>({isEmpty:()=>false})
 const project=path.resolve(__dirname,'..'),alias={'@':path.join(project,'src/main'),'@shared':path.join(project,'src/shared'),electron:path.join(__dirname,'electron-stub.cjs'),'@/media/process':path.join(__dirname,'media-inline.ts')}
 const {outputFiles}=buildSync({
-  stdin:{contents:['designDocuments/projectLink','../shared/workflow','store','util/ipc','files','quotation','projects','canvas','brand','export','properties'].map(name=>"export * from './src/main/"+name+"'").join(';'),resolveDir:project,loader:'ts'},
+  stdin:{contents:['designDocuments/projectLink','pick/repository','../shared/workflow','store','util/ipc','files','quotation','projects','canvas','brand','export','properties'].map(name=>"export * from './src/main/"+name+"'").join(';'),resolveDir:project,loader:'ts'},
   alias,external:[alias.electron],packages:'external',bundle:true,write:false,platform:'node',format:'cjs'
 })
 const mod={}
@@ -65,6 +65,19 @@ test('项目管道隔离、素材、选片、品牌新旧引用、画布回传�
  assert.ok(fs.existsSync(await call('canvasFile',{id:cat.canvas[0].id})))
  const quote=await call('quote',{name:'test',size:'12x8',src:img})
  assert.equal(quote.rows[0].links.length,1)
+ const args={file:id,path:file,name:'board',size:'12x8',board:0,src:img,quoteId:quote.id,updated:quote.updatedAt}
+ const added=await call('quote',args)
+ assert.equal(added.rows.length,2)
+ assert.equal(added.rows[1].artwork.source,id)
+ assert.notEqual(added.rows[1].fileId,id)
+ await assert.rejects(call('quote',args),/报价/)
+ const review=require('node:crypto').randomUUID()
+ await call('review',{file:id,path:file,name:'board',board:0,id:review,price:4})
+ const reply={file:id,path:file,feedback:{id:review,state:'返修',note:'A',x:.35,y:.2}}
+ await assert.rejects(call('feedback',{...reply,feedback:{...reply.feedback,x:3}}))
+ await call('feedback',reply)
+ await assert.rejects(call('feedback',reply))
+ assert.equal((await call('list',{path:file})).reviews[0].note,'A')
  await call('version',{file:id})
  await call('final',{file:id})
  await assert.rejects(call('path',{file:id,batch:true}),/跳过/)
@@ -82,9 +95,23 @@ test('项目管道隔离、素材、选片、品牌新旧引用、画布回传�
  assert.deepEqual(order,[id,second])
  assert.deepEqual((await call('queue',{path:file})).map(f=>f.id),order)
  assert.deepEqual(await call('queue',{path:path.join(src,g.relativePath)}),[])
+ const photo={id:'synthetic',industry:'photo',rootPath:src}
+ const files=['seq.jpg','seq.DNG','other.ori'].map((name,i)=>({...f,id:'test'+i,projectId:photo.id,relativePath:name,ext:path.extname(name)}))
+ m.store.data.projects.push(photo)
+ m.store.data.files.push(...files)
+ assert.deepEqual(m.resolveRetouchOrder(photo.id,['test2','test0']),['test2','test1'])
+ assert.throws(()=>m.resolveRetouchOrder(photo.id,['test0','test0']))
+ assert.throws(()=>m.resolveRetouchOrder(photo.id,['test0',id]))
+ files[1].offline=true
+ assert.deepEqual(m.resolveRetouchOrder(photo.id,['test0']),['test0'])
+ files[1].offline=false
+ photo.industry='brand'
+ assert.deepEqual(m.resolveRetouchOrder(photo.id,['test0','test1']),['test0','test1'])
+ m.store.data.projects.pop()
+ m.store.data.files.splice(-3)
  if(process.env.LINGXI_QA_HUB==='1'&&process.env.LINGXI_QA_PATH){
    const qa=process.env.LINGXI_QA_PATH
-   assert.match(path.basename(qa),/^qa-131-\d+$/)
+   assert.match(path.basename(qa),/^qa-(?:131|150)-\d+$/)
    for(const resume of ['', '1'])await new Promise((ok,no)=>{
      const child=require('node:child_process').spawn(path.join(qa,'LingxiStudio.exe'),[file],{
        cwd:qa,windowsHide:true,env:{...process.env,LINGXI_LINK:link.env,LINGXI_QA_RESUME:resume}})
@@ -97,6 +124,7 @@ test('项目管道隔离、素材、选片、品牌新旧引用、画布回传�
    assert.equal(result.files.filter(f=>f.name.endsWith('.png.lxpx')).length,2)
    assert.equal(result.files.filter(f=>f.name.endsWith('.lxvt')).length,1)
    assert.equal(result.linkedBoards.length,3)
+   assert.ok(result.files.filter(f=>f.name.includes('.lxpx.')&&f.name.endsWith('.png')).length>=2)
    const brand=result.brands.find(a=>a.title==='T1')
    assert.ok(brand.refs.some(r=>r.studioFile===result.current&&r.assetVersion===2))
    assert.ok(!brand.refs.some(r=>r.studioFile===result.current&&r.assetVersion===1))

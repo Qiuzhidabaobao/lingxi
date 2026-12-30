@@ -3,6 +3,7 @@ import { useMemo } from 'react'
 import { Button, Card, Input, Segmented, Select, Space, Typography } from 'antd'
 import { ClearOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons'
 import type { Category, PhotoSession, PickStatus, ProjectFile } from '@shared/types'
+import { ImportButton } from '../files/ImportButton'
 import { cameraLabelOf } from './PhotoGrid'
 
 const { Text } = Typography
@@ -261,6 +262,7 @@ export default function PhotoFilterBar({
           <Button icon={<ClearOutlined />} disabled={!dirty} onClick={onReset}>
             清除筛选
           </Button>
+          <ImportButton />
           <Button icon={<ReloadOutlined />} loading={loading} onClick={onRefresh}>
             扫描文件变化
           </Button>

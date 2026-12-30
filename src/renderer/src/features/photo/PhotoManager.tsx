@@ -2,9 +2,9 @@
 // 2026-12-03 · 1.0.1 增加照片右键菜单的三个流程：打开 RAW（按设置直开 / 询问弹窗）、文件标注、修改场次。
 import { formatSessionTime } from '@/utils/displayFormat'
 import { useThumbnailRefresh } from '../files/useThumbnailRefresh'
-import { retouchOrder, visibleSelection } from '@shared/workflow'
+import { RetouchButton } from '@/features/picker/RetouchButton'
+import { visibleSelection } from '@shared/workflow'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import {
   Alert,
   Button,
@@ -35,7 +35,7 @@ import type {
   RawOpenResult
 } from '@shared/types'
 import CategoryPlanButton from '@/features/categories/CategoryPlanButton'
-import PickerStage from '@/features/picker/PickerStage'
+import PickerStage, { FullscreenPicker } from '@/features/picker/PickerStage'
 import SessionManager from '@/features/sessions/SessionManager'
 import PhotoFilterBar, {
   ALL_VALUE,
@@ -417,16 +417,6 @@ export default function PhotoManager({
     }
   }), [projectId, loadData, requestThumb])
 
-  // 全屏选片期间锁住背景滚动；PickerStage 自己处理 Esc / 全屏预览，这里不注册任何键盘监听。
-  useEffect(() => {
-    if (!pickerFileId) return
-    const previous = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    return () => {
-      document.body.style.overflow = previous
-    }
-  }, [pickerFileId])
-
   const files = useMemo<ProjectFile[]>(() => data?.files ?? [], [data])
   const sessions = useMemo(() => data?.sessions ?? [], [data])
 
@@ -440,9 +430,21 @@ export default function PhotoManager({
   // 连拍 / 相似组：只在 files 变化时算一次。
   const burstSizes = useMemo(() => buildBurstGroups(files), [files])
 
+  useEffect(()=>{
+    let timer:ReturnType<typeof setTimeout>|undefined
+    const off=window.api.on(EVT.projectDirty,id=>{
+      if(id!==projectId)return
+      clearTimeout(timer)
+      timer=setTimeout(()=>void loadData(true),380)
+    })
+    return ()=>{clearTimeout(timer);off()}
+  },[projectId,loadData])
+  const [stage,stageTo]=useState('全部进度')
+  const [finished,showFinished]=useState(true)
   const filtered = useMemo(() => {
     const keyword = filters.search.trim().toLowerCase()
     return files.filter((file) => {
+      if(stage!=='全部进度'&&(file.finishStage||'未修图')!==stage)return false
       if (filters.categoryId !== ALL_VALUE && !file.categoryIds.includes(filters.categoryId) &&
           !file.companionCategoryIds?.includes(filters.categoryId)) return false
       if (filters.sessionId !== ALL_VALUE && file.sessionId !== filters.sessionId) return false
@@ -458,20 +460,7 @@ export default function PhotoManager({
       }
       return matchesQuickFilter(file, filters.quick, burstSizes)
     })
-  }, [files, filters, burstSizes])
-
-  const queue=useMemo(()=>retouchOrder(filtered),[filtered])
-  const [launching,setLaunching]=useState(false)
-  async function retouch(){
-    if(!queue.length||launching)return
-    setLaunching(true)
-    try{
-      const result=await api.designEditor.launchStudio(queue[0],queue)
-      if(!result.ok)message.error(result.error||'无法启动修图')
-      else message.success('已启动灵析编辑器，共 '+queue.length+' 张')
-    }catch{message.error('启动失败，请检查编辑器安装')}
-    finally{setLaunching(false)}
-  }
+  }, [files, filters, burstSizes,stage])
 
   const checkedIds = useMemo(() => visibleSelection(filtered, allCheckedIds), [filtered, allCheckedIds])
 
@@ -1003,7 +992,7 @@ export default function PhotoManager({
 
   const emptyDescription =
     files.length === 0
-      ? '当前项目还没有照片，请把原片放入「原片」目录后重新扫描项目'
+      ? '当前项目还没有照片，点击「导入」或直接拖入照片和文件夹'
       : '没有符合筛选条件的照片'
 
   return (
@@ -1029,9 +1018,12 @@ export default function PhotoManager({
                 setReviewIds(checkedIds.size ? [...checkedIds] : filtered.map(file => file.id))
                 setClientOpen(true)
               }}>客户选片（{checkedIds.size || filtered.length} 张）</Button>
-              <Button loading={launching} disabled={!queue.length||loading||scanning}
-                title="按当前列表顺序逐张修图，仅包含已标记为选中、在线且支持编辑的图片"
-                onClick={()=>void retouch()}>开始修图（{queue.length} 张）</Button>
+              <Select aria-label="精修进度" value={stage} onChange={stageTo} style={{width:142}}
+                options={['全部进度','未修图','已存工程','已出片','需复核','返修','已交付'].map(value=>({value,label:value+' · '+(value==='全部进度'?files:files.filter(f=>(f.finishStage||'未修图')===value)).length}))}/>
+              <Segmented aria-label="网格预览版本" value={finished?'精修':'原片'} options={['原片','精修']} onChange={v=>showFinished(v==='精修')}/>
+              {activeFile?.retouch&&<Select aria-label="修改当前照片精修进度" title={activeFile.name} value={activeFile.finishStage} options={['返修','已交付','恢复'].map(value=>({value,label:value,disabled:value==='已交付'&&!activeFile.finishId}))}
+                onChange={async v=>{const r=await api.picker.retouchStage(projectId,activeFile.retouch!.source,v);if(!r.ok)message.error(r.error);else void loadData(true)}}/>}
+              <RetouchButton rows={filtered} disabled={loading || scanning} />
               <CategoryPlanButton key={projectId} projectId={projectId} onApplied={() => {
                 patchFilters({ categoryId: ALL_VALUE })
                 void loadData(true)
@@ -1090,7 +1082,7 @@ export default function PhotoManager({
               <Skeleton active paragraph={{ rows: 10 }} />
             </Card>
           ) : (
-            <PhotoGrid
+            <PhotoGrid finished={finished}
               files={filtered}
               filterKey={filterKey}
               emptyDescription={emptyDescription}
@@ -1276,28 +1268,15 @@ export default function PhotoManager({
         )}
       </Modal>
 
-      {pickerFileId && createPortal((
-        <div
-          data-photo-picker-overlay
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 1500,
-            background: '#ffffff',
-            overflow: 'auto',
-            padding: 16
-          }}
-        >
-          <PickerStage
-            projectId={projectId}
-            initialFileId={pickerFileId}
-            scopeIds={reviewIds}
-            initialCompareIds={initialCompare}
-            initialFullscreen
-            onExit={closePicker}
-          />
-        </div>
-      ), document.body)}
+      {pickerFileId && (
+        <FullscreenPicker
+          projectId={projectId}
+          initialFileId={pickerFileId}
+          scopeIds={reviewIds}
+          initialCompareIds={initialCompare}
+          onExit={closePicker}
+        />
+      )}
     </div>
   )
 }

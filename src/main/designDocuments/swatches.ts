@@ -24,8 +24,6 @@ interface SwatchGroup {
   records: SwatchRecord[]
 }
 
-const MAX_SWATCH_BYTES = 8 * 1024 * 1024
-const MAX_RECORDS = 20_000
 
 class Reader {
   private offset = 0
@@ -60,7 +58,6 @@ function parseAse(reader: Reader, name: string): SwatchGroup[] {
     throw new Error('不支持的 ASE 色板版本')
   }
   const count = reader.u32()
-  if (count > MAX_RECORDS) throw new Error('ASE 色板条目过多')
   const root: SwatchGroup = { name, records: [] }
   const groups = [root]
   const stack = [root]
@@ -148,7 +145,6 @@ function acoColor(record: Buffer): ProcessColor | undefined {
 function acoSection(reader: Reader, version: number): SwatchRecord[] {
   if (version !== 1 && version !== 2) throw new Error('不支持的 ACO 色板版本')
   const count = reader.u16()
-  if (count > MAX_RECORDS) throw new Error('ACO 色板条目过多')
   const records: SwatchRecord[] = []
   for (let index = 0; index < count; index++) {
     const bytes = reader.take(10)
@@ -171,7 +167,6 @@ function parseAco(reader: Reader, name: string): SwatchGroup[] {
 
 export function parseDesignSwatches(input: Uint8Array, options: SwatchImportOptions) {
   if (options.format !== 'ase' && options.format !== 'aco') throw new Error('不支持的色板格式')
-  if (input.byteLength > MAX_SWATCH_BYTES) throw new Error('色板文件超过大小上限')
   const reader = new Reader(Buffer.from(input.buffer, input.byteOffset, input.byteLength))
   const groups = options.format === 'ase' ? parseAse(reader, options.name) : parseAco(reader, options.name)
   const palettes: ColorPalette[] = []

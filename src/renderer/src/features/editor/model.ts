@@ -149,12 +149,12 @@ export function serialize(file:ArtFile|Sheet): string {
 }
 
 export const validSize = (w: number, h: number) => Number.isInteger(w) && Number.isInteger(h)
-  && w >= 1 && h >= 1 && w <= 16384 && h <= 16384 && w*h <= 50000000
+  && w >= 1 && h >= 1 && Number.isSafeInteger(w*h*16)
 
 export function parseSheet(content: string): ArtFile {
   const raw = JSON.parse(content)
   const validColor = (color: string) => typeof color === 'string' && /^(none|#[\da-f]{6})$/i.test(color)
-  const validNumber = (n: number) => Number.isFinite(n) && Math.abs(n) <= 100000
+  const validNumber = (n: number) => Number.isFinite(n)
   const bad = new Error('文件损坏或版本不支持，请打开灵析画板 .lxart')
   if(raw?.format!=='lingxi.art'||!Array.isArray(raw.assets))throw bad
   const boards=raw.version===1?[raw]:raw.version===2?raw.boards:null
@@ -171,7 +171,7 @@ export function parseSheet(content: string): ArtFile {
   return {active,library,boards:boards.map(board=>{
     if(board?.origin!=null&&(!Number.isFinite(board.origin.x)||!Number.isFinite(board.origin.y)||Math.max(Math.abs(board.origin.x),Math.abs(board.origin.y))>1e8))throw bad
     if (!board || !validSize(board.w,board.h) || typeof board.name !== 'string' || !validColor(board.bg)
-        || !Array.isArray(board.layers) || board.layers.length > 2500) throw bad
+        || !Array.isArray(board.layers)) throw bad
     return parseBoard(board,raw.assets)
   })}
 
@@ -201,11 +201,11 @@ export function loadImage(src: string): Promise<HTMLImageElement> {
 }
 
 export async function fileData(blob: Blob): Promise<string> {
-  if (blob.size > 80 * 1024 * 1024 || !imageAccept.split(',').includes(blob.type)) throw new Error('请使用 80 MB 以内的 JPG、PNG、WebP、BMP 或 AVIF 图片')
+  if (!blob.size || !imageAccept.split(',').includes(blob.type)) throw new Error('请使用有效的 JPG、PNG、WebP、BMP 或 AVIF 图片')
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result))
-    reader.onerror = () => reject(new Error('图片读取失败'))
+    reader.onerror = () => reject(new Error('图片读取失败，请检查文件完整性和可用内存'))
     reader.readAsDataURL(blob)
   })
 }

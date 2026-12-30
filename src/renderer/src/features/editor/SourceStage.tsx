@@ -289,7 +289,7 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
     const shift=moving?.ids.includes(i.id)
     const offset=delta(assigned.get(i.id)??-1)
     const placement=pending&&i===selected&&i.type==='pixels'?compose(pending,i.placement??identity):undefined
-    return <SourceArtwork placement={placement} key={i.id} item={i} paths={i===selected?paths:curves(i)} raster={raster}
+    return <SourceArtwork placement={placement} key={i.id} item={i.type==='path'&&i.image&&doc.format==='lingxi.vector'?{...i,image:doc.images?.[i.image]}:i} paths={i===selected?paths:curves(i)} raster={raster}
       session={view.sessionId} fail={fail} dx={offset?.x??(shift?dx:0)} dy={offset?.y??(shift?dy:0)}>
       {draw(i.id)}
     </SourceArtwork>

@@ -23,11 +23,16 @@ import { closePropertiesWatch } from '@/properties'
 import { logError, logPerf, logWarn } from '@/util/logger'
 import { hasReservedDeviceName, isPathInside, isUnlinkedPath, isValidFileId, validateProjectRoot } from '@/util/security'
 import { runMedia } from '@/media/process'
+import {editorIndex} from '@/util/ipc'
+import {isProjectRegularFile,resolveProjectFile} from '@/util/security'
 import { toPosix } from '@/util/paths'
 import { EXPORT_MARKER_NAME } from '@/export'
 import { removeThumbCache } from '@/files/thumbnails'
 import { analyzeProject } from '@/photo'
 import { createClassifier, currentMode, isCategoryMode, planCategories } from './classification'
+import { SKIP_DIR_NAMES, SKIP_FILE_NAMES } from './scanRules'
+import { fileTypeOf } from '@shared/fileTypes'
+import { chooseImport, copyExternal, parseImportArgs } from '@/files/externalImport'
 import { rebuildSessions } from '@/photo/sessions'
 
 // ---------- 结果包装 ----------
@@ -66,11 +71,6 @@ function computeStats(projectId: string): ProjectStats {
     categoryCount: store.data.categories.filter((c) => c.projectId === projectId).length
   }
 }
-
-/** 扫描时整体跳过的目录名（小写比较）。 */
-const SKIP_DIR_NAMES = new Set(['node_modules', '.git', '.svn', '.designfm', '__macosx'])
-/** 扫描时跳过的系统垃圾文件名（小写比较）。 */
-const SKIP_FILE_NAMES = new Set(['thumbs.db', 'desktop.ini', '.ds_store'])
 
 /** 扫描时顺带探测色彩模式的设计稿扩展名（PSD 只读文件头，PDF 需结构化解析内容流）。 */
 const COLOR_MODE_EXTS = new Set(['.ai', '.pdf', '.eps', '.ps', '.psd'])
@@ -418,10 +418,11 @@ export function registerProjectsIpc(): void {
     }
   })
 
-  const scanning = new Set<string>()
-  handleIpc(CH.projectScan, async (e, args: { id: string; automatic?: boolean }) => {
-    if (scanning.has(args?.id)) return fail('当前项目正在扫描，请稍后重试')
-    scanning.add(args?.id)
+  const scanning = new Map<string, Promise<unknown>>()
+  const scanProject = async (
+    e: IpcMainInvokeEvent, args: { id: string; automatic?: boolean; [editorIndex]?:string[] },
+    imports?: Map<string, string>
+  ) => {
     const startedAt = Date.now()
     try {
       const id = args?.id
@@ -499,7 +500,7 @@ export function registerProjectsIpc(): void {
         // 扫描时顺带探测 CMYK / RGB（PDF 会解析内容流），让文件列表不用打开详情就能显示标签
         const prev = byRel.get(rel)
         // 后台补扫跳过未变文件，避免重复解析整库 AI/PDF 或覆盖已有分类。
-        if (args.automatic && prev && !prev.offline && prev.mtime === st.mtimeMs && prev.size === st.size &&
+        if (args.automatic && !imports?.has(rel) && prev && !prev.offline && prev.mtime === st.mtimeMs && prev.size === st.size &&
             (ext !== '.ai' || prev.aiColorRevision === 1)) return
         const colorMode = COLOR_MODE_EXTS.has(ext) ? await runMedia('color', full).catch(() => undefined) : undefined
         let record: ProjectFile
@@ -547,8 +548,14 @@ export function registerProjectsIpc(): void {
           byRel.set(rel, record)
         }
 
+        if (fileTypeOf(ext).key === 'raw') record.isRawOriginal = true
         if (ext === '.ai') record.aiColorRevision = colorMode ? 1 : undefined
-        const targets = classify(record)
+        const imported = imports?.get(rel)
+        if (imported) {
+          record.importCategory = imported
+          imports?.delete(rel)
+        }
+        const targets = classify(record, record.importCategory)
         if (targets) {
           record.categoryIds = targets.map(c => c.id)
           record.categoryManual = false
@@ -610,6 +617,20 @@ export function registerProjectsIpc(): void {
         }
       }
 
+      const changed=args[editorIndex]
+      if(changed){
+        for(const path of changed){
+          const full=resolveProjectFile(rootPath,toPosix(relative(rootPath,path)))
+          if(!full||!isProjectRegularFile(rootPath,full))return fail('编辑器文件已移走或不属于此项目')
+          await handleFile(full)
+        }
+        if(scanErrors.length)return fail('读取编辑器文件失败')
+        if(scanned){
+          await removeThumbCache(invalidated)
+          store.save()
+        }
+        return ok(null)
+      }
       await walk(rootPath)
       if (args.automatic && !scanned && !scanErrors.length) {
         const previous = store.data.directories.filter(d => d.projectId === id)
@@ -701,9 +722,53 @@ export function registerProjectsIpc(): void {
     } catch (err) {
       logError('扫描项目失败', { projectId: args?.id, error: msg(err) })
       return fail(`扫描项目失败：${msg(err)}`)
-    } finally {
-      scanning.delete(args?.id)
     }
+  }
+
+  // 导入与扫描共用项目锁。先等已有扫描结束，再复制并一次性入库，避免监听器扫到半成品。
+  async function exclusive<T>(id: string, task: () => Promise<T>): Promise<T> {
+    const pending = Promise.resolve().then(task)
+    scanning.set(id, pending)
+    try {
+      return await pending
+    } finally {
+      scanning.delete(id)
+    }
+  }
+
+  handleIpc(CH.projectScan, async (e, args: { id: string; automatic?: boolean; [editorIndex]?:string[] }) => {
+    if(args?.[editorIndex])while(scanning.has(args.id))await scanning.get(args.id)
+    if (scanning.has(args?.id)) return fail('当前项目正在扫描，请稍后重试')
+    return exclusive(args?.id, () => scanProject(e, args))
+  })
+  handleIpc(CH.fileChooseImport, chooseImport)
+  handleIpc(CH.fileImportExternal, async (e, args: unknown) => {
+    const parsed = parseImportArgs(args)
+    if ('error' in parsed) return fail(parsed.error)
+    const { projectId: id, filePaths } = parsed
+    while (scanning.has(id)) await scanning.get(id)
+    return exclusive(id, async () => {
+      try {
+        const progress = (copied: number, indexing: boolean) => {
+          if (!e.sender.isDestroyed()) e.sender.send(EVT.importProgress, id, copied, indexing)
+        }
+        const result = await copyExternal(id, filePaths, progress)
+        if ('error' in result) return fail(result.error)
+        const { categories, directories, failed } = result
+        const imported = categories.size
+        let scanError: string | undefined
+        if (imported || directories) {
+          progress(imported, true)
+          const scan = await scanProject(e, { id, automatic: true }, categories)
+          if (!scan.ok) scanError = scan.error
+          else if (categories.size) scanError = '部分文件未能加入索引'
+        }
+        return ok({ imported, directories, failed, scanError })
+      } catch (error) {
+        logError('导入项目文件失败', { projectId: id, error: msg(error) })
+        return fail('导入中断，请扫描文件变化以查看已复制的文件')
+      }
+    })
   })
 
   handleIpc(CH.projectStats, async (_e, args: { id: string }) => {

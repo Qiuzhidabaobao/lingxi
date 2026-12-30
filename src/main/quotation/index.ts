@@ -568,6 +568,9 @@ export function registerQuotationIpc(): void {
             return { ok: false, error: '工艺内容过长或格式无效' }
           }
           const oldRow = previous?.rows.find((item) => item.id === row.id)
+          if(row.artwork&&(!quotationFile(incoming,row.artwork.source)||!Number.isInteger(row.artwork.board)||row.artwork.board<0)){
+            return {ok:false,error:'请核对关联的源工程和画板'}
+          }
           if (row.fileId && !quotationFile(incoming, row.fileId) && row.fileId !== oldRow?.fileId) {
             return { ok: false, error: '报价明细仅能关联本项目文件' }
           }

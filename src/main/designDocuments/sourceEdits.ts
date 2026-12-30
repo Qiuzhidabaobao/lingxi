@@ -67,7 +67,7 @@ export function translate(item: RasterLayer | VectorNode, dx: number, dy: number
     const move = (point: VectorPoint) => { point[0] += dx; point[1] -= dy }
     if (item.type === 'text') move(item.anchor)
     else if (item.type !== 'path') throw new Error('请选择文字或路径移动')
-    for (const p of item.type === 'path' ? item.points : item.layout?.points ?? []) {
+    for (const p of item.type === 'path' ? item.points.concat((item.subpaths??[]).flatMap(c=>c.points)) : item.layout?.points ?? []) {
       move(p.anchor)
       move(p.left)
       move(p.right)

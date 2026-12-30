@@ -4,6 +4,7 @@ import { CH } from '@shared/types'
 import { logPerf } from './logger'
 
 // Only internal project operations registered here can be reused by the local editor.
+export const editorIndex=Symbol('studio index')
 const projectHandlers = new Map<string, (event:IpcMainInvokeEvent, args:any)=>any>()
 export async function projectOperation(event:IpcMainInvokeEvent, channel:string, args:unknown) {
   const fn=projectHandlers.get(channel)

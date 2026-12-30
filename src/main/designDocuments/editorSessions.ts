@@ -90,9 +90,11 @@ export class DesignEditorSessions {
         item.appearance.effects = edit.effects
       } else if (edit.type === 'fill' && (item.type === 'path' || item.type === 'text')) {
         item.appearance.fill = edit.paint
+        if(item.appearance.finish?.ramp)delete item.appearance.finish.ramp
         if (item.type === 'text') for (const run of item.runs ?? []) run.fill=edit.paint
       } else if (edit.type === 'path' && item.type === 'path') {
         item.points = edit.points
+        if(edit.subpaths)item.subpaths=edit.subpaths
         item.closed = edit.closed ?? item.closed
       } else if (edit.type === 'layer' && edit.x === undefined && edit.y === undefined) {
         if (edit.name !== undefined) item.name = edit.name
@@ -234,7 +236,7 @@ export class DesignEditorSessions {
 
   addIcc(id: string, expected: number, name: string, input: Uint8Array, assignWorking = false) {
     const session = this.current(id, expected)
-    if (!(input instanceof Uint8Array) || input.byteLength > 16 * 1024 * 1024) throw new Error('ICC 配置文件无效或过大')
+    if (!(input instanceof Uint8Array) || input.byteLength < 132) throw new Error('ICC 配置文件无效')
     const profile = Buffer.from(input)
     const signature = profile.toString('ascii', 16, 20)
     const model = signature === 'RGB ' ? 'rgb' : signature === 'CMYK' ? 'cmyk' : null

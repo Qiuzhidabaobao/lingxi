@@ -111,14 +111,17 @@ test('同一 LXART 保存多画板和素材库，验证活动画板、所有图�
   }
 })
 
-test('损坏、远程引用、重复标识和超大画板不会作为可编辑文件导入', () => {
+test('损坏、远程引用、重复标识和无效尺寸不会作为可编辑文件导入', () => {
   const file = JSON.parse(serialize({...empty(),layers:[layer('image',{src:'data:image/png;base64,AA=='})]}))
   for (const patch of [{assets:['https://invalid.invalid/image.png']}, {assets:[]}, {layers:[...file.layers,...file.layers]},
-    {version:2}, {h:50000}, {w:0}, {layers:[{...file.layers[0],angle:null}]}]) {
+    {version:2}, {h:Number.MAX_SAFE_INTEGER}, {w:0}, {layers:[{...file.layers[0],angle:null}]}]) {
     assert.throws(()=>parseSheet(JSON.stringify({...file,...patch})))
   }
   assert.ok(validSize(6000,4000))
-  assert.equal(validSize(16000,16000),false)
+  assert.equal(validSize(16000,16000),true)
+  assert.ok(validSize(35000,3000))
+  assert.equal(parseSheet(JSON.stringify({...file,h:50000,w:20000})).boards[0].w,20000)
+  assert.ok(!validSize(1.5,2)&&!validSize(Infinity,4)&&!validSize(2,Number.MAX_SAFE_INTEGER))
 })
 
 test('画板网格采用每行、每列的最大值，排布后图层仍在原有局部位置',()=>{

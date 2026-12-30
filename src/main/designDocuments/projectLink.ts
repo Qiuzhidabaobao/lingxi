@@ -1,12 +1,12 @@
-import {effectiveStatus,inReviewOrder} from '@shared/workflow'
+import {photoRevision,effectiveStatus,inReviewOrder} from '@shared/workflow'
 import {createServer} from 'node:net'
 import {randomUUID} from 'node:crypto'
 import {basename,join,resolve} from 'node:path'
 import {writeFile} from 'node:fs/promises'
-import {nativeImage,type IpcMainInvokeEvent} from 'electron'
+import {safeStorage,nativeImage,type IpcMainInvokeEvent} from 'electron'
 import {CH,EVT,type CanvasBoard,type DeliveryBatch} from '@shared/types'
 import {store} from '@/store'
-import {projectOperation,waitForStorageMigration} from '@/util/ipc'
+import {editorIndex,projectOperation,waitForStorageMigration} from '@/util/ipc'
 import {projectIndustry,roleLabelId} from '@/industry/roles'
 import {isProjectRegularFile,resolveProjectFile} from '@/util/security'
 import {studioBrands,studioPublish,studioUsage,studioBrandRead} from '@/brand'
@@ -22,8 +22,12 @@ export async function projectLink(event:IpcMainInvokeEvent,projectId:string,orde
   const file=files().find(f=>f.id===q.file)
   const locate=()=>files().find(f=>q.path&&resolve(base,f.relativePath).toLowerCase()===resolve(q.path).toLowerCase())
   const dirty=()=>event.sender.send(EVT.projectDirty,projectId,true)
-  const scan=()=>call(CH.projectScan,{id:projectId,automatic:true})
+  const scan=(...paths:string[])=>call(CH.projectScan,{id:projectId,automatic:true,[editorIndex]:paths})
   const deliveries=async()=>new Set(((await call(CH.deliveryHistory,{projectId})) as DeliveryBatch[]).flatMap(d=>d.files.map(f=>f.fileId)))
+  if(q.op==='session'){
+    if(!locate()||!safeStorage?.isEncryptionAvailable()||!/^[0-9a-f-]{36}$/.test(q.client))return null
+    return safeStorage.encryptString(JSON.stringify([JSON.stringify([projectId,base,q.client]),Date.now()+86400000])).toString('base64')
+  }
   if(q.op==='queue'){
     if(!order.length||locate()?.id!==order[0])return []
     return inReviewOrder(files(),order).map(f=>({id:f.id,name:f.relativePath}))
@@ -33,7 +37,12 @@ export async function projectLink(event:IpcMainInvokeEvent,projectId:string,orde
     const canvas:CanvasBoard=await call(CH.canvasLoad,{projectId})
     const cats=new Map(store.data.categories.filter(c=>c.projectId===projectId).map(c=>[c.id,c.name]))
     const active=locate()
+    const quotes=store.data.quotations.filter(q=>q.projectId===projectId)
+    const locked=new Set(store.data.accounting.orders.map(o=>o.quotationId))
     return {projectId,name:project.name,root:base,current:active?.id,
+      quotes:quotes.map(q=>({id:q.id,date:q.header.date,count:q.rows.length,locked:locked.has(q.id),updated:q.updatedAt,
+        stale:!!active&&q.rows.some(r=>r.artwork?.source===active.id&&r.artwork.revision!==photoRevision(active))})),
+      reviews:active?.reviews?.map(r=>({...r,stale:r.revision!==photoRevision(active)})),
       linkedBoards:active?canvas.nodes.filter(n=>n.studioLink?.startsWith('studio/'+active.id+'/')).map(n=>Number(n.studioLink!.split('/')[2])):[],
       files:files().map(f=>({id:f.id,name:f.relativePath,version:f.versionCount,final:f.isFinal,sent:sent.has(f.id),
         categories:f.categoryIds.map(id=>cats.get(id)),labels:f.labelIds.map(id=>store.data.labels.find(l=>l.id===id)?.name),
@@ -48,29 +57,77 @@ export async function projectLink(event:IpcMainInvokeEvent,projectId:string,orde
   }
   if(q.op==='brand')return studioBrandRead(projectId,q.id,q.version)
   if(q.op==='canvasFile')return studioCanvasFile(projectId,q.id)
+  if(q.op==='finished'){
+    if(!file||file.offline)throw Error('原片不可用')
+    const before=photoRevision(file)
+    const name=file.relativePath+'.lxpx'
+    if(typeof q.suffix!=='string'||!/^\.[a-f0-9-]{36}\.png$/.test(q.suffix))throw Error('成片名称无效')
+    q.output=name+q.suffix
+    await scan(resolve(base,file.relativePath),resolve(base,name),resolve(base,q.output))
+    const work=files().find(f=>f.relativePath===name&&!f.offline)
+    const out=files().find(f=>f.relativePath===q.output&&!f.offline)
+    if(before!==photoRevision(file))throw Error('原片已变化，请核对后重试')
+    if(!work||!out||!out.relativePath.startsWith(name+'.')||!/^([a-f0-9-]{36})\.png$/.test(out.relativePath.slice(name.length+1)))throw Error('成片未收录，请刷新后重试')
+    out.generatedPhoto=true
+    file.retouch={source:file.id,work:work.id,output:out.id,revision:photoRevision(file)+'/'+photoRevision(work),published:photoRevision(out)}
+    store.save();dirty();return out.id
+  }
   if(q.op==='saved'){
-    if(!locate()&&q.path&&resolve(q.path).toLowerCase().startsWith(resolve(base).toLowerCase()+'\\'))await scan()
+    if(q.path&&resolve(q.path).toLowerCase().startsWith(resolve(base).toLowerCase()+'\\'))await scan(q.path)
     const f=locate()
     if(!f)throw Error('请将工程保存到当前项目目录，再同步引用')
+    if(q.retouch&&f.relativePath.toLowerCase().endsWith('.lxpx')){
+      const source=files().find(x=>x.relativePath+'.lxpx'===f.relativePath)
+      if(source){
+        source.retouch={source:source.id,work:f.id,revision:photoRevision(source)+'/'+photoRevision(f)}
+        store.save()
+      }
+    }
     await studioUsage(projectId,f.id,f.name,q.rows)
     event.sender.send(EVT.studioUsage,projectId)
     dirty()
     return f.id
   }
+  if(q.op==='review'||q.op==='feedback'){
+    if(!file||file!==locate()||file.offline)throw Error('请先保存到项目')
+    const reviews=file.reviews??=[]
+    const revision=photoRevision(file)
+    if(q.op==='review'){
+      if(!Number.isInteger(q.board)||q.board<0||!/^[0-9a-f-]{36}$/.test(q.id)||reviews.some(r=>r.id===q.id))throw Error('审稿编号无效')
+      const price=Number(q.price)
+      if(!Number.isFinite(price)||price<0)throw Error('金额无效')
+      reviews.push({id:q.id,revision,board:q.board,name:String(q.name).slice(0,160),date:Date.now(),state:'待回复',price})
+    }else{
+      const a=q.feedback
+      const review=reviews.find(r=>r.id===a?.id)
+      if(!review||review.state!=='待回复'||review.revision!==revision)throw Error('反馈与当前稿不符、已导入或已过期')
+      if(!['通过','返修'].includes(a.state)||typeof a.note!=='string'||a.note.length>4000||
+        ![a.x,a.y].every(v=>v===undefined||Number.isFinite(v)&&v>=0&&v<=1))throw Error('审稿反馈格式无效')
+      Object.assign(review,{state:a.state,note:a.note,x:a.x,y:a.y,accepted:a.accepted===true,date:Date.now()})
+    }
+    store.save();dirty();return true
+  }
   if(q.op==='material'||q.op==='quote'){
+    const previous=q.quoteId&&store.data.quotations.find(x=>x.projectId===projectId&&x.id===q.quoteId)
+    if(q.op==='quote'&&q.quoteId&&(!previous||previous.updatedAt!==q.updated||store.data.accounting.orders.some(o=>o.quotationId===q.quoteId)))throw Error('报价已确认或变化，请刷新后重试')
+    if(q.op==='quote'&&q.file&&(!file||locate()!==file))throw Error('报价工程不匹配')
     const data=String(q.src)
     if(!data.startsWith('data:image/png;base64,')||nativeImage.createFromDataURL(data).isEmpty())throw Error('画板图片无效')
     const name=basename(String(q.name)).replace(/[^\p{L}\p{N} _-]/gu,'_').slice(0,70)||'画板'
     const dest=resolveProjectFile(base,name+'-'+randomUUID().slice(0,8)+'.png')
     if(!dest)throw Error('项目路径不可用')
     await writeFile(dest,Buffer.from(data.slice(22),'base64'),{flag:'wx'})
-    await scan();dirty()
+    await scan(dest);dirty()
     const item=files().find(f=>resolve(base,f.relativePath)===dest)
     if(!item)throw Error('图片已保存，请刷新文件库')
     if(q.op==='material')return item.id
-    const quotation={id:randomUUID(),projectId,header:{projectName:project.name,companyName:'',date:new Date().toLocaleDateString('zh-CN')},
-      rows:[{id:randomUUID(),name,size:q.size,material:'',unitPrice:0,quantity:1,links:[{id:randomUUID(),kind:'file',fileId:item.id,label:item.name}]}],createdAt:Date.now(),updatedAt:Date.now()}
-    return call(CH.quotationSave,{quotation})
+    const row={id:randomUUID(),name,size:q.size,material:'',unitPrice:0,quantity:1,
+      ...(file?{fileId:item.id,artwork:{source:file.id,board:q.board,label:name,revision:photoRevision(file)}}:{}),
+      links:[{id:randomUUID(),kind:'file',fileId:item.id,label:item.name}]}
+    if(previous&&store.data.quotations.find(q=>q.id===previous.id)?.updatedAt!==previous.updatedAt)throw Error('报价已修改，请刷新后重试')
+    const quotation=previous?{...previous,rows:[...previous.rows,row]}:{id:randomUUID(),projectId,header:{projectName:project.name,companyName:'',date:new Date().toLocaleDateString('zh-CN')},rows:[row],createdAt:Date.now(),updatedAt:Date.now()}
+    const saved=await call(CH.quotationSave,{quotation})
+    dirty();return saved
   }
   if(q.op==='canvas'){
     if(q.refresh){

@@ -21,7 +21,8 @@ import {
   type ProjectFile
 } from '@shared/types'
 import { resolveIndustry } from '@shared/industry'
-import { deliveryKey, photoDeliveryRows, verifyDelivery } from '@shared/workflow'
+import { store } from '@/store'
+import { photoRevision, photoDeliveryKey, photoDeliveryRows, verifyDelivery } from '@shared/workflow'
 import { EXPORT_MARKER_NAME } from '@/export'
 import { encodeJpeg } from '@/media/encode'
 import { roleLabelIds } from '@/industry/roles'
@@ -81,6 +82,7 @@ interface NormalizedOptions {
   watermark: PhotoExportWatermark | null
   includePreview: boolean
   includeDelivery: boolean
+  finishedOnly:boolean
   toSrgb: boolean
   naming: string
   includeManifest: boolean
@@ -280,6 +282,7 @@ function normalizeOptions(raw: unknown): NormalizedOptions {
     watermark: normalizeWatermark(input.watermark),
     includePreview,
     includeDelivery,
+    finishedOnly:input.finishedOnly===true,
     toSrgb: input.toSrgb === true,
     naming,
     includeManifest: input.includeManifest === true
@@ -416,12 +419,25 @@ async function runPhotoExport(raw: unknown): Promise<PhotoExportResult> {
   // 和选片台一样先合并 RAW/JPG，再排除离线代表，避免意外把 RAW 当 JPG 交付。
   const photos = photoDeliveryRows(photoFilesOf(project.id), options.scope, options.sessionId,
     new Set(roleLabelIds('final', industry))).filter(file => !file.offline)
-  verifyDelivery(options.expectedDelivery, photos.map(file => deliveryKey(file)))
+  verifyDelivery(options.expectedDelivery, photos.map(file => photoDeliveryKey(file,options.finishedOnly)))
   if (photos.length === 0) throw new Error('没有符合条件的照片')
   if (photos.length > MAX_EXPORT_PHOTOS) {
     throw new Error(`一次最多导出 ${MAX_EXPORT_PHOTOS} 张照片，请先按场次或选片范围筛选`)
   }
 
+  const indexed=new Map(store.data.files.filter(f=>f.projectId===project.id).map(f=>[f.id,f]))
+  function finishPath(f:ProjectFile){
+    const ref=f.retouch
+    const src=ref&&indexed.get(ref.source),work=ref&&indexed.get(ref.work),out=f.finishId&&indexed.get(f.finishId)
+    if(!ref||!src||!work||!out||f.finishStage==='返修')throw Error(f.name+' 尚无可交付成片，请先精修并回传')
+    const check=(row:ProjectFile)=>{
+      const path=sourcePathOf(row,projectRoot),s=statSync(path)
+      if(photoRevision(row)!==photoRevision({size:s.size,mtime:s.mtimeMs}))throw Error(row.name+' 已变化，请刷新并重新出片')
+      return path
+    }
+    check(src);check(work);return check(out)
+  }
+  if(options.finishedOnly)for(const row of photos)finishPath(row)
   const exportRoot = createUniqueExportDir(options.targetDir, project.name)
   // 与品牌版一键导出一致：写入隐藏标记，项目扫描时整棵导出子树跳过，
   // 避免把交付产物再次索引成项目照片（导出到项目根目录时尤其重要）。
@@ -467,7 +483,7 @@ async function runPhotoExport(raw: unknown): Promise<PhotoExportResult> {
     const errors: string[] = []
     let sourcePath: string
     try {
-      sourcePath = sourcePathOf(file, projectRoot)
+      sourcePath = options.finishedOnly?finishPath(file):sourcePathOf(file, projectRoot)
     } catch (err) {
       skipRecords[index] = {
         fileId: file.id,

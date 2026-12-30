@@ -1,3 +1,4 @@
+import { availableBytes } from './localFiles'
 import { inflateSync } from 'node:zlib'
 import { decode } from 'jpeg-js'
 import { PNG } from 'pngjs'
@@ -5,12 +6,11 @@ import type { RasterDesign } from '../../shared/rasterDesign'
 import { setDesignColors } from './colors'
 import { createDesignDocument } from './document'
 
-const maxPixels = 24 * 1024 * 1024
-const maxProfile = 16 * 1024 * 1024
+const maxProfile = 0xffffffff
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 
 function dimensions(width: number, height: number): void {
-  if (width < 1 || height < 1 || width * height > maxPixels) throw new Error('智能对象图像尺寸超出限制')
+  if (width < 1 || height < 1 || width * height * 4 > availableBytes()) throw new Error('智能对象尺寸无效或可用内存不足')
 }
 
 function openPng(bytes: Buffer) {
@@ -38,7 +38,7 @@ function openPng(bytes: Buffer) {
     if (kind === 'iCCP') {
       const split = content.indexOf(0)
       if (profile || split < 1 || split > 79 || content[split + 1] !== 0) throw new Error('PNG ICC 配置无效')
-      profile = inflateSync(content.subarray(split + 2), { maxOutputLength: maxProfile })
+      profile = inflateSync(content.subarray(split + 2), { maxOutputLength: Math.min(maxProfile, availableBytes()) })
     }
     // EXIF orientation semantics are preserved only when the image already has default orientation.
     if (kind === 'eXIf') verifyExifOrientation(content)
@@ -101,7 +101,7 @@ function openJpeg(bytes: Buffer) {
   if (!foundFrame || profiles.size !== profileCount) throw new Error('JPEG 帧或 ICC 数据不完整')
   const profile = profileCount ? Buffer.concat([...profiles].sort((a, b) => a[0] - b[0]).map(([, data]) => data)) : undefined
   if (profile && profile.length > maxProfile) throw new Error('JPEG ICC 过大')
-  const decoded = decode(bytes, { useTArray: true, tolerantDecoding: false, maxResolutionInMP: 25, maxMemoryUsageInMB: 192 })
+  const decoded = decode(bytes, { useTArray: true, tolerantDecoding: false, maxResolutionInMP: availableBytes()/4e6, maxMemoryUsageInMB: availableBytes()/1024**2 })
   return { ...decoded, profile }
 }
 

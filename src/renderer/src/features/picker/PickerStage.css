@@ -457,7 +457,9 @@
 
 .picker-fs-top-actions {
   display: flex;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 85%;
   align-items: center;
   gap: 10px;
 }

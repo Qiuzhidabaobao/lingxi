@@ -348,6 +348,7 @@ function parseTiffBuffer(buf: Buffer): ExifData | null {
 // ---------------- JPEG 段扫描 ----------------
 
 interface JpegScanResult {
+  displayable?: boolean
   width?: number
   height?: number
   /** APP1 里 "Exif\0\0" 之后的 TIFF 数据。 */
@@ -409,12 +410,45 @@ function scanJpeg(source: number | Buffer, fileSize: number): JpegScanResult {
         if (width > 0 && height > 0) {
           result.width = width
           result.height = height
+          result.displayable = sof[0] === 8 && (marker === 0xc0 || marker === 0xc1 || marker === 0xc2)
         }
       }
     }
     pos += segmentLength
   }
   return result
+}
+
+// RAW 还可能包含无损 JPEG 压缩的传感器样本，不能把它当成浏览器预览。
+export function usableJpeg(bytes: Buffer): boolean {
+  const { displayable, width, height } = scanJpeg(bytes, bytes.length)
+  return !!(displayable && width && height && Number.isSafeInteger(width * height * 4))
+}
+
+/** 从 TIFF 主目录和后续目录直接定位 JPEG，避免逐字节搜索大型原片。 */
+export function indexedJpeg(head: Buffer, size: number): { start: number; length: number } | undefined {
+  if (head.length < 8 || !isTiff(head)) return
+  const little = head[0] === 0x49
+  const u32 = (at: number) => little ? head.readUInt32LE(at) : head.readUInt32BE(at)
+  let best: { start: number; length: number } | undefined
+  let offset = u32(4)
+  for (let i = 0; i < 8 && offset && offset + 2 <= head.length; i++) {
+    const ifd = readIfd(head, offset, little)
+    if (!ifd) break
+    const value = (tag: number) => {
+      const entry = ifd.get(tag)
+      return entry?.count === 1 ? readInteger(head, entry, little) : undefined
+    }
+    const start = value(0x201) ?? (value(0x103) === 7 ? value(0x111) : undefined)
+    const length = value(0x202) ?? value(0x117)
+    if (start && start > 0 && length && length > (best?.length ?? 64 * 1024) &&
+        length <= 32 * 1024 * 1024 && start + length <= size) best = { start, length }
+    const count = little ? head.readUInt16LE(offset) : head.readUInt16BE(offset)
+    const next = offset + 2 + count * 12
+    if (next + 4 > head.length) break
+    offset = u32(next)
+  }
+  return best
 }
 
 /** 读取 JPEG 尺寸：SOF 优先，缺省回落到 EXIF 的像素尺寸。 */

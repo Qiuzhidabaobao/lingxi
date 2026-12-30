@@ -15,6 +15,13 @@ const OTHER_FILE_TYPE: FileTypeGroup = {
   exts: []
 }
 
+// 与灵析编辑器的相机原片格式保持一致，实际支持情况由 LibRaw 判断。
+export const RAW_EXTENSIONS = [
+  '.cr2', '.cr3', '.nef', '.arw', '.dng', '.raf', '.rw2', '.orf', '.srw', '.pef', '.x3f', '.raw',
+  '.crw', '.nrw', '.srf', '.sr2', '.ori', '.rwl', '.ptx', '.mrw', '.3fr', '.fff', '.iiq',
+  '.mos', '.mef', '.erf', '.dcr', '.dcs', '.kdc', '.k25', '.bay'
+] as const
+
 export const FILE_TYPE_GROUPS: readonly FileTypeGroup[] = [
   {
     key: 'ai',
@@ -31,20 +38,7 @@ export const FILE_TYPE_GROUPS: readonly FileTypeGroup[] = [
     // RAW 不解析 pHash 与质量分，并在扫描时标记为原片保护。
     key: 'raw',
     label: 'RAW 原片',
-    exts: [
-      '.cr2',
-      '.cr3',
-      '.nef',
-      '.arw',
-      '.dng',
-      '.raf',
-      '.rw2',
-      '.orf',
-      '.srw',
-      '.pef',
-      '.x3f',
-      '.raw'
-    ]
+    exts: RAW_EXTENSIONS
   },
   {
     key: 'image',

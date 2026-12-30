@@ -9,7 +9,7 @@ export async function exportStage(){
   svg.querySelectorAll('[data-overlay],[data-board-labels],[data-board-frame],[data-other-board]').forEach(n=>n.remove())
   const rect=group.querySelector('rect')!
   const [x,y,w,h]=['x','y','width','height'].map(k=>Number(rect.getAttribute(k)))
-  if(!(w>0&&h>0)||w*h>40000000||Math.max(w,h)>16384)throw new Error('画板过大，无法导出 PNG')
+  if(!(w>0&&h>0&&Number.isSafeInteger(Math.ceil(w)*Math.ceil(h)*4)))throw Error('导出像素尺寸无效')
   svg.setAttribute('viewBox',[x,y,w,h].join(' '))
   svg.setAttribute('width',String(Math.ceil(w)))
   svg.setAttribute('height',String(Math.ceil(h)))
@@ -34,7 +34,10 @@ export async function exportStage(){
     const canvas=document.createElement('canvas')
     canvas.width=Math.ceil(w)
     canvas.height=Math.ceil(h)
-    canvas.getContext('2d')!.drawImage(image,0,0)
+    const context=canvas.getContext('2d')
+    if(!context||canvas.width!==Math.ceil(w)||canvas.height!==Math.ceil(h))throw Error('无法分配导出画布，请检查可用内存')
+    context.drawImage(image,0,0)
+    if(context.isContextLost())throw Error('绘图设备无法完成此尺寸的渲染，已停止导出')
     const blob=await new Promise<Blob>((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('导出失败'))))
     return new Uint8Array(await blob.arrayBuffer())
   }finally{URL.revokeObjectURL(url)}

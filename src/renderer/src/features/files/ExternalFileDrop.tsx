@@ -1,7 +1,6 @@
-// 普通界面（无限画布以外）的外部文件拖放引导层。
-// 从资源管理器拖入文件 → 显示全屏引导 → 松开后复制到项目根目录 → 重新扫描并通知文件库刷新。
-// 2026-12-07：zip 先尝试按「项目包」导入；不是项目包的 zip 与普通文件仍走项目根目录导入。
-// 这里只把路径交给主进程，危险类型 / 系统敏感目录由主进程校验并返回拒绝原因。
+// 选择器与拖放共用导入流程。拖入的 ZIP 优先识别项目包，明确选择的文件按原件复制。
+import { EVT } from '@shared/types'
+import { CHOOSE_IMPORT_EVENT } from './ImportButton'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, App as AntdApp, Spin } from 'antd'
 import { api } from '@/api'
@@ -13,8 +12,6 @@ import './external-file-drop.css'
 const FILES_IMPORTED_EVENT = 'dfm:files-imported'
 /** 失败列表最多展示的条数，避免弹窗被大量条目撑爆。 */
 const MAX_FAILURE_ITEMS = 10
-/** 一次最多按项目包处理的 zip 数，避免一次拖入过多包时长时间占用界面。 */
-const MAX_PACKAGE_IMPORTS = 5
 /** zip 判定：大小写不敏感。 */
 const ZIP_PATTERN = /\.zip$/i
 /** 网页 / 压缩包拖入的 File 拿不到真实路径时的统一提示。 */
@@ -64,7 +61,7 @@ function FailureList({ items }: { items: ExternalImportFailure[] }): JSX.Element
         ))}
       </ul>
       {items.length > MAX_FAILURE_ITEMS && (
-        <div style={{ marginTop: 8, opacity: 0.65 }}>等 {items.length} 个文件</div>
+        <div style={{ marginTop: 8, opacity: 0.65 }}>共 {items.length} 项，仅显示前 {MAX_FAILURE_ITEMS} 项</div>
       )}
     </div>
   )
@@ -80,7 +77,7 @@ export default function ExternalFileDrop({
   const { message, modal } = AntdApp.useApp()
   const [dragActive, setDragActive] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [importCount, setImportCount] = useState(0)
+  const [copied, setCopied] = useState(0)
   const [scanning, setScanning] = useState(false)
   const [packageBusy, setPackageBusy] = useState(false)
 
@@ -103,38 +100,49 @@ export default function ExternalFileDrop({
     projectIdRef.current = projectId
   }, [projectId])
 
-  const handleDrop = useCallback(
-    async (event: DragEvent): Promise<void> => {
+  useEffect(() => window.api.on(EVT.importProgress, (id, count, indexing) => {
+    if (!busyRef.current || id !== projectIdRef.current || typeof count !== 'number') return
+    setCopied(count)
+    setScanning(indexing === true)
+  }), [])
+
+  const handleImport = useCallback(
+    async (input: DragEvent | 'files' | 'folders'): Promise<void> => {
       if (busyRef.current) return
       const targetProjectId = projectIdRef.current
-      const files = event.dataTransfer ? Array.from(event.dataTransfer.files) : []
       dragDepthRef.current = 0
-
-      if (!files.length) {
-        setActive(false)
-        message.warning('没有读取到拖入的文件，请从资源管理器重新拖入')
-        return
-      }
-
-      // 逐个取真实绝对路径：Electron 32+ 已移除 File.path，必须走 preload 的 webUtils。
-      const paths: string[] = []
+      const zipPaths: string[] = []
+      const regularPaths: string[] = []
       const localFailures: ExternalImportFailure[] = []
-      for (const file of files) {
-        let path = ''
+      if (typeof input === 'string') {
+        if (!targetProjectId) return void message.warning('请先选择项目')
+        busyRef.current = true
         try {
-          path =
-            typeof window.api.getPathForFile === 'function'
-              ? window.api.getPathForFile(file)
-              : ''
-        } catch {
-          path = ''
+          const result = await api.files.chooseImport(input)
+          if (!result.ok) return void message.error(result.error || '无法打开选择窗口')
+          if (!result.data?.length) return
+          for (const path of result.data) regularPaths.push(path)
+        } catch (err) {
+          message.error(errorText(err, '选择文件失败'))
+          return
+        } finally {
+          busyRef.current = false
         }
-        if (path) paths.push(path)
-        else localFailures.push({ name: file.name || '未命名文件', reason: NO_PATH_REASON })
+      } else {
+        const transfer = input.dataTransfer
+        if (!transfer?.files.length) {
+          setActive(false)
+          message.warning('请从资源管理器拖入文件或文件夹')
+          return
+        }
+        const items = Array.from(transfer.items).filter(item => item.kind === 'file')
+        for (const [index, file] of Array.from(transfer.files).entries()) {
+          const path = window.api.getPathForFile(file)
+          if (!path) localFailures.push({ name: file.name || '未命名文件', reason: NO_PATH_REASON })
+          else if (ZIP_PATTERN.test(path) && !items[index]?.webkitGetAsEntry()?.isDirectory) zipPaths.push(path)
+          else regularPaths.push(path)
+        }
       }
-
-      const zipPaths = paths.filter((path) => ZIP_PATTERN.test(path))
-      const regularPaths = paths.filter((path) => !ZIP_PATTERN.test(path))
 
       // 没有 zip 时保持原逻辑：拖入普通文件必须先选项目。
       if (!targetProjectId && zipPaths.length === 0) {
@@ -143,7 +151,7 @@ export default function ExternalFileDrop({
         return
       }
 
-      if (!paths.length) {
+      if (!regularPaths.length && !zipPaths.length) {
         setActive(false)
         modal.warning({
           title: '没有文件被导入',
@@ -155,7 +163,7 @@ export default function ExternalFileDrop({
 
       busyRef.current = true
       setBusy(true)
-      setImportCount(regularPaths.length)
+      setCopied(0)
       setScanning(false)
       setPackageBusy(zipPaths.length > 0)
       setActive(true)
@@ -163,20 +171,12 @@ export default function ExternalFileDrop({
       const importedPackages: ImportedPackageInfo[] = []
       const failures: ExternalImportFailure[] = [...localFailures]
       const warnings: string[] = []
-      const pendingRegular = [...regularPaths]
+      const pendingRegular = regularPaths
       let hadRegularImport = false
 
       try {
-        // 超出上限的 zip 不再尝试解析项目包，直接提示分批拖入。
-        for (const overflow of zipPaths.slice(MAX_PACKAGE_IMPORTS)) {
-          failures.push({
-            name: baseNameOf(overflow),
-            reason: `一次最多导入 ${MAX_PACKAGE_IMPORTS} 个项目包，请分批拖入`
-          })
-        }
-
         // 多个 zip 按顺序处理：项目包解压 / 建项目较重，避免并发写同一个数据目录。
-        for (const zipPath of zipPaths.slice(0, MAX_PACKAGE_IMPORTS)) {
+        for (const zipPath of zipPaths) {
           const zipName = baseNameOf(zipPath)
           setPackageBusy(true)
           setScanning(false)
@@ -213,7 +213,7 @@ export default function ExternalFileDrop({
             counts: data.counts,
             warnings: data.warnings ?? []
           })
-          if (data.warnings?.length) warnings.push(...data.warnings)
+          for (const warning of data.warnings ?? []) warnings.push(warning)
 
           // 扫描失败只记 warning，不阻断整次导入。
           setScanning(true)
@@ -254,7 +254,6 @@ export default function ExternalFileDrop({
           } else {
             setPackageBusy(false)
             setScanning(false)
-            setImportCount(pendingRegular.length)
             try {
               const res = await api.files.importExternal(targetProjectId, pendingRegular)
               if (!res.ok) {
@@ -264,32 +263,19 @@ export default function ExternalFileDrop({
                 } else {
                   modal.error({ title: '导入失败', content: res.error || '未知错误' })
                 }
-              } else {
-                const data = res.data ?? { imported: [], failed: [] }
-                const imported = data.imported
-                failures.push(...data.failed)
-                if (imported.length > 0) {
+              } else if (res.data) {
+                const { imported, directories, failed, scanError } = res.data
+                for (const failure of failed) failures.push(failure)
+                if (imported || directories) {
                   hadRegularImport = true
-                  setScanning(true)
-                  try {
-                    const scan = await api.projects.scan(targetProjectId)
-                    // 通知文件库刷新：即使扫描失败，列表也先按主进程结果重拉一次。
-                    window.dispatchEvent(
-                      new CustomEvent(FILES_IMPORTED_EVENT, {
-                        detail: {
-                          projectId: targetProjectId,
-                          imported,
-                          failed: [...data.failed, ...localFailures]
-                        }
-                      })
-                    )
-                    if (!scan.ok) {
-                      message.warning('文件已复制，但重新扫描失败，请点击「重新扫描」')
-                    } else {
-                      message.success(`已导入 ${imported.length} 个文件到项目根目录`)
-                    }
-                  } finally {
-                    setScanning(false)
+                  window.dispatchEvent(new CustomEvent(FILES_IMPORTED_EVENT, {
+                    detail: { projectId: targetProjectId }
+                  }))
+                  if (scanError) {
+                    message.warning('文件已复制，扫描失败，请点击「扫描文件变化」')
+                  } else {
+                    const folders = directories ? `、${directories} 个文件夹` : ''
+                    message.success(`已导入 ${imported} 个文件${folders}，原件已保留`)
                   }
                 }
               }
@@ -359,7 +345,7 @@ export default function ExternalFileDrop({
                     style={{ marginTop: 12 }}
                     type="warning"
                     showIcon
-                    message="以下文件未导入"
+                    message="以下项目未导入"
                     description={<FailureList items={failures} />}
                   />
                 )}
@@ -377,7 +363,7 @@ export default function ExternalFileDrop({
           })
         } else if (failures.length > 0) {
           modal.warning({
-            title: hadRegularImport ? '部分文件未导入' : '没有文件被导入',
+            title: hadRegularImport ? '部分内容未导入' : '没有可导入的内容',
             content: <FailureList items={failures} />,
             okText: '知道了'
           })
@@ -389,7 +375,7 @@ export default function ExternalFileDrop({
         setBusy(false)
         setScanning(false)
         setPackageBusy(false)
-        setImportCount(0)
+        setCopied(0)
         setActive(false)
       }
     },
@@ -397,6 +383,10 @@ export default function ExternalFileDrop({
   )
 
   useEffect(() => {
+    const choose = (event: Event): void => {
+      const kind = (event as CustomEvent).detail
+      if (kind === 'files' || kind === 'folders') void handleImport(kind)
+    }
     const onDragEnter = (event: DragEvent): void => {
       if (!hasExternalFiles(event)) return
       // 阻止 Electron 把拖入的文件当成页面导航打开。
@@ -434,7 +424,7 @@ export default function ExternalFileDrop({
         setActive(false)
         return
       }
-      void handleDrop(event)
+      void handleImport(event)
     }
     const onDragEnd = (): void => {
       if (busyRef.current) return
@@ -446,6 +436,7 @@ export default function ExternalFileDrop({
       setActive(false)
     }
 
+    window.addEventListener(CHOOSE_IMPORT_EVENT, choose)
     window.addEventListener('dragenter', onDragEnter)
     window.addEventListener('dragover', onDragOver)
     window.addEventListener('dragleave', onDragLeave)
@@ -453,6 +444,7 @@ export default function ExternalFileDrop({
     window.addEventListener('dragend', onDragEnd)
     window.addEventListener('blur', onBlur)
     return () => {
+      window.removeEventListener(CHOOSE_IMPORT_EVENT, choose)
       window.removeEventListener('dragenter', onDragEnter)
       window.removeEventListener('dragover', onDragOver)
       window.removeEventListener('dragleave', onDragLeave)
@@ -460,7 +452,7 @@ export default function ExternalFileDrop({
       window.removeEventListener('dragend', onDragEnd)
       window.removeEventListener('blur', onBlur)
     }
-  }, [handleDrop, setActive])
+  }, [handleImport, setActive])
 
   // 拖拽 watchdog：拖拽取消 / 离开窗口时若没有收到 dragleave，1.5 秒无 dragover 自动收起。
   useEffect(() => {
@@ -480,7 +472,7 @@ export default function ExternalFileDrop({
       ? '正在扫描项目…'
       : packageBusy
         ? '正在导入项目包…'
-        : `正在导入 ${importCount} 个文件…`
+        : copied ? `已复制 ${copied} 个文件，正在继续导入…` : '正在复制文件和文件夹…'
     : projectId
       ? `松开鼠标，导入到项目“${projectName}”`
       : '请先在顶部选择项目，再拖入文件'
@@ -498,7 +490,7 @@ export default function ExternalFileDrop({
             <div className="dfm-external-drop-title">{title}</div>
             {!busy && projectId && (
               <div className="dfm-external-drop-hint">
-                文件会复制到项目根目录，可执行 / 脚本文件与系统敏感目录文件会被拒绝
+                保留原件和文件夹层级，按文件夹名或文件类型分类，同名副本自动编号
               </div>
             )}
           </div>

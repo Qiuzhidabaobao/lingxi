@@ -21,6 +21,8 @@ import type { ProjectFile } from '@shared/types'
 import { isAiPlaceholderCheck } from '@shared/aiPlaceholder'
 import type { AiPreviewCheck } from '@shared/aiPlaceholder'
 import { api } from '@/api'
+import { photoUrl } from '@shared/photoSource'
+import { RAW_EXTENSIONS } from '@shared/fileTypes'
 import { isRasterPreviewable } from '@/utils/preview'
 
 /** 缩略图 LRU 缓存条数上限：超过后淘汰最久未使用的条目。 */
@@ -32,7 +34,7 @@ const ROOT_MARGIN = '400px'
 /** 单个文件最多尝试次数：磁盘上没有缩略图时先重新生成一次，仍失败才放弃。 */
 const MAX_ATTEMPTS = 2
 /** 离屏进程原生支持的图片。 */
-const NATIVE_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.jfif', '.gif', '.bmp', '.ico', '.webp', '.avif'])
+const NATIVE_IMAGE_EXTENSIONS = new Set<string>([...RAW_EXTENSIONS, '.png', '.jpg', '.jpeg', '.jfif', '.gif', '.bmp', '.ico', '.webp', '.avif'])
 /** 文档类扩展名：先查磁盘缓存，生成成功后回写落盘（PSD 走渲染端栅格化，PS/AI/EPS 可能是主进程预览）。 */
 const DOC_RENDER_EXTENSIONS = new Set(['.psd', '.psb', '.pdf', '.ai', '.eps', '.ps'])
 /**
@@ -66,12 +68,12 @@ function enqueueTask(task: () => Promise<void>): void {
 }
 
 /**
- * 缩略图缓存条目。`stamp` 是生成时文件记录的 mtime：
+ * 缩略图缓存条目。`stamp` 记录生成时的路径、修改时间与大小：
  * 文件内容变了（重新扫描 / 替换 / 重命名）时用它判断缓存是否过期，避免显示旧图。
  */
 interface ThumbCacheEntry {
   dataUrl: string
-  stamp: number
+  stamp: string
 }
 
 /**
@@ -80,6 +82,13 @@ interface ThumbCacheEntry {
  * 再滚回去又要重新解析一遍，视觉上就是「缩略图明明加载过，后面又变成加载中」。
  */
 const sharedCache = new Map<string, ThumbCacheEntry>()
+const thumbStamp = (file: ProjectFile) => JSON.stringify([file.relativePath, file.mtime, file.size, !!file.offline])
+
+/** 全屏选片直接沿用刚刚看过的文件库图片，不再通过 IPC 请求同一张缩略图。 */
+export function libraryThumbnail(file: ProjectFile): string | undefined {
+  const entry = sharedCache.get(cacheKey(file.projectId, file.id))
+  return entry?.stamp === thumbStamp(file) ? entry.dataUrl : undefined
+}
 /** 每个文件已尝试生成的次数（磁盘没有缩略图时允许重新生成一次）。 */
 const sharedAttempts = new Map<string, number>()
 /** .ai 第一页判定结果的运行时缓存（落盘副本在 file.aiPreviewCheck，这里只用于本会话加速）。 */
@@ -165,7 +174,7 @@ export function useViewportThumbnails(
   projectId: string | null
 ): ViewportThumbnails {
   // 正在生成（已入队但未完成）的文件，避免重复入队
-  const inflightRef = useRef(new Map<string, { stamp: number }>())
+  const inflightRef = useRef(new Map<string, { stamp: string }>())
   // 缓存代次：清空失败标记时 +1，用于丢弃旧代次发出的异步结果
   const genRef = useRef(0)
   const aliveRef = useRef(true)
@@ -194,7 +203,7 @@ export function useViewportThumbnails(
     for (const file of files) {
       const key = cacheKey(projectId, file.id)
       const entry = sharedCache.get(key)
-      if (entry && entry.stamp !== (file.mtime ?? 0)) {
+      if (entry && entry.stamp !== thumbStamp(file)) {
         sharedCache.delete(key)
         sharedAttempts.delete(key)
         dropped = true
@@ -207,7 +216,15 @@ export function useViewportThumbnails(
         sharedAiChecks.delete(key)
       }
     }
-    if (dropped) setCacheVersion((v) => v + 1)
+    if (dropped) {
+      setCacheVersion((v) => v + 1)
+      // 内容更新时同一个 DOM 节点可能一直在视口内，主动触发重新取图。
+      const io = observerRef.current
+      if (io) for (const el of rowFileIdsRef.current.keys()) {
+        io.unobserve(el)
+        io.observe(el)
+      }
+    }
   }, [files, projectId])
 
   useEffect(() => {
@@ -227,6 +244,7 @@ export function useViewportThumbnails(
     const id = file.id
     const project = projectRef.current
     const key = cacheKey(project, id)
+    const stamp = thumbStamp(file)
     const mtime = file.mtime ?? 0
     const ext = (file.ext || '').toLowerCase()
     // .ps 不在渲染端可栅格化列表里（pdfjs 不认），但能靠主进程内嵌预览出图，单独放行。
@@ -234,12 +252,12 @@ export function useViewportThumbnails(
     if (!NATIVE_IMAGE_EXTENSIONS.has(ext) && !isRasterPreviewable(ext) && !psFallback) return
     if (
       sharedCache.has(key) ||
-      inflightRef.current.get(key)?.stamp === mtime ||
+      inflightRef.current.get(key)?.stamp === stamp ||
       (sharedAttempts.get(key) ?? 0) >= MAX_ATTEMPTS
     ) {
       return
     }
-    const request = { stamp: mtime }
+    const request = { stamp }
     inflightRef.current.set(key, request)
     const gen = genRef.current
     const isAi = ext === '.ai'
@@ -247,7 +265,7 @@ export function useViewportThumbnails(
       if (inflightRef.current.get(key) !== request) return false
       const latest = filesByIdRef.current.get(id)
       if (aliveRef.current && genRef.current === gen && projectRef.current === project &&
-          (!latest || (latest.mtime ?? 0) === mtime)) return true
+          (!latest || thumbStamp(latest) === stamp)) return true
       inflightRef.current.delete(key)
       return false
     }
@@ -320,10 +338,12 @@ export function useViewportThumbnails(
         dataUrl = ''
       }
       if (!isCurrent()) return
+      // 缩略图进程失败时仍可使用和详情相同的本地预览。
+      if (!dataUrl && !file.offline && RAW_EXTENSIONS.some(raw => raw === ext)) dataUrl = photoUrl(file)
       inflightRef.current.delete(key)
       if (dataUrl) {
         sharedAttempts.delete(key)
-        cachePut(key, { dataUrl, stamp: file.mtime ?? 0 })
+        cachePut(key, { dataUrl, stamp })
       } else {
         sharedAttempts.set(key, (sharedAttempts.get(key) ?? 0) + 1)
       }

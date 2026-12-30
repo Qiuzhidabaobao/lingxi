@@ -6,6 +6,7 @@ import { stat } from 'fs/promises'
 import { PHOTO_PROTOCOL, photoMime } from '@shared/photoSource'
 import { fileTypeOf } from '@shared/fileTypes'
 import { runMedia } from '@/media/process'
+import { cachedRaw } from './rawCache'
 import { store } from '@/store'
 import { regularImagePath } from '@/util/security'
 
@@ -56,9 +57,12 @@ export async function handlePhotoProtocol(request: Request): Promise<Response> {
       if (origin) headers.set('Access-Control-Allow-Origin', origin)
     }
     if (fileTypeOf(ext).key === 'raw') {
-      // 浏览器不能还原 RAW 传感器数据。内览直接使用相机内嵌的 JPEG 原字节。
-      const { preview: embedded } = await runMedia('inspect', path, { digest: false, preview: true, exif: false })
-      return embedded ? new Response(new Uint8Array(embedded), { headers }) : unavailable()
+      const dir = store.getThumbsDir()
+      const preview = url.host === 'source'
+        ? await cachedRaw(dir, match[1], path, 'preview', () => store.getThumbsDir() === dir)
+        : await runMedia('rawPreview', path)
+      if (!preview) return unavailable()
+      return new Response(new Uint8Array(preview), { headers })
     }
     const stream = createReadStream(path, { signal: request.signal })
     return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, { headers })

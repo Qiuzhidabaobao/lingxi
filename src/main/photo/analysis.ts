@@ -1,3 +1,5 @@
+import { cachedRaw } from '@/files/rawCache'
+import { join } from 'node:path'
 import { stat } from 'fs/promises'
 import { setImmediate as yieldToLoop } from 'timers/promises'
 import { fileTypeOf } from '@shared/fileTypes'
@@ -103,18 +105,18 @@ async function analyzeBatch(
       // 只在处理当前版本时写回。避免慢盘读取期间重新扫描、改名或切换数据目录导致串图。
       const unchanged = (): boolean => isCurrent() && !file.offline && file.mtime === mtime &&
         file.size === size && file.relativePath === relativePath
-      const source = digest || exif || (raw && thumbnail)
-        ? await runMedia('inspect', path, { digest, preview: raw && thumbnail, exif })
-        : null
+      const [source, rawThumb] = await Promise.all([
+        digest || exif ? runMedia('inspect', path, { digest, preview: false, exif }) : null,
+        raw && thumbnail ? cachedRaw(store.getThumbsDir(), file.id, path, 'thumb', unchanged).catch(() => null) : null
+      ])
       const decodedAt = Date.now()
       timing.sourceMs += decodedAt - begin
       if (!unchanged()) {
         result.skipped++
         continue
       }
-      const input = raw ? source?.preview : photoUrl(file)
-      const rendered = input && (thumbnail || metrics)
-        ? await renderPhoto({ source: input, thumbnail, metrics })
+      const rendered = !raw && (thumbnail || metrics)
+        ? await renderPhoto({ source: photoUrl(file), thumbnail, metrics })
         : null
       timing.metricsMs += rendered?.metricsMs ?? 0
       timing.imageMs += Date.now() - decodedAt - (rendered?.metricsMs ?? 0)
@@ -127,8 +129,10 @@ async function analyzeBatch(
         file.digest = source.digest
         file.digestMtime = mtime
       }
-      if (rendered?.png) {
-        const thumb = await writePhotoThumb(file.id, rendered.png, undefined, unchanged)
+      const png = rawThumb ?? rendered?.png
+      if (png) {
+        const thumb = rawThumb ? store.toDataRelative(join(store.getThumbsDir(), file.id + '.png'))
+          : await writePhotoThumb(file.id, png, undefined, unchanged)
         if (!unchanged()) {
           result.skipped++
           continue
@@ -139,7 +143,7 @@ async function analyzeBatch(
         ready.push(file.id)
       } else if (thumbnail) {
         timing.thumbFailures++
-        logWarn('摄影缩略图生成失败', { fileId: file.id, ext: file.ext, error: rendered?.error ?? '未找到相机内嵌预览' })
+        logWarn('摄影缩略图生成失败', { fileId: file.id, ext: file.ext, error: rendered?.error ?? '无法解析 RAW 预览' })
         thumbFailures.set(file, { mtime, size, retryAt: Date.now() + 60_000 })
       }
       if (exif) {

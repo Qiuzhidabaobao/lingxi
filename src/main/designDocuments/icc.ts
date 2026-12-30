@@ -21,7 +21,7 @@ const INTENTS = {
   'absolute-colorimetric': 3
 } as const
 
-const MAX_PROFILE_BYTES = 16 * 1024 * 1024
+const MAX_PROFILE_BYTES = 0xffffffff // ICC header stores its byte length as uint32
 const LIMITS = {
   rgb: [[0, 255], [0, 255], [0, 255]],
   cmyk: [[0, 100], [0, 100], [0, 100], [0, 100]],

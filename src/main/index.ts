@@ -3,6 +3,8 @@ import { app, shell, BrowserWindow, session, dialog, protocol } from 'electron'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { ensureDirSync, existsSync } from 'fs-extra'
+import {projectLink} from './designDocuments/projectLink'
+import {safeStorage,type IpcMainInvokeEvent} from 'electron'
 import {startStudioWelcome} from './designDocuments/studioWelcome'
 import {isProjectRegularFile,resolveProjectFile} from './util/security'
 import { initStore, store } from './store'
@@ -225,13 +227,43 @@ if (gotSingleInstanceLock) {
     migrateLegacyPointer()
     migrateLegacyDataDir()
     initStore()
+    const attached=new Map<string,Awaited<ReturnType<typeof projectLink>>>()
+    let approving=false
+    app.once('will-quit',()=>{for(const bridge of attached.values())bridge.close()})
     void startStudioWelcome(app.getPath('appData'),()=>{
       if(waitForStorageMigration())throw Error('数据迁移中，请稍后刷新')
       return store.data
     },(project,file)=>{
       const path=resolveProjectFile(project.rootPath,file.relativePath)
       return path&&isProjectRegularFile(project.rootPath,path)?path:null
-    }).then(stop=>{if(stop)app.once('will-quit',stop)}).catch(e=>logError('编辑器欢迎页连接不可用',e))
+    },async(p,client,resume)=>{
+      const win=mainWindow
+      if(!win||win.isDestroyed()||approving)throw Error('管理器忙，请稍后重试')
+      const key=JSON.stringify([p.id,p.rootPath,client])
+      let bridge=attached.get(key)
+      if(!bridge){
+        let valid=false
+        if(resume&&typeof resume==='string')try{
+          const [scope,until]=JSON.parse(safeStorage.decryptString(Buffer.from(resume,'base64')))
+          valid=scope===key&&until>Date.now()
+        }catch{}
+        if(!valid){
+          if(resume)throw Error('会话已过期，请重新连接')
+          approving=true
+          try{
+            win.show()
+            const result=await dialog.showMessageBox(win,{type:'question',title:'编辑器项目联动',buttons:['取消','连接项目'],defaultId:0,cancelId:0,
+              message:'允许本机编辑器访问并修改「'+p.name+'」？',detail:p.rootPath+'\\n仅在你刚刚发起连接时允许。此编辑器会话可访问项目文件、品牌资产、报价和交付。'})
+            if(result.response!==1)throw Error('已取消连接')
+          }finally{approving=false}
+        }
+        if(store.getProjectRoot(p.id)!==p.rootPath||win.isDestroyed()||waitForStorageMigration())throw Error('项目已变化')
+        bridge=await projectLink({sender:win.webContents} as IpcMainInvokeEvent,p.id)
+        attached.set(key,bridge)
+      }
+      const ticket=safeStorage.isEncryptionAvailable()?safeStorage.encryptString(JSON.stringify([key,Date.now()+86400000])).toString('base64'):undefined
+      return {env:bridge.env,resume:ticket}
+    }).then(stop=>{if(stop)app.once('will-quit',stop)} ).catch(e=>logError('编辑器欢迎页连接不可用',e))
     monitorResponsiveness()
     // 默认拒绝所有网页权限请求（摄像头 / 麦克风 / 通知 / 定位等），只放行复制到剪贴板
     const allowedPermissions = new Set(['clipboard-sanitized-write'])

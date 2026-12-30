@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog } from 'electron'
-import {retouchOrder,inReviewOrder} from '@shared/workflow'
+import { canRetouch } from '@shared/workflow'
+import { libraryRetouchOrder, resolveRetouchOrder } from '@/pick/repository'
 import { projectLink } from './projectLink'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -53,7 +54,7 @@ export function registerDesignEditorIpc(): void {
   handleIpc(CH.artboardSave, (event, name: string, format: string, bytes: Uint8Array) => response(async () => {
     const win = BrowserWindow.fromWebContents(event.sender)
     if (!win || (format !== 'png' && format !== 'lxart') || typeof name !== 'string' ||
-        !(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 180 * 1024 * 1024) {
+        !(bytes instanceof Uint8Array) || !bytes.length) {
       throw new Error('画板文件无效或过大')
     }
     const png = format === 'png'
@@ -75,25 +76,29 @@ export function registerDesignEditorIpc(): void {
     }
     return true
   }))
-  handleIpc(CH.designEditorLaunchStudio, (_event,id:string,order?:string[])=>response(async()=>{
-    const file=store.data.files.find(f=>f.id===id)
-    const root=file&&store.getProjectRoot(file.projectId)
-    const source=root&&file&&resolveProjectFile(root,file.relativePath)
-    if(!root||!source||!isProjectRegularFile(root,source)||
-       !/\.(ai|psd|psb|lxvt|lxpx|jpe?g|jfif|png|bmp|webp|avif|gif|tiff?|dng|cr[23w]|nef|arw|raf|rw2|orf|pef|srw|raw|iiq|3fr|fff|nrw)$/i.test(source))
-      throw new Error('项目文件不可用或格式不支持')
-    if(order!==undefined){
-      if(!Array.isArray(order)||order[0]!==id||order.length>store.data.files.length||new Set(order).size!==order.length)
+  handleIpc(CH.designEditorLaunchStudio, (_event,id:string,order?:string[],from?:'library')=>response(async()=>{
+    const selected = store.data.files.find(f => f.id === id)
+    if (!selected) throw Error('项目文件不可用')
+    if (order !== undefined) {
+      if (!Array.isArray(order) || order[0] !== id || order.length > store.data.files.length)
         throw Error('修图顺序无效，请刷新图片管理')
-      const valid=retouchOrder(inReviewOrder(store.data.files.filter(f=>f.projectId===file.projectId),order))
-      if(valid.length!==order.length)throw Error('选片状态已变化，请刷新图片管理后重试')
+      order = from === 'library' ? libraryRetouchOrder(selected.projectId, order)
+        : resolveRetouchOrder(selected.projectId, order)
+      id = order[0]
     }
+    const file = store.data.files.find(f => f.id === id && f.projectId === selected.projectId)
+    const root = store.getProjectRoot(selected.projectId)
+    const source = root && file && resolveProjectFile(root, file.relativePath)
+    if (!file || !root || !source || !isProjectRegularFile(root, source) ||
+        !(canRetouch(extname(source)) || /\.(ai|psd|psb|lxvt|lxpx)$/i.test(source)))
+      throw Error('项目文件不可用或格式不支持')
     // The renderer can supply only a managed file ID, never a program path.
     const exe = findStudioExecutable(
-      app.isPackaged ? join(dirname(process.execPath), 'LingxiStudio') : join(app.getAppPath(), '..', 'lingxi-studio','release','LingxiStudio-1.3.1'),
+      app.isPackaged ? join(dirname(process.execPath), 'LingxiStudio') : join(app.getAppPath(), '..', 'lingxi-studio','release','LingxiStudio-1.5.0'),
       process.platform === 'win32' ? process.env.LOCALAPPDATA : undefined,
       await registeredStudioFolder()
     )
+    if (!exe && order) throw Error('未找到灵析编辑器，请先安装支持顺序修图的独立编辑器。')
     if (!exe) throw new Error('未找到灵析编辑器。可以直接选择“快速编辑”，或先安装灵析编辑器。')
     const folder = dirname(exe)
     const project:StudioProject={source,snapshots:[]}
@@ -143,7 +148,7 @@ export function registerDesignEditorIpc(): void {
   handleIpc(CH.designVersionImage, (_event, id: string, versionId: string) => response(async () => {
     const path = snapshot(id,versionId)
     if (!/\.(jpe?g|jfif|png|webp|bmp|avif)$/i.test(path)) throw new Error('此版本不是支持的画板图片')
-    return readBounded(path,80*1024*1024)
+    return readBounded(path)
   }))
   handleIpc(CH.designEditorOpen, (_event, id: string, versionId?: string) => response(async () => {
     if (versionId !== undefined) return sessions.open(snapshot(id, versionId))
@@ -186,7 +191,7 @@ export function registerDesignEditorIpc(): void {
     const path = result.filePaths[0]
     const format = extname(path).toLowerCase().slice(1)
     if (format !== 'ase' && format !== 'aco') throw new Error('不支持的色板格式')
-    return sessions.importSwatches(id, revision, await readBounded(path, 8 * 1024 * 1024),
+    return sessions.importSwatches(id, revision, await readBounded(path),
       { format, name: basename(path, extname(path)), library, spotDefinitions })
   }))
   handleIpc(CH.designEditorAddIcc, (event, id: string, revision: number, assignWorking: boolean) => response(async () => {
@@ -195,7 +200,7 @@ export function registerDesignEditorIpc(): void {
     const result = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options)
     if (result.canceled || !result.filePaths[0]) return null
     const path = result.filePaths[0]
-    return sessions.addIcc(id, revision, basename(path), await readBounded(path, 16 * 1024 * 1024), assignWorking === true)
+    return sessions.addIcc(id, revision, basename(path), await readBounded(path), assignWorking === true)
   }))
   handleIpc(CH.designEditorConvertPalette, (_event, id: string, revision: number, paletteId: string, profileId: string,
     assumeSrgb: boolean) => response(async () => {

@@ -9,7 +9,7 @@ export default function ArrangeDialog({boxes,unit,apply,cancel,initial}:{
   const [grid,set]=useState(()=>initial&&initial.columns*initial.rows>=n?initial:defaultGrid(n))
   const {rows,columns,gapX,gapY,vertical}=grid
   const valid=rows>=1&&columns>=1&&rows<=n&&columns<=n&&rows*columns>=n&&[rows,columns].every(Number.isInteger)&&
-    [gapX,gapY].every(v=>v>=0&&v<=16384&&Number.isFinite(v)&&(unit==='pt'||Number.isInteger(v)))
+    [gapX,gapY].every(v=>v>=0&&Number.isFinite(v)&&(unit==='pt'||Number.isInteger(v)))
   const next=valid?arrange(boxes,grid,extent(boxes)):[]
   const area=valid?extent(next):null
   function count(row:boolean,v:number){
@@ -34,7 +34,7 @@ export default function ArrangeDialog({boxes,unit,apply,cancel,initial}:{
         <label>行数<input aria-label="行数" type="number" min="1" max={n} required value={rows||''} onChange={e=>count(true,+e.target.value)}/></label>
         <label>列数<input aria-label="列数" type="number" min="1" max={n} required value={columns||''} onChange={e=>count(false,+e.target.value)}/></label>
         {(['gapX','gapY'] as const).map((k,i)=><label key={k}>{i?'垂直':'水平'}间距<input aria-label={i?'垂直间距':'水平间距'} type="number"
-          step={unit==='px'?1:'any'} min="0" max="16384" required value={Number.isFinite(grid[k])?grid[k]:''}
+          step={unit==='px'?1:'any'} min="0" required value={Number.isFinite(grid[k])?grid[k]:''}
           onChange={e=>set({...grid,[k]:e.target.valueAsNumber})}/></label>)}
       </div>
       <small>间距单位为 {unit}，画板与内容一起移动。</small>

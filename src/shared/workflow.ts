@@ -1,3 +1,4 @@
+import { fileTypeOf } from './fileTypes'
 import type { ProjectFile, PickProjectConfig, PhotoExportScope, ExportOptions, FileGroup } from './types'
 
 export function projectHome(industry: unknown): 'photo' | 'files' {
@@ -23,12 +24,31 @@ export function inReviewOrder<T extends { id: string }>(rows: T[], scope?: reado
   return result
 }
 
+export function photoRevision(f:Pick<ProjectFile,'size'|'mtime'>){return f.size+'@'+f.mtime}
+export function withFinishes(rows:ProjectFile[],all:ProjectFile[]){
+  const by=new Map(all.map(f=>[f.id,f]))
+  return rows.map(row=>{
+    const raw=row.companionFileId&&by.get(row.companionFileId)
+    const record=(raw&&raw.retouch)||row.retouch
+    if(!record)return row
+    const src=by.get(record.source),work=by.get(record.work),out=record.output&&by.get(record.output)
+    const valid=src&&work&&(src.id===row.id||src.id===row.companionFileId)&&work.relativePath===src.relativePath+'.lxpx'&&!src.offline&&!work.offline&&src.projectId===row.projectId&&work.projectId===row.projectId&&
+      record.revision===photoRevision(src)+'/'+photoRevision(work)
+    const finished=valid&&out&&!out.offline&&out.projectId===row.projectId&&out.generatedPhoto&&out.relativePath.startsWith(work!.relativePath+'.')&&record.published===photoRevision(out)?out.id:undefined
+    return {...row,retouch:record,finishId:finished,finishStage:!valid?'需复核':record.stage|| (finished?'已出片':'已存工程')}
+  })
+}
+
 export function effectiveStatus(file: ProjectFile) {
   return file.picks?.effective?.status ?? file.picks?.local?.status ?? 'unmarked'
 }
 
-export function retouchOrder(rows:readonly ProjectFile[]){
-  return rows.filter(f=>!f.offline&&effectiveStatus(f)==='selected'&&/\.(jpe?g|jfif|png|bmp|webp|avif|gif|tiff?|dng|cr[23w]|nef|arw|raf|rw2|orf|pef|srw|raw|iiq|3fr|fff|nrw)$/i.test(f.ext)).map(f=>f.id)
+export function canRetouch(ext: string): boolean {
+  return fileTypeOf(ext).key === 'raw' || /^\.(jpe?g|jfif|png|bmp|webp|avif|gif|tiff?)$/i.test(ext)
+}
+
+export function retouchOrder(rows: readonly ProjectFile[]): string[] {
+  return rows.filter(f => !f.offline && effectiveStatus(f) === 'selected' && canRetouch(f.ext)).map(f => f.id)
 }
 
 export function hasPickDifference(file: ProjectFile): boolean {
@@ -72,6 +92,10 @@ export function deliveryKey(file: ProjectFile, approved = false): string {
   return JSON.stringify([file.id, file.relativePath, approved
     ? ['approved', version?.versionId, version?.sha256]
     : ['source', file.size, file.mtime, !!file.offline]])
+}
+
+export function photoDeliveryKey(file:ProjectFile,finishedOnly=false){
+  return finishedOnly?JSON.stringify([deliveryKey(file),file.finishId,file.retouch?.revision,file.retouch?.published,file.finishStage]):deliveryKey(file)
 }
 
 export function verifyDelivery(expected: unknown, actual: string[], ordered = true): void {

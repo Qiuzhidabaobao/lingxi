@@ -3,7 +3,7 @@ import { ipcRenderer, contextBridge } from 'electron'
 import type { DesignRender, PhotoRenderJob, PhotoRenderResult } from '@shared/types'
 import { dctPhashFromBitmap, scoresFromBitmap, HASH_SAMPLE, SCORE_LONG_EDGE } from '../main/media/phash'
 
-function resize(image: HTMLImageElement, width: number, height: number): OffscreenCanvas {
+function resize(image: HTMLImageElement | ImageBitmap, width: number, height: number): OffscreenCanvas {
   const canvas = new OffscreenCanvas(width, height)
   const context = canvas.getContext('2d', { willReadFrequently: true })
   if (!context) throw new Error('无法创建离屏画布')
@@ -46,6 +46,23 @@ async function render(job: PhotoRenderJob): Promise<PhotoRenderResult> {
       reader.readAsDataURL(new Blob([result.png as Uint8Array<ArrayBuffer>], { type: 'image/png' }))
     })
     return { design: { placeholder: false, dataUrl }, metricsMs: 0 }
+  }
+  // 直接从相机 JPEG 解码，避免大尺寸图片经隐藏窗口的显示表面缩放后得到透明图。
+  if (typeof job.source !== 'string' && job.source[0] === 0xff && job.source[1] === 0xd8 &&
+      job.thumbnail && !job.metrics && !job.sampleColors) {
+    const blob = new Blob([job.source as Uint8Array<ArrayBuffer>], { type: 'image/jpeg' })
+    const bitmap = await createImageBitmap(blob)
+    try {
+      const scale = Math.min((job.width ?? 400) / bitmap.width, (job.maxHeight ?? 1600) / bitmap.height, 1)
+      const canvas = resize(bitmap, Math.max(1, Math.round(bitmap.width * scale)), Math.max(1, Math.round(bitmap.height * scale)))
+      const { width, height } = canvas
+      // JPEG 没有透明通道。绘制失败时交由文件库直接显示大图，不能缓存空白帧。
+      if (!canvas.getContext('2d')!.getImageData(width >> 1, height >> 1, 1, 1).data[3]) throw Error('RAW 缩略图绘制失败')
+      const png = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/png' })).arrayBuffer())
+      return { width, height, png, metricsMs: 0 }
+    } finally {
+      bitmap.close()
+    }
   }
   const image = new Image()
   const url = typeof job.source === 'string' ? job.source

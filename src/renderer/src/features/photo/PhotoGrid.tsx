@@ -332,7 +332,7 @@ const PhotoCard = memo(function PhotoCard({
         </div>
         <div className="photo-card-body">
           <div className="photo-card-name" title={file.name}>
-            {file.name}
+            {file.finishStage&&<strong>{file.finishStage} · </strong>}{file.name}
           </div>
           <div className="photo-card-quality">
             {quality.map((flag) => (
@@ -376,6 +376,7 @@ export interface PhotoGridProps {
   markingStatus: PickStatus | null
   /** 初筛建议数量，显示在按钮上。 */
   cullCount: number
+  finished?: boolean
   onRequestThumb: (fileId: string) => void
   onActivate: (fileId: string) => void
   onOpen: (fileId: string, compare?: string[]) => void
@@ -407,7 +408,7 @@ export default function PhotoGrid({
   batchLoading,
   markingStatus,
   cullCount,
-  onRequestThumb,
+  finished,onRequestThumb,
   onActivate,
   onOpen,
   onToggleCheck,
@@ -433,8 +434,8 @@ export default function PhotoGrid({
 
   // 只为本批可见卡片排队请求缩略图，避免一次 3000 个 IPC。
   useEffect(() => {
-    for (const file of visible) onRequestThumb(file.id)
-  }, [visible, onRequestThumb])
+    for (const file of visible) onRequestThumb(finished&&file.finishId||file.id)
+  }, [visible, onRequestThumb,finished])
 
   // 滚动哨兵：进入视口再追加 60 张。
   useEffect(() => {
@@ -511,7 +512,7 @@ export default function PhotoGrid({
                 index={index}
                 active={file.id === activeId}
                 checked={checkedIds.has(file.id)}
-                thumb={thumbs[file.id]}
+                thumb={thumbs[finished&&file.finishId||file.id]}
                 burstSize={burstSizes.get(file.id) ?? 0}
                 onActivate={onActivate}
                 onOpen={onOpen}

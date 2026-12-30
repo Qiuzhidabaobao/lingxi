@@ -31,7 +31,7 @@ function flip({anchor,left,right,smooth}:VectorBezierPoint):VectorBezierPoint {
 export function curves(i:Item):Curve[] {
   if(isVector(i)){
     const p=i.type==='path'?i:i.type==='text'?i.layout:undefined
-    return p?[{points:p.points.map(flip),closed:p.closed}]:[]
+    return p?[p,...(i.type==='path'?i.subpaths??[]:[])].map(c=>({points:c.points.map(flip),closed:c.closed})):[]
   }
   return (i.vectorMask?.paths??[]).map(p=>({closed:!p.open,points:p.knots.map(({linked,points:q})=>({
     anchor:[q[2],q[3]],left:[q[0],q[1]],right:[q[4],q[5]],smooth:linked
@@ -39,7 +39,7 @@ export function curves(i:Item):Curve[] {
 }
 export function changeCurve(i:Item,paths:Curve[]):EditorEdit {
   const id=i.id
-  if(i.type==='path')return {type:'path',id,points:paths[0].points.map(flip),closed:paths[0].closed}
+  if(i.type==='path')return {type:'path',id,points:paths[0].points.map(flip),closed:paths[0].closed,subpaths:paths.slice(1).map(c=>({points:c.points.map(flip),closed:c.closed}))}
   if(i.type==='text'&&i.layout)return {type:'text-layout',id,layout:{...i.layout,points:paths[0].points.map(flip),closed:paths[0].closed}}
   if(!isVector(i)&&i.vectorMask)return {type:'vector-mask',id,value:{...i.vectorMask,
     paths:paths.map(({points,closed},n)=>({...i.vectorMask!.paths[n],open:!closed,

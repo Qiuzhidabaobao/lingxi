@@ -117,18 +117,33 @@ export async function importIllustratorEditable(source: string, destination: str
 
 export async function readIllustratorEditable(source: string, documentId = randomUUID(), warnings?:Set<string>) {
   if (extname(source).toLowerCase() !== '.ai') throw new Error('请选择 AI 源稿')
-  const bytes = await readBounded(source,128*1024*1024)
+  const bytes = await readBounded(source)
   try {
     return createVectorDocument(documentId,await parseNativeAI(bytes))
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
-    if (!bytes.subarray(0,5).equals(Buffer.from('%PDF-'))) throw new Error('AI 源稿无法解析。' + reason)
+    const pdf=bytes.subarray(0,1024).includes(Buffer.from('%PDF-'))
     try {
+      if(!pdf)throw Error('没有 PDF 兼容页')
       const { parseCompatibleAI } = await import('./illustratorPdf')
       const vector=await parseCompatibleAI(bytes,warnings)
       if(warnings?.size)vector.sourceColorWarnings?.push(...warnings)
       return createVectorDocument(documentId,vector)
     } catch (fallback) {
+      // Last resort for interactive opening only. A strict conversion must never
+      // silently replace unsupported content with partial geometry.
+      if(warnings){
+        const issues=new Set<string>()
+        try{
+          const vector=await parseNativeAI(bytes,issues)
+          issues.add('AI 原始内容未能完整还原，当前为部分恢复的可编辑副本。')
+          vector.sourceColorWarnings=[...issues]
+          const doc=createVectorDocument(documentId,vector)
+          issues.forEach(s=>warnings.add(s))
+          return doc
+        }catch{ /* displaySource can still show a preview */ }
+      }
+      if(!pdf)throw new Error('AI 源稿无法解析。'+reason)
       const detail = fallback instanceof Error ? fallback.message : String(fallback)
       throw new Error('AI 原始对象无法完整读取（' + reason + '）。兼容内容也无法编辑（' + detail + '）。已保留原件。')
     }

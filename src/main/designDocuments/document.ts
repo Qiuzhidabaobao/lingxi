@@ -1,12 +1,13 @@
+import { constants as bufferConstants } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import {
   DESIGN_DOCUMENT_FORMAT,
   type DesignDocumentManifest
 } from '../../shared/designDocuments'
 
-export const MAX_MANIFEST_BYTES = 4 * 1024 * 1024
-export const MAX_DOCUMENT_BYTES = 256 * 1024 * 1024
-export const MAX_PARTS = 16_000
+export const MAX_MANIFEST_BYTES = bufferConstants.MAX_STRING_LENGTH
+export const MAX_DOCUMENT_BYTES = Number.MAX_SAFE_INTEGER
+export const MAX_PARTS = 0xffffffff // ZIP64 index is stored in a JavaScript array
 
 export const isDigest = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)

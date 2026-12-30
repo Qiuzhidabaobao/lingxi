@@ -24,7 +24,7 @@ import { ExportOutlined, FolderOpenOutlined } from '@ant-design/icons'
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
 import { fileTypeOf } from '@shared/fileTypes'
-import { deliveryKey, effectiveStatus as pickStatusOf, photoDeliveryRows } from '@shared/workflow'
+import { photoDeliveryKey, effectiveStatus as pickStatusOf, photoDeliveryRows } from '@shared/workflow'
 import { resolveIndustry, roleLabelName } from '@shared/industry'
 import type {
   PhotoExportOptions,
@@ -73,6 +73,7 @@ export default function PhotoExportPanel({
   const [scope, setScope] = useState<PhotoExportScope>('selected')
   const [sessionId, setSessionId] = useState<string | undefined>(undefined)
   const [includePreview, setIncludePreview] = useState(false)
+  const [finishedOnly,setFinishedOnly]=useState(false)
   const [includeDelivery, setIncludeDelivery] = useState(true)
   const [quality, setQuality] = useState(80)
   const [watermarkEnabled, setWatermarkEnabled] = useState(false)
@@ -241,7 +242,7 @@ export default function PhotoExportPanel({
 
     const options: PhotoExportOptions = {
       projectId,
-      expectedDelivery: plan.online.map(file => deliveryKey(file)),
+      expectedDelivery: plan.online.map(file => photoDeliveryKey(file,finishedOnly)),
       scope,
       sessionId: scope === 'session' ? sessionId : undefined,
       targetDir,
@@ -254,7 +255,7 @@ export default function PhotoExportPanel({
           ? { text: watermarkValue, position: watermarkPosition }
           : null,
       includePreview,
-      includeDelivery,
+      includeDelivery,finishedOnly,
       toSrgb: false,
       naming: naming.trim() || DEFAULT_NAMING,
       includeManifest
@@ -414,7 +415,9 @@ export default function PhotoExportPanel({
               renderItem={file => <List.Item>{file.relativePath} · {file.offline ? '离线，跳过' : file.ext}</List.Item>} />
           </details>
         )}
-        {includeDelivery && plan.raw > 0 && <Alert type="warning" message={`高清交付将直接复制 ${plan.raw} 张 RAW 原片，请确认交付范围。`} />}
+        {finishedOnly&&plan.online.some(f=>!f.finishId||f.finishStage==='返修')&&<Alert type="warning" message={'有 '+plan.online.filter(f=>!f.finishId||f.finishStage==='返修').length+' 张照片未出片或需复核，请先完成精修。'}/>}
+        {!finishedOnly&&plan.online.some(f=>f.retouch)&&<Alert type="warning" message="当前输出原片。如需交付编辑后的照片，请勾选下方「仅用精修成片」。"/>}
+        {!finishedOnly && includeDelivery && plan.raw > 0 && <Alert type="warning" message={`高清交付将直接复制 ${plan.raw} 张 RAW 原片，请确认交付范围。`} />}
       </Card>
 
       <Card title="输出设置" size="small">
@@ -430,8 +433,9 @@ export default function PhotoExportPanel({
               checked={includeDelivery}
               onChange={(event) => setIncludeDelivery(event.target.checked)}
             >
-              生成高清交付图（原图复制并改名）
+              {finishedOnly?'生成精修交付图（PNG）':'生成高清交付图（原图复制并改名）'}
             </Checkbox>
+            <Checkbox checked={finishedOnly} onChange={e=>setFinishedOnly(e.target.checked)}>仅用精修成片生成预览与交付图，缺片时停止</Checkbox>
             {!includePreview && !includeDelivery && (
               <Text type="warning">请至少勾选一种输出（预览图或交付图）</Text>
             )}
@@ -452,7 +456,7 @@ export default function PhotoExportPanel({
           <Text type="secondary" className="photo-export-hint">
             预览图长边固定 1600，质量最高 80。
           </Text>
-          {includeDelivery && (
+          {includeDelivery && !finishedOnly && (
             <Text type="secondary" className="photo-export-hint">
               高清交付图 = 原图复制并改名，不缩放、不转码、不加水印，扩展名 / EXIF / ICC 原样保留。
             </Text>
@@ -497,7 +501,7 @@ export default function PhotoExportPanel({
           </Space>
 
           <Text type="secondary" className="photo-export-hint">
-            只有填写了文字才会加水印；水印只作用于预览图，高清交付图始终是原图复制。
+            只有填写了文字才会加水印；水印只作用于预览图，交付图不加水印。
           </Text>
           {watermarkActive && !watermarkText.trim() && (
             <Text type="warning">请填写水印文字，或关闭水印。</Text>

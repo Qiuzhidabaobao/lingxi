@@ -1,5 +1,5 @@
 import type { VectorDesign, VectorPaint } from '../../shared/vectorDesign'
-import { createDesignDocument, digest, MAX_MANIFEST_BYTES, parseManifest, type DesignDocument } from './document'
+import { createDesignDocument, MAX_MANIFEST_BYTES, type DesignDocument } from './document'
 
 function numbers(value: unknown, count: number): value is number[] {
   return Array.isArray(value) && value.length === count && Array.from(value).every(Number.isFinite)
@@ -36,10 +36,22 @@ function validateVector(vector: VectorDesign): void {
         node.appearance.opacity < 0 || node.appearance.opacity > 1) {
       throw new Error('矢量图层或对象无效')
     }
-    if (node.parentId ? !['layer', 'group', 'compound'].includes(nodes.get(node.parentId) ?? '') : node.type !== 'layer') {
+    if (node.parentId ? !['layer', 'group', 'compound','masked'].includes(nodes.get(node.parentId) ?? '') : node.type !== 'layer') {
       throw new Error('矢量对象层级无效')
     }
-    nodes.set(node.id, node.type)
+    if(node.image!==undefined&&(node.type!=='path'||typeof node.image!=='string'||!/^data:image\/(png|jpeg);base64,[a-z0-9+/]+=*$/i.test(vector.images?.[node.image]??'')))throw Error('置入图片无效')
+    const mask=node.frameMask
+    if(mask!==undefined&&(!mask||mask.generated!==undefined&&typeof mask.generated!=='boolean'||node.type!=='path'||!['fade','clip'].includes(mask.kind)||![mask.angle,mask.start,mask.end].every(Number.isFinite)||mask.start<0||mask.end>100||mask.start>=mask.end||typeof mask.reverse!=='boolean'))throw Error('蒙版参数无效')
+    if(node.glyphMatrix!==undefined&&(!Array.isArray(node.glyphMatrix)||node.glyphMatrix.length!==4||!node.glyphMatrix.every(Number.isFinite)))throw Error('文字变换无效')
+    nodes.set(node.id,mask?'masked':node.type)
+    if(node.type==='path'&&node.subpaths!==undefined&&(!Array.isArray(node.subpaths)||
+       node.subpaths.some(c=>!c||typeof c.closed!=='boolean'||!Array.isArray(c.points)||!c.points.length||
+         c.points.some(p=>!p||!numbers(p.anchor,2)||!numbers(p.left,2)||!numbers(p.right,2)||typeof p.smooth!=='boolean'))))
+      throw new Error('复合路径无效')
+    const f=node.appearance.finish, ramp=f?.ramp
+    if(f?.dash&&(!Array.isArray(f.dash)||f.dash.length>16||!f.dash.every(n=>Number.isFinite(n)&&n>=0&&n<=10000)))throw Error('虚线参数无效')
+    if(ramp&&(!['linear','radial'].includes(ramp.kind)||!numbers(ramp.from,2)||!numbers(ramp.to,2)||!Array.isArray(ramp.stops)||ramp.stops.length>32||
+      !ramp.stops.every(s=>s&&Number.isFinite(s.at)&&Number.isFinite(s.opacity)&&/^#[\da-f]{6}$/i.test(s.color))))throw Error('渐变参数无效')
     const effects = node.appearance.effects
     if (effects !== undefined && (node.type !== 'path' || !Array.isArray(effects) || effects.length > 32 ||
         Array.from(effects).some(effect => !effect || (effect.type === 'round-corners'
@@ -85,39 +97,52 @@ function validateVector(vector: VectorDesign): void {
   }
 }
 
-function payload(vector: VectorDesign): Buffer {
+const IMAGE_PART='placed/'
+function payload(vector:VectorDesign) {
   validateVector(vector)
-  const data = Buffer.from(JSON.stringify(vector))
-  if (data.length > MAX_MANIFEST_BYTES) throw new Error('矢量文档超过编解码大小上限')
-  return data
+  const parts=new Map<string,Buffer>()
+  const images=vector.images&&Object.fromEntries(Object.entries(vector.images).map(([key,url],i)=>{
+    const prefix=/^data:image\/(png|jpeg);base64,/.exec(url)
+    if(!prefix)throw Error('图片编码无效')
+    const part=IMAGE_PART+i
+    parts.set(part,Buffer.from(url.slice(prefix[0].length),'base64'))
+    return [key,part+'/'+prefix[1]]
+  }))
+  const data=Buffer.from(JSON.stringify({...vector,images}))
+  if(data.length>MAX_MANIFEST_BYTES)throw Error('矢量文档超过编解码大小上限')
+  parts.set('document',data)
+  return parts
 }
 
-export function createVectorDocument(documentId: string, vector: VectorDesign): DesignDocument {
-  return createDesignDocument({ documentId, kind: 'vector', schemaVersion: 1 }, new Map([['document', payload(vector)]]))
+export function createVectorDocument(documentId:string,vector:VectorDesign):DesignDocument {
+  return createDesignDocument({documentId,kind:'vector',schemaVersion:1},payload(vector))
 }
 
-export function readVectorDocument(document: DesignDocument): VectorDesign {
-  const part = document.manifest.parts.find(item => item.key === 'document')
-  const raw = part && document.blobs.get(part.sha256)
-  if (document.manifest.kind !== 'vector' || document.manifest.schemaVersion !== 1 ||
-      !raw || raw.length > MAX_MANIFEST_BYTES) throw new Error('矢量文档格式不受支持')
-  const vector = JSON.parse(raw.toString('utf8')) as VectorDesign
+export function readVectorDocument(document:DesignDocument):VectorDesign {
+  const keys=new Map(document.manifest.parts.map(p=>[p.key,p.sha256]))
+  const get=(key:string)=>document.blobs.get(keys.get(key)??'')
+  const raw=get('document')
+  if(document.manifest.kind!=='vector'||document.manifest.schemaVersion!==1||!raw||raw.length>MAX_MANIFEST_BYTES)throw Error('矢量文档格式不受支持')
+  const vector=JSON.parse(raw.toString('utf8')) as VectorDesign
+  for(const [key,value] of Object.entries(vector.images??{})){
+    if(typeof value!=='string')throw Error('图片索引无效')
+    if(value.startsWith('data:'))continue
+    const match=/^(placed\/\d+)\/(png|jpeg)$/.exec(value)
+    const data=match&&get(match[1])
+    if(!match||!data)throw Error('图片引用缺失')
+    vector.images![key]='data:image/'+match[2]+';base64,'+data.toString('base64')
+  }
   validateVector(vector)
   return vector
 }
 
-/** Change the editable payload without removing embedded colours or other document resources. */
-export function setVectorDocument(document: DesignDocument, vector: VectorDesign): DesignDocument {
-  readVectorDocument(document)
-  const data = payload(vector)
-  const sha256 = digest(data)
-  const parts = document.manifest.parts.map(part => part.key === 'document'
-    ? { key: 'document', sha256, size: data.length } : part)
-  const blobs = new Map<string, Buffer>()
-  for (const part of parts) {
-    const bytes = part.sha256 === sha256 ? data : document.blobs.get(part.sha256)
-    if (!bytes) throw new Error('矢量文档资源缺失')
-    blobs.set(part.sha256, bytes)
+export function setVectorDocument(document:DesignDocument,vector:VectorDesign):DesignDocument {
+  const parts=payload(vector)
+  for(const p of document.manifest.parts){
+    if(p.key==='document'||p.key.startsWith(IMAGE_PART))continue
+    const bytes=document.blobs.get(p.sha256)
+    if(!bytes)throw Error('矢量文档资源缺失')
+    parts.set(p.key,bytes)
   }
-  return { manifest: parseManifest({ ...document.manifest, parts }), blobs }
+  return createDesignDocument({documentId:document.manifest.documentId,kind:'vector',schemaVersion:1},parts)
 }

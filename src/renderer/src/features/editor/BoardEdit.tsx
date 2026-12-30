@@ -13,7 +13,7 @@ export type BoardEdit = {
 }
 
 export function validBoard({box:{w,h},unit}:BoardEdit){
-  return unit==='px'?validSize(w,h):w>0&&h>0&&w<=16384&&h<=16384
+  return unit==='px'?validSize(w,h):w>0&&h>0&&Number.isFinite(w)&&Number.isFinite(h)
 }
 function snap(n:number,unit:string){
   return unit==='px'?Math.round(n):Math.round(n*100)/100
@@ -91,14 +91,14 @@ export function BoardTransform({edit}:{edit:BoardEdit}){
         <button key={i} title={'参考点 '+(i+1)} aria-pressed={anchor===i} onClick={()=>setAnchor(i)}/>)}</div>
       <div className="lx-fields">
         <Field live title="X" value={x} update={n=>update({...box,x:round(n-u*box.w)},true)} unit={unit}/>
-        <Field live title="宽" min={1} max={16384} value={box.w} update={n=>resize(true,n)} unit={unit}/>
+        <Field live title="宽" min={1} max={Number.MAX_SAFE_INTEGER} value={box.w} update={n=>resize(true,n)} unit={unit}/>
         <Field live title="Y" value={y} update={n=>update({...box,y:round(n-v*box.h)},true)} unit={unit}/>
-        <Field live title="高" min={1} max={16384} value={box.h} update={n=>resize(false,n)} unit={unit}/>
+        <Field live title="高" min={1} max={Number.MAX_SAFE_INTEGER} value={box.h} update={n=>resize(false,n)} unit={unit}/>
         <label><input type="checkbox" checked={ratio} onChange={e=>lock(e.target.checked)}/> 等比例</label>
       </div>
     </fieldset>
     <p><small>拖动边线或角点调整画板，拖动内部连同内容移动。Shift 切换等比例，Alt 从中心调整。图层保持原尺寸。</small></p>
-    {!validBoard(edit)&&<p role="alert">{unit==='px'?'边长 1–16384 px，总像素不超过 5000 万。':'边长需大于 0 且不超过 16384 pt。'}</p>}
+    {!validBoard(edit)&&<p role="alert">请输入有效的正数，像素尺寸须为整数。</p>}
     <div className="lx-mode lx-accept"><button onClick={()=>finish(false)}>取消 Esc</button>
       <button disabled={!validBoard(edit)} onClick={()=>finish(true)}>应用 Enter</button></div>
   </>

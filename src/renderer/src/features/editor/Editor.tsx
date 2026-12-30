@@ -357,7 +357,7 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
     const map=imageCache.current
     if(!map.has(src)) {
       const img=await loadImage(src)
-      if (!validSize(img.naturalWidth,img.naturalHeight)) throw new Error('图片边长超过 16384 或像素数超过 5000 万')
+      if (!validSize(img.naturalWidth,img.naturalHeight)) throw new Error('图片尺寸无效或无法精确表示')
       map.set(src,img)
     }
     if(images.get(src)!==map.get(src))setImages(new Map(map))
@@ -386,7 +386,6 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
     if(source.url.startsWith('data:'))return source.url
     const response=await fetch(source.url)
     if(!response.ok)throw new Error('无法读取项目图片，请确认原图仍在线')
-    if(Number(response.headers.get('content-length'))>80*1024*1024)throw new Error('图片超过 80 MB')
     return fileData(await response.blob())
   }
   function placeImages(sources:(File|Material)[],point?:{x:number;y:number},target=board){
@@ -451,7 +450,6 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
     void task(async()=>{
       let file:ArtFile|Sheet
       if(art){
-        if(source.size>180*1024*1024)throw new Error('画板文件过大')
         file=parseSheet(await source.text())
       }else file=await readImageSheet(source)
       const swap=()=>open(file,source instanceof File?undefined:source.fileId)
@@ -671,7 +669,7 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
         y:selected.y+(selected.h-updated.h)*Math.floor(anchor/3)/2})
     }else{
       const next={...sheet,[key]:Math.round(v)}
-      if(!validSize(next.w,next.h)){message('请将画板控制在 5000 万像素以内');return}
+      if(!validSize(next.w,next.h)){message('请检查画板宽高是否为有效正整数');return}
       change(next,'调整画板');view('fit')
     }
   }
@@ -813,9 +811,9 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
               <button key={i} title={'参考点 '+(i+1)} aria-pressed={anchor===i} onClick={()=>setAnchor(i)}/>)}</div>
             <div className="lx-fields">
               <Field title="X" value={selected?selected.x+selected.w*(anchor%3)/2:0} update={x=>patch({x:x-(selected?.w??0)*(anchor%3)/2})} unit="px"/>
-              <Field title="宽" min={1} max={16384} value={selected?.w??sheet.w} update={v=>dim('w',v)} unit="px"/>
+              <Field title="宽" min={1} max={Number.MAX_SAFE_INTEGER} value={selected?.w??sheet.w} update={v=>dim('w',v)} unit="px"/>
               <Field title="Y" value={selected?selected.y+selected.h*Math.floor(anchor/3)/2:0} update={y=>patch({y:y-(selected?.h??0)*Math.floor(anchor/3)/2})} unit="px"/>
-              <Field title="高" min={1} max={16384} value={selected?.h??sheet.h} update={v=>dim('h',v)} unit="px"/>
+              <Field title="高" min={1} max={Number.MAX_SAFE_INTEGER} value={selected?.h??sheet.h} update={v=>dim('h',v)} unit="px"/>
               <Field title="角度" value={selected?.angle??0} update={angle=>patch({angle:angle%360})} unit="°"/>
               <label><input type="checkbox" checked={keepRatio} onChange={e=>setRatio(e.target.checked)}/> 等比例</label>
             </div>

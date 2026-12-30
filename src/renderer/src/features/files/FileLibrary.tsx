@@ -1,8 +1,9 @@
 import { formatFileTime as formatTime } from '@/utils/displayFormat'
-import { visibleSelection } from '@shared/workflow'
-import { photoMime, photoUrl } from '@shared/photoSource'
+import { canRetouch, visibleSelection } from '@shared/workflow'
+import { FullscreenPicker } from '../picker/PickerStage'
+import { brandReviewIds, canPickBrandImage, photoMime, photoUrl } from '@shared/photoSource'
 import { supported as editableImage } from '../editor/model'
-import StudioButton from '../editor/StudioButton'
+import StudioButton, { openInStudio } from '../editor/StudioButton'
 import { ADOBE_DESIGN_EXTENSIONS, isEditableSource } from '@shared/designDocuments'
 import CategoryPlanButton from '@/features/categories/CategoryPlanButton'
 import FileCategoryPicker from './FileCategoryPicker'
@@ -55,6 +56,7 @@ import {
   BarsOutlined,
   BgColorsOutlined,
   BranchesOutlined,
+  CameraOutlined,
   CaretDownOutlined,
   CaretUpOutlined,
   CheckSquareOutlined,
@@ -87,6 +89,7 @@ import {
   UserAddOutlined
 } from '@ant-design/icons'
 import { api } from '@/api'
+import { ImportButton } from './ImportButton'
 import { useProjectWatch } from './useProjectWatch'
 import { useAppStore } from '@/store/appStore'
 import { isDocx, isRasterPreviewable, renderDocxPreview } from '@/utils/preview'
@@ -622,7 +625,10 @@ const FileCard = memo(function FileCard({
         </div>
       }
     >
-      <Text strong ellipsis={{ tooltip: file.name }} style={{ display: 'block', marginBottom: 6 }}>
+      {!selectable && !file.offline && canRetouch(file.ext) && (
+        <div style={{ float: 'right', marginLeft: 6 }}><StudioButton id={file.id} small compact /></div>
+      )}
+      <Text strong ellipsis={{ tooltip: file.name }} style={{ display: 'block', width: 'auto', marginBottom: 6 }}>
         {file.name}
       </Text>
       <Space size={2} wrap style={{ marginBottom: 6 }}>
@@ -1288,6 +1294,7 @@ export default function FileLibrary(): JSX.Element {
   // 汇总文件夹筛选：ALL = 全部文件，UNGROUPED = 未汇总，其余为文件夹 id。
   const [groupFilter, setGroupFilter] = useState<string>(ALL)
   // 批量选择：开启后卡片 / 行左侧显示 Checkbox；选择结果单独存 Set<string>，不写进 ProjectFile。
+  const [review, setReview] = useState<{ ids: string[]; start: string } | null>(null)
   const [selectMode, setSelectMode] = useState(false)
   const [allSelectedIds, setSelectedIds] = useState<Set<string>>(() => new Set<string>())
   // 新建 / 重命名汇总文件夹弹窗
@@ -1380,6 +1387,7 @@ export default function FileLibrary(): JSX.Element {
   // 项目切换时同步重置筛选 / 选中 / 错误（在渲染期调整状态，避免多跑一轮请求）。
   if (filtersProjectId !== currentProjectId) {
     setFiltersProjectId(currentProjectId)
+    setReview(null)
     setCategoryId(undefined)
     setLabelId(undefined)
     setFileTypeKey(ALL)
@@ -1519,6 +1527,26 @@ export default function FileLibrary(): JSX.Element {
     return list
   }, [typeFilteredFiles, sortKey, sortOrder])
   const selectedIds = useMemo(() => visibleSelection(sortedFiles, allSelectedIds), [sortedFiles, allSelectedIds])
+
+  const editIds = useMemo(() => selectMode && selectedIds.size
+    ? sortedFiles.filter(file => selectedIds.has(file.id) && !file.offline && canRetouch(file.ext)).map(file => file.id)
+    : [], [selectMode, sortedFiles, selectedIds])
+  const reviewIds = useMemo(
+    () => brandReviewIds(sortedFiles, selectMode ? selectedIds : undefined),
+    [sortedFiles, selectMode, selectedIds]
+  )
+  const openReview = useCallback((ids: string[], start = ids[0]): void => {
+    if (!start || !ids.includes(start)) return
+    if (detailClickTimerRef.current) clearTimeout(detailClickTimerRef.current)
+    setSelected(null)
+    setReview({ ids, start })
+  }, [])
+  const reviewImage = useCallback((file: ProjectFile) => {
+    if (!canPickBrandImage(file)) return
+    // 从图片详情或右键进入时定位到该图，未包含在当前勾选范围的图片单独查看。
+    openReview(reviewIds.includes(file.id) ? reviewIds : [file.id], file.id)
+  }, [reviewIds, openReview])
+  const closeReview = useCallback(() => setReview(null), [])
 
   // 版本副本 / 分支的家族关系：用当前项目文件列表在渲染端计算，不新增 IPC。
   // 关系字段由主进程复制文件时写入（originFileId / relationKind）。
@@ -2386,6 +2414,14 @@ export default function FileLibrary(): JSX.Element {
    */
   const handleFileAction = useCallback(
     (file: ProjectFile, action: FileMenuAction): void => {
+      if (action === 'studio') {
+        void openInStudio(file.id)
+        return
+      }
+      if (action === 'picker') {
+        reviewImage(file)
+        return
+      }
       if (action === 'copy-version' || action === 'copy-branch') {
         const mode: FileCopyMode = action === 'copy-branch' ? 'branch' : 'version'
         void (async () => {
@@ -2414,7 +2450,7 @@ export default function FileLibrary(): JSX.Element {
       }
       setFileAction({ file, action })
     },
-    [refreshAfterFileAction]
+    [refreshAfterFileAction, reviewImage]
   )
 
   /** 删除成功后把文件从列表移除并清掉详情抽屉。 */
@@ -2895,7 +2931,7 @@ export default function FileLibrary(): JSX.Element {
           <Image key={selected.id} src={photoUrl(selected)} alt={selected.name}
             style={{ maxWidth: '100%', maxHeight: 360, objectFit: 'contain' }} />
           <div><Button type="link" onClick={() => handleOpenExternalFile(selected)}>打开原图</Button>
-            {editableImage(selected.ext) && <StudioButton id={selected.id} small/>}
+            {!selected.offline && canRetouch(selected.ext) && <StudioButton id={selected.id} small/>}
             {editableImage(selected.ext) && <Button type="link" onClick={()=>window.dispatchEvent(new CustomEvent('lingxi:open-editor',{detail:selected}))}>快速编辑</Button>}
           </div>
         </div>
@@ -3045,13 +3081,14 @@ export default function FileLibrary(): JSX.Element {
             { value: 'folder', label: '文件夹', icon: <FolderOutlined /> }
           ]}
         />
+        <ImportButton disabled={scanning} />
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void handleRefresh()}>
           刷新列表
         </Button>
         <Button
           icon={<SyncOutlined />}
           loading={scanning}
-          title="重新扫描项目文件；也可从资源管理器拖入文件导入"
+          title="扫描项目目录内的文件变化"
           onClick={() => void handleScan()}
         >
           扫描文件变化
@@ -3151,6 +3188,14 @@ export default function FileLibrary(): JSX.Element {
           }}
         >
           <Text strong>已选 {selectedIds.size} 个</Text>
+          {editIds.length > 0 && editIds.length === selectedIds.size && (
+            <StudioButton id={editIds[0]} selection={editIds} />
+          )}
+          {reviewIds.length > 0 && reviewIds.length === selectedIds.size && (
+            <Button size="small" icon={<CameraOutlined />} onClick={() => openReview(reviewIds)}>
+              进入选片台（{reviewIds.length} 张）
+            </Button>
+          )}
           {allSelectedIds.size > selectedIds.size && <Text type="secondary">另有 {allSelectedIds.size - selectedIds.size} 个在筛选外，已排除</Text>}
           <Button size="small" icon={<CheckSquareOutlined />} onClick={handleSelectAll}>
             全选当前列表
@@ -3208,7 +3253,7 @@ export default function FileLibrary(): JSX.Element {
               ? '该文件夹还没有文件：勾选文件后点「汇总到文件夹」'
               : hasFilter
                 ? '没有匹配的文件'
-                : '暂无文件，点击「扫描文件变化」导入项目文件，或从资源管理器拖入文件'
+                : '暂无文件，点击「导入」或直接拖入文件和文件夹'
           }
         />
       ) : (
@@ -3268,6 +3313,10 @@ export default function FileLibrary(): JSX.Element {
                 {renderPreview()}
               </div>
 
+              {canPickBrandImage(selected) && (
+                <Button icon={<CameraOutlined />} block style={{ marginBottom: 16 }}
+                  onClick={() => reviewImage(selected)}>进入选片台</Button>
+              )}
               <Descriptions column={1} size="small" bordered>
                 <Descriptions.Item label="名称">{selected.name}</Descriptions.Item>
                 <Descriptions.Item label="类型">
@@ -3883,6 +3932,10 @@ export default function FileLibrary(): JSX.Element {
         />
       </Modal>
 
+      {review && (
+        <FullscreenPicker projectId={currentProjectId} scopeIds={review.ids}
+          initialFileId={review.start} onExit={closeReview} />
+      )}
       {/* 右键菜单的弹窗：设置标签 / 分类 / 增加节点（版本）/ 重命名 / 删除 */}
       <FileActionsDialogs
         request={fileAction}

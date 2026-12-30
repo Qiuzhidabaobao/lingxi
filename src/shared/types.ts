@@ -209,6 +209,7 @@ export interface PhotoExportOptions {
   includePreview: boolean
   /** 是否生成高清交付图（原图复制并改名，不缩放、不转码、不加水印）。 */
   includeDelivery: boolean
+  finishedOnly?:boolean
   /** 兼容保留：交付图不做色彩转换，主进程不再使用该字段。 */
   toSrgb: boolean
   /** 文件命名模板，占位符 {project} {session} {seq} {name}。 */
@@ -255,6 +256,11 @@ export interface FileVersion {
 
 // ---------------- 项目文件 ----------------
 export interface ProjectFile {
+  retouch?: {source:string;work:string;output?:string;revision:string;published?:string;stage?:'返修'|'已交付'}
+  finishId?:string
+  finishStage?:string
+  generatedPhoto?:boolean
+  reviews?:{id:string;revision:string;board:number;name:string;state:string;note?:string;x?:number;y?:number;date:number;price?:number;accepted?:boolean}[]
   id: string
   projectId: string
   name: string
@@ -271,6 +277,8 @@ export interface ProjectFile {
    * false 表示按项目方案自动分类。缺省时兼容旧版手动自定义分类。
    */
   categoryManual?: boolean
+  /** 外部导入时自动分配的分类名，应用新的分类方案时清除。 */
+  importCategory?: string
   labelIds: string[]
   /** 文件负责人（可多人）。 */
   owners?: string[]
@@ -352,14 +360,6 @@ export interface ProjectFile {
 }
 
 // ---------------- 外部文件导入 ----------------
-/** 从软件外部拖入并复制到项目根目录的文件。 */
-export interface ExternalImportItem {
-  name: string
-  /** 相对项目根目录的路径（正斜杠）。 */
-  relativePath: string
-  size: number
-}
-
 /** 被拒绝导入的外部文件及原因（危险类型 / 敏感位置 / 超大等）。 */
 export interface ExternalImportFailure {
   name: string
@@ -367,7 +367,9 @@ export interface ExternalImportFailure {
 }
 
 export interface ExternalImportResult {
-  imported: ExternalImportItem[]
+  imported: number
+  directories: number
+  scanError?: string
   failed: ExternalImportFailure[]
 }
 
@@ -556,6 +558,7 @@ export const EVT = {
   studioBoard:'studio:board',
   studioUsage:'studio:usage',
   scanProgress: 'scan:progress',
+  importProgress: 'files:importProgress',
   projectDirty: 'projects:dirty',
   photoProgress: 'photo:progress',
   propertiesChanged: 'properties:changed',
@@ -718,6 +721,7 @@ export interface QuotationHeader {
 }
 
 export interface QuotationRow {
+  artwork?:{source:string;board:number;label:string;revision:string}
   id: string
   fileId?: string // 关联的定稿文件（可空 = 手动行）
   name: string // 项目
@@ -1457,10 +1461,11 @@ export const CH = {
   /** 在资源管理器中打开项目根目录。 */
   fileOpenProjectDir: 'files:openProjectDir',
   /** 从软件外部（资源管理器等）拖入文件并复制到项目根目录。 */
+  fileChooseImport: 'files:chooseImport',
   fileImportExternal: 'files:importExternal',
   fileThumbDataUrl: 'files:thumbDataUrl',
   fileThumbSmall: 'files:thumbSmall',
-  /** 选片台获取原图协议地址，RAW 使用相机内嵌预览。 */
+  /** 选片台获取原图协议地址，RAW 使用快速预览。 */
   filePreview: 'files:previewDataUrl',
   /** 用 PS / LR / 系统默认程序打开 RAW（JPG 自动找同名 RAW）。 */
   fileOpenRaw: 'files:openRaw',
@@ -1553,6 +1558,7 @@ export const CH = {
   /** 拍摄参数统计：焦段 / 光圈 / 机身 / 镜头。 */
   photoStats: 'photo:stats',
   // 摄影：选片
+  retouchStage:'files:retouchStage',
   fileSetPicks: 'files:setPicks',
   fileBulkPicks: 'files:bulkPicks',
   /** 选片台一次性取数：照片 + 场次 + 三轨 + 项目配置 + 批次。 */

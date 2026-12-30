@@ -5,6 +5,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { App as AntdApp, Dropdown, Input, Modal, Select, Space, Typography, type MenuProps } from 'antd'
 import {
   BranchesOutlined,
+  CameraOutlined,
   CopyOutlined,
   DeleteOutlined,
   EditOutlined,
@@ -13,6 +14,8 @@ import {
   NodeIndexOutlined,
   TagsOutlined
 } from '@ant-design/icons'
+import { canRetouch } from '@shared/workflow'
+import { canPickBrandImage } from '@shared/photoSource'
 import { api } from '@/api'
 import type { AiLinkUsage, Label, ProjectFile } from '@shared/types'
 import FileCategoryPicker from './FileCategoryPicker'
@@ -22,7 +25,7 @@ const { Text } = Typography
 /** 需要弹窗确认的动作。 */
 export type FileDialogAction = 'labels' | 'category' | 'version' | 'rename' | 'delete'
 /** 右键菜单里的全部动作（复制 / 移动直接用原生流程，不需要弹窗）。 */
-export type FileMenuAction = FileDialogAction | 'copy-version' | 'copy-branch' | 'move'
+export type FileMenuAction = FileDialogAction | 'studio' | 'picker' | 'copy-version' | 'copy-branch' | 'move'
 
 /** 下拉选项（分类用）。 */
 export interface ActionOption {
@@ -42,6 +45,8 @@ interface FileActionsMenuProps {
  */
 export function FileActionsMenu({ file, onAction, children }: FileActionsMenuProps): JSX.Element {
   const items: MenuProps['items'] = [
+    ...(!file.offline && canRetouch(file.ext) ? [{ key: 'studio', label: '用灵析编辑器修图', icon: <EditOutlined /> }] : []),
+    ...(canPickBrandImage(file) ? [{ key: 'picker', label: '进入选片台', icon: <CameraOutlined /> }] : []),
     { key: 'labels', label: '设置流程标注…', icon: <TagsOutlined /> },
     { key: 'category', label: '设置分类…', icon: <FolderOutlined /> },
     { key: 'copy-version', label: '复制（增加版本号）', icon: <CopyOutlined /> },

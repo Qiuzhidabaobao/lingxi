@@ -39,7 +39,10 @@ import {
   StarOutlined,
   SwapOutlined
 } from '@ant-design/icons'
+import { RetouchButton } from './RetouchButton'
 import { openOriginal } from '@/features/photo/openOriginal'
+import { libraryThumbnail } from '../files/useViewportThumbnails'
+import { photoUrl } from '@shared/photoSource'
 import { fileTypeOf } from '@shared/fileTypes'
 import { api } from '@/api'
 import { useAppStore } from '@/store/appStore'
@@ -246,6 +249,18 @@ export interface PickerStageProps {
   onExit?: () => void
 }
 
+/** 在原页面上打开选片台，退出时保留列表的筛选、滚动位置与勾选。 */
+export function FullscreenPicker(props: PickerStageProps & { initialFileId: string; onExit: () => void }): JSX.Element {
+  return createPortal(
+    <div data-photo-picker-overlay style={{
+      position: 'fixed', inset: 0, zIndex: 1500, background: '#fff', overflow: 'auto', padding: 16
+    }}>
+      <PickerStage {...props} initialFullscreen />
+    </div>,
+    document.body
+  )
+}
+
 export default function PickerStage({
   projectId: projectIdProp,
   initialFileId,
@@ -289,6 +304,7 @@ export default function PickerStage({
   const [thumbs, setThumbs] = useState<Record<string, string>>({})
   const [bigImages, setBigImages] = useState<Record<string, string>>({})
   const [bigPending, setBigPending] = useState<Record<string, boolean>>({})
+  const [pendingPicks, setPendingPicks] = useState(0)
   const [bigErrors, setBigErrors] = useState<Record<string, boolean>>({})
 
   const aliveRef = useRef(true)
@@ -573,13 +589,21 @@ export default function PickerStage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFileId])
 
-  // 全屏期间锁住背后的页面滚动，退出时恢复原样。
+  // 全屏在 body 上独立渲染，焦点不得留在文件库的复选框或筛选框上。
+  const fullscreenRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!zoomOpen) return
+    const root = document.getElementById('root')
+    const inert = root?.inert ?? false
     const previous = document.body.style.overflow
+    const trigger = document.activeElement
     document.body.style.overflow = 'hidden'
+    if (root) root.inert = true
+    fullscreenRef.current?.focus({ preventScroll: true })
     return () => {
       document.body.style.overflow = previous
+      if (root) root.inert = inert
+      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true })
     }
   }, [zoomOpen])
 
@@ -587,7 +611,15 @@ export default function PickerStage({
   const thumbBatch = zoomOpen || initialFullscreen ? strip : visible
   useEffect(() => {
     if (initialFullscreen && !activeFileId) return
-    const ids = new Set(thumbBatch.map(file => file.id))
+    const ids = new Set<string>()
+    const shared: Record<string, string> = {}
+    for (const file of thumbBatch) {
+      const url = libraryThumbnail(file)
+      if (url) shared[file.id] = url
+      else ids.add(file.id)
+    }
+    if (Object.keys(shared).length) setThumbs(previous => ({ ...previous, ...shared }))
+    if (zoomOpen && activeFileId && ids.has(activeFileId)) requestThumb(activeFileId)
     for (const id of ids) requestThumb(id)
     return window.api.on(EVT.photoProgress, raw => {
       const progress = raw as PhotoProgress
@@ -596,18 +628,30 @@ export default function PickerStage({
         if (ids.has(id)) requestThumb(id)
       }
     })
-  }, [projectId, thumbBatch, requestThumb, initialFullscreen, activeFileId])
+  }, [projectId, thumbBatch, requestThumb, initialFullscreen, activeFileId, zoomOpen])
 
   // 大图按需加载（右侧预览 / 放大 / 对比共用一份缓存）。
+  const rawUrl = activeFile && fileTypeOf(activeFile.ext).key === 'raw' ? photoUrl(activeFile) : undefined
   useEffect(() => {
-    if (!previewOpen || !activeId) return
+    if ((!previewOpen && !zoomOpen) || !activeId || rawUrl) return
     void loadBigImage(activeId)
-  }, [previewOpen, activeId, loadBigImage])
+  }, [previewOpen, zoomOpen, activeId, rawUrl, loadBigImage])
 
+  // 只预解码紧邻的下一张 RAW。快速翻动时取消未开始的请求，避免整批高分辨率图片占用内存。
+  const nextFile = zoomOpen && activeIndex >= 0 ? filtered[activeIndex + 1] : undefined
+  const nextRaw = nextFile && fileTypeOf(nextFile.ext).key === 'raw' ? photoUrl(nextFile) : undefined
   useEffect(() => {
-    if (!zoomOpen || !activeId) return
-    void loadBigImage(activeId)
-  }, [zoomOpen, activeId, loadBigImage])
+    if (!nextRaw) return
+    const image = new Image()
+    const timer = window.setTimeout(() => {
+      image.src = nextRaw
+      void image.decode().catch(() => undefined)
+    }, 180)
+    return () => {
+      window.clearTimeout(timer)
+      image.removeAttribute('src')
+    }
+  }, [nextRaw])
 
   useEffect(() => {
     if (!compareIds) return
@@ -736,6 +780,7 @@ export default function PickerStage({
       forceToast: boolean
     ): Promise<void> => {
       const trimmed = note.trim()
+      setPendingPicks(n => n + 1)
       try {
         const result = await api.picker.setPick(file.id, status, trimmed || undefined)
         if (!aliveRef.current) return
@@ -763,6 +808,8 @@ export default function PickerStage({
         if (aliveRef.current) {
           message.error(error instanceof Error ? error.message : '保存选片状态失败')
         }
+      } finally {
+        setPendingPicks(n => n - 1)
       }
     },
     [notify]
@@ -829,6 +876,7 @@ export default function PickerStage({
     async (status: PickStatus): Promise<void> => {
       const ids = [...checkedIds]
       if (ids.length === 0) return
+      setPendingPicks(n => n + 1)
       try {
         const result = await api.picker.bulkPick(ids, status)
         if (!aliveRef.current) return
@@ -855,6 +903,8 @@ export default function PickerStage({
         if (aliveRef.current) {
           message.error(error instanceof Error ? error.message : '批量标记失败')
         }
+      } finally {
+        setPendingPicks(n => n - 1)
       }
     },
     [checkedIds, notify]
@@ -935,7 +985,7 @@ export default function PickerStage({
     bigCacheRef.current.delete(activeFile.id)
     setBigErrors(previous => ({ ...previous, [activeFile.id]: true }))
   }
-  const activeBig = activeFile && !bigErrors[activeFile.id] ? bigImages[activeFile.id] : undefined
+  const activeBig = activeFile && !bigErrors[activeFile.id] ? rawUrl ?? bigImages[activeFile.id] : undefined
   const activeBigPending = activeFile ? Boolean(bigPending[activeFile.id]) : false
   const activeBigError = activeFile ? Boolean(bigErrors[activeFile.id]) : false
   const compareFiles = (compareIds ?? [])
@@ -945,6 +995,13 @@ export default function PickerStage({
 
   return (
     <div className="picker-stage">
+      {initialFullscreen && !zoomOpen && (
+        <Space style={{ margin: '20vh auto' }}>
+          {loadError ? <Alert type="error" message={loadError} /> : <Spin />}
+          <Button onClick={onExit}>退出选片</Button>
+        </Space>
+      )}
+      {!initialFullscreen && <>
       {onExit && (
         <div className="picker-backbar">
           <Button icon={<ArrowLeftOutlined />} onClick={onExit}>
@@ -994,6 +1051,7 @@ export default function PickerStage({
                 </span>
               )}
             </div>
+            {!zoomOpen && <RetouchButton picker rows={filtered} disabled={pendingPicks > 0} onSent={onExit} />}
             <Button type="primary" icon={<ExportOutlined />} disabled={!packageIds.length} onClick={() => setPackageOpen(true)}>
               导出选片包
             </Button>
@@ -1295,8 +1353,9 @@ export default function PickerStage({
         </div>
       )}
 
+      </>}
       {zoomOpen && activeFile && createPortal((
-        <div className="picker-fs" role="dialog" aria-modal="true" aria-label="全屏选片">
+        <div ref={fullscreenRef} tabIndex={-1} className="picker-fs" role="dialog" aria-modal="true" aria-label="全屏选片">
           <div className="picker-fs-top">
             <div className="picker-fs-title">
               <Text strong ellipsis={{ tooltip: activeFile.name }}>
@@ -1307,7 +1366,8 @@ export default function PickerStage({
               </Text>
             </div>
             <div className="picker-fs-top-actions">
-              {fileTypeOf(activeFile.ext).key === 'raw' && <span>相机内嵌预览</span>}
+              {fileTypeOf(activeFile.ext).key === 'raw' && <span>RAW 快速预览</span>}
+              <RetouchButton picker rows={filtered} disabled={pendingPicks > 0} onSent={onExit ?? closeFullscreen} />
               <Button size="small" onClick={() => openOriginal(activeFile.id)}>打开原图</Button>
               {hasPickDifference(activeFile) && <span>我选 · {STATUS_META[activeFile.picks?.local?.status ?? 'unmarked'].label}</span>}
               <span
@@ -1341,12 +1401,14 @@ export default function PickerStage({
             <LeftOutlined />
           </button>
 
-          <PhotoViewport key={activeFile.id} file={activeFile} src={activeBig}
+          <PhotoViewport key={activeFile.id} file={activeFile} src={activeBig} thumb={libraryThumbnail(activeFile) ?? thumbs[activeFile.id]}
             onClose={closeFullscreen} onError={handleImageError}
             onCompare={id => startComparison(activeFile.id, id)}
             fallback={activeBigError ? (
               <Empty image={Empty.PRESENTED_IMAGE_SIMPLE}
-                description="无法在选片台显示，请点击「打开原图」使用系统应用查看" />
+                description={fileTypeOf(activeFile.ext).key === 'raw'
+                  ? 'RAW 解析失败，请检查文件完整性和机型支持，或点击「打开原图」'
+                  : '无法在选片台显示，请点击「打开原图」使用系统应用查看'} />
             ) : (
               <Spin spinning={activeBigPending} tip="正在加载大图…">
                 <span className="picker-fs-placeholder" />

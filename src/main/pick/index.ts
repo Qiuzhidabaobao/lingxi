@@ -209,6 +209,16 @@ export function registerPickIpc(): void {
       return savePickConfig(args.projectId, args.config)
     }))
 
+  handleIpc(CH.retouchStage,async(_e,raw):Promise<IpcResult<null>>=>run('精修进度更新失败',()=>{
+    const q=objectArg(raw)
+    if(!['返修','已交付','恢复'].includes(String(q.stage)))throw Error('进度无效')
+    const file=store.data.files.find(f=>f.id===q.id&&f.projectId===q.projectId)
+    if(!file?.retouch||file.offline)throw Error('当前照片没有精修工程')
+    if(q.stage==='已交付'&&!file.retouch.output)throw Error('请先生成精修成片')
+    file.retouch.stage=q.stage==='恢复'?undefined:q.stage as '返修'|'已交付'
+    store.save()
+    return null
+  }))
   handleIpc(CH.fileSetPicks, async (_e, raw): Promise<IpcResult<null>> =>
     run('保存选片标记失败', () => setSinglePick(raw)))
 

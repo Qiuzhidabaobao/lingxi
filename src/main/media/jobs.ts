@@ -23,7 +23,7 @@ async function removeCache(dir: string, ids: string[], sizesOnly: boolean): Prom
   if (!ids.length || relative(resolve(dir), await realpath(dir))) return
   const wanted = new Set(ids)
   for (const name of await readdir(dir)) {
-    const match = /^([a-zA-Z0-9_-]+)(@\d+)?\.png$/i.exec(name)
+    const match = /^([a-zA-Z0-9_-]+)(?:\.png|(@\d+)\.(?:png|sig)|@raw\.jpg|@(?:raw|thumb)\.sig)$/i.exec(name)
     if (match && wanted.has(match[1]) && (!sizesOnly || match[2])) {
       await unlink(join(dir, name)).catch(() => undefined)
     }
@@ -56,6 +56,9 @@ export const jobs = {
   readCache,
   removeCache,
   inspect: inspectPhotoSource,
+  async rawPreview(path: string) {
+    return (await import('./cameraRaw')).rawPreview(path)
+  },
   async color(path: string) {
     return (await import('../ai')).detectColorMode(path)
   },

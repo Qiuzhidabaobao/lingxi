@@ -1,6 +1,8 @@
 import { extname, join } from 'path'
+import { cachedRaw } from './rawCache'
 import { withImageSource } from './photoProtocol'
 import { CH, type ProjectFile, type ThumbResult } from '@shared/types'
+import { fileTypeOf } from '@shared/fileTypes'
 import { photoUrl } from '@shared/photoSource'
 import { runMedia } from '@/media/process'
 import { createQueue } from '@/media/queue'
@@ -42,6 +44,21 @@ export function thumbnail(id: string, kind: Kind): Promise<ThumbResult> {
 
 async function load(file: ProjectFile, dir: string, kind: Kind, current: () => boolean): Promise<ThumbResult> {
   const id = file.id
+  const ext = extname(file.relativePath).toLowerCase()
+  if (fileTypeOf(ext).key === 'raw') {
+    const root = store.getProjectRoot(file.projectId)
+    const path = root && !file.offline && await regularImagePath(root, file.relativePath)
+    if (!path) return empty
+    const png = await cachedRaw(dir, id, path, typeof kind === 'number' ? kind : 'thumb', current, kind === 'cached')
+    if (!png || !current()) return empty
+    const thumb = store.toDataRelative(join(dir, id + '.png'))
+    if (file.thumbnailPath !== thumb || file.thumbnailMtime !== file.mtime) {
+      file.thumbnailPath = thumb
+      file.thumbnailMtime = file.mtime
+      store.save('cache')
+    }
+    return { dataUrl: 'data:image/png;base64,' + png.toString('base64') }
+  }
   const stale = file.thumbnailMtime !== undefined && file.thumbnailMtime !== file.mtime
   const width = typeof kind === 'number' ? kind : undefined
   const paths = [join(dir, id + '.png')]
@@ -57,7 +74,7 @@ async function load(file: ProjectFile, dir: string, kind: Kind, current: () => b
   }
   if (kind === 'cached' || !current()) return empty
   if (!source) {
-    if (file.offline || !raster.has(extname(file.relativePath).toLowerCase())) return { unsupported: true }
+    if (file.offline || !raster.has(ext)) return { unsupported: true }
     if (width && isAnalyzingPhotos(file.projectId)) return empty
     source = photoUrl(file)
   }

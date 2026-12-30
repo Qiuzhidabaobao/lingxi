@@ -25,7 +25,7 @@ export type EditorEdit =
   | { type: 'swap'; id: string; sibling: string }
   | { type: 'move'; id: string; dx: number; dy: number }
   | { type: 'text'; id: string; text: string; runs?: VectorTextRun[] }
-  | { type: 'path'; id: string; points: Extract<VectorNode, { type: 'path' }>['points']; closed?: boolean }
+  | { type: 'path'; id: string; points: Extract<VectorNode, { type: 'path' }>['points']; subpaths?:Extract<VectorNode,{type:'path'}>['subpaths']; closed?: boolean }
   | { type: 'text-layout'; id: string; layout: VectorTextLayout }
   | { type: 'fill'; id: string; paint?: VectorPaint }
   | { type: 'live-effects'; id: string; effects: VectorLiveEffect[] }

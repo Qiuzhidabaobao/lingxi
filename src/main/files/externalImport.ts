@@ -1,36 +1,27 @@
 // 2026-12-01 · 0.28.2 保护项目路径、定稿与历史版本。
 import { normalizedKey, copyErrorText } from './copyUtils'
-import { handleIpc } from '@/util/ipc'
-import { ipcMain } from 'electron'
-import { constants } from 'fs'
+import { BrowserWindow, dialog, type IpcMainInvokeEvent } from 'electron'
+import { constants, existsSync } from 'fs'
 import type { Stats } from 'fs'
 import { promises as fsp } from 'fs'
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'path'
-import { CH } from '@shared/types'
-import type {
-  ExternalImportFailure,
-  ExternalImportItem,
-  ExternalImportResult,
-  IpcResult
-} from '@shared/types'
+import { basename, extname, isAbsolute, join, relative, resolve } from 'path'
+import type { ExternalImportFailure, IpcResult } from '@shared/types'
+import { fileTypeOf } from '@shared/fileTypes'
+import { SKIP_DIR_NAMES, SKIP_FILE_NAMES } from '@/projects/scanRules'
+import { EXPORT_MARKER_NAME } from '@/export'
 import { store } from '@/store'
 import { toPosix } from '@/util/paths'
-import { logError, logInfo, logWarn } from '@/util/logger'
+import { logInfo } from '@/util/logger'
 import {
   hasReservedDeviceName,
-  isDangerousRealFile,
+  isDangerousFile,
   isPathInside,
-  isRealPathInside,
   isUncPath,
   validateImportSourceLocation
 } from '@/util/security'
 
-/** 单次最多导入的文件数量。 */
-const MAX_FILES = 50
 /** 目标文件名长度上限（含扩展名）。 */
 const MAX_NAME_LENGTH = 160
-/** 同名冲突时的最大尝试次数。 */
-const MAX_NAME_ATTEMPTS = 10000
 /** 复制前给磁盘保留的最小剩余空间，避免把系统盘写满导致系统异常。 */
 const DISK_RESERVE_BYTES = 64 * 1024 * 1024
 
@@ -39,12 +30,7 @@ const ILLEGAL_NAME_CHARS = /[<>:"/\\|?*\u0000-\u001f]/g
 
 /** 单个来源文件的校验结果。 */
 type SourceCheck =
-  | { ok: true; abs: string; name: string; size: number; mtime: Date; atime: Date }
-  | { ok: false; reason: string }
-
-/** 复制到项目目录后的结果。 */
-type PlaceResult =
-  | { ok: true; item: ExternalImportItem; size: number }
+  | { ok: true; abs: string; name: string; stat: Stats }
   | { ok: false; reason: string }
 
 /** 等待处理的候选路径（已去掉空白并去重）。 */
@@ -92,7 +78,7 @@ async function checkDiskSpace(dir: string, needBytes: number): Promise<string | 
   try {
     const stat = await fsp.statfs(dir)
     const available = Number(stat.bavail) * Number(stat.bsize)
-    if (!Number.isFinite(available) || available <= 0) return null
+    if (!Number.isFinite(available) || available < 0) return null
     if (needBytes + DISK_RESERVE_BYTES > available) {
       return `磁盘剩余空间不足：本次需要 ${formatBytes(needBytes)}，当前可用 ${formatBytes(available)}（至少需保留 ${formatBytes(DISK_RESERVE_BYTES)}）`
     }
@@ -144,7 +130,7 @@ function nameWithSuffix(baseName: string, seq: number): string {
 }
 
 /** 校验 IPC 参数：只接受 { projectId: string; filePaths: string[] }。 */
-function parseArgs(args: unknown): ParsedArgs | { error: string } {
+export function parseImportArgs(args: unknown): ParsedArgs | { error: string } {
   if (!args || typeof args !== 'object') return { error: '导入参数不合法' }
   const obj = args as { projectId?: unknown; filePaths?: unknown }
   const projectId = typeof obj.projectId === 'string' ? obj.projectId.trim() : ''
@@ -152,9 +138,6 @@ function parseArgs(args: unknown): ParsedArgs | { error: string } {
   const filePaths = obj.filePaths
   if (!Array.isArray(filePaths)) return { error: '导入参数不合法' }
   if (filePaths.length === 0) return { error: '没有可导入的文件' }
-  if (filePaths.length > MAX_FILES) {
-    return { error: '一次最多导入 50 个文件' }
-  }
   return { projectId, filePaths }
 }
 
@@ -212,7 +195,8 @@ function collectCandidates(filePaths: unknown[], failed: ExternalImportFailure[]
     seen.add(key)
     out.push({ raw: trimmed, fallbackName: basename(trimmed) || `文件 ${i + 1}` })
   }
-  return out
+  // 优先处理父目录，混选父目录及其中的文件时保留目录结构且只复制一次。
+  return out.sort((a, b) => a.raw.length - b.raw.length)
 }
 
 /**
@@ -230,7 +214,7 @@ async function checkSource(rawPath: string, root: string): Promise<SourceCheck> 
 
   const abs = resolve(rawPath)
 
-  // 2）必须是存在的普通文件：链接 / 文件夹 / 设备等一律拒绝
+  // 2）只接受普通文件和真实目录
   let st: Stats
   try {
     st = await fsp.lstat(abs)
@@ -240,10 +224,7 @@ async function checkSource(rawPath: string, root: string): Promise<SourceCheck> 
   if (st.isSymbolicLink()) {
     return { ok: false, reason: '不支持符号链接 / 快捷方式文件' }
   }
-  if (st.isDirectory()) {
-    return { ok: false, reason: '暂不支持拖入文件夹，请压缩后再导入' }
-  }
-  if (!st.isFile()) return { ok: false, reason: '仅支持普通文件' }
+  if (!st.isFile() && !st.isDirectory()) return { ok: false, reason: '仅支持普通文件和文件夹' }
 
   // 3）路径中间任一段是链接 / 目录联接时，realpath 会与输入路径不同
   let real = ''
@@ -257,7 +238,7 @@ async function checkSource(rawPath: string, root: string): Promise<SourceCheck> 
   }
 
   // 4）危险可执行 / 脚本类型（同时看 realpath，防止改名绕过）
-  if (isDangerousRealFile(abs)) {
+  if (st.isFile() && isDangerousFile(real)) {
     return { ok: false, reason: '该类型文件存在安全风险，禁止导入' }
   }
 
@@ -270,151 +251,118 @@ async function checkSource(rawPath: string, root: string): Promise<SourceCheck> 
     return { ok: false, reason: '文件已在当前项目目录中，无需导入' }
   }
 
-  // 7）目标文件名：替换非法字符、去掉首尾空格 / 点、拒绝保留设备名
-  const cleaned = sanitizeName(basename(abs))
-  if (hasReservedDeviceName(cleaned)) {
-    return { ok: false, reason: '文件名是 Windows 保留名称，禁止导入' }
+  if (st.isDirectory() && (isPathInside(abs, root) || !basename(abs))) {
+    return { ok: false, reason: '不能导入磁盘根目录或包含当前项目的文件夹' }
   }
-
-  return {
-    ok: true,
-    abs,
-    name: truncateName(cleaned || '导入文件'),
-    size: st.size,
-    mtime: st.mtime,
-    atime: st.atime
+  const original = basename(abs)
+  const name = truncateName(sanitizeName(original) || '导入文件')
+  const skipped = st.isDirectory() ? SKIP_DIR_NAMES : SKIP_FILE_NAMES
+  if (original.startsWith('.') || skipped.has(name.toLowerCase())) {
+    return { ok: false, reason: '已跳过隐藏项、依赖目录或系统文件' }
   }
+  if (hasReservedDeviceName(name) || (st.isFile() && isDangerousFile(name))) {
+    return { ok: false, reason: '目标文件名或类型不安全' }
+  }
+  return { ok: true, abs, name, stat: st }
 }
 
-/**
- * 把来源文件复制到项目根目录：
- * COPYFILE_EXCL 独占创建，遇到同名依次尝试 `name (n).ext`；
- * 成功后保留时间戳并校验大小，任何不一致都删除目标并记为失败。
- */
-async function placeFile(
-  source: { abs: string; name: string; size: number; mtime: Date; atime: Date },
-  root: string,
-  rootReal: string
-): Promise<PlaceResult> {
-  // 目标父目录就是项目根：复制前再确认它仍是校验时的真实目录，防止根目录被替换成链接
-  try {
-    const parent = dirname(join(root, source.name))
-    const parentReal = await fsp.realpath(parent)
-    if (!isRealPathInside(root, parent) || normalizedKey(parentReal) !== normalizedKey(rootReal)) {
-      return { ok: false, reason: '目标目录不在项目根目录内' }
-    }
-  } catch {
-    return { ok: false, reason: '目标目录不可访问' }
-  }
-
-  // 本地文件管理器不限制体积，但复制前必须确认目标盘放得下，避免写满磁盘。
-  const spaceError = await checkDiskSpace(root, source.size)
-  if (spaceError) return { ok: false, reason: spaceError }
-
-  for (let seq = 0; seq < MAX_NAME_ATTEMPTS; seq++) {
-    const name = seq === 0 ? source.name : nameWithSuffix(source.name, seq)
-    const target = join(root, name)
-    // 9）目标不得与来源相同
-    if (isSamePath(target, source.abs)) {
-      return { ok: false, reason: '目标文件与来源相同，无需导入' }
-    }
-
-    // 10）独占创建：已存在会返回 EEXIST，换下一个序号重试
-    try {
-      await fsp.copyFile(source.abs, target, constants.COPYFILE_EXCL)
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code
-      if (code === 'EEXIST') continue
-      await unlinkQuietly(target)
-      return { ok: false, reason: copyErrorText(code) }
-    }
-
-    // 保留源文件的修改 / 访问时间；失败忽略，不影响导入结果
-    try {
-      await fsp.utimes(target, source.atime, source.mtime)
-    } catch {
-      /* 时间戳保留失败忽略 */
-    }
-
-    let copied: Stats
-    try {
-      copied = await fsp.stat(target)
-    } catch {
-      await unlinkQuietly(target)
-      return { ok: false, reason: '复制校验失败：无法读取目标文件' }
-    }
-    if (copied.size !== source.size) {
-      await unlinkQuietly(target)
-      return { ok: false, reason: '复制校验失败：文件大小与源文件不一致' }
-    }
-
-    return {
-      ok: true,
-      item: {
-        name,
-        relativePath: toPosix(relative(root, target)),
-        size: copied.size
-      },
-      size: copied.size
-    }
-  }
-
-  return { ok: false, reason: '目标目录同名文件过多，无法生成新文件名' }
+export async function chooseImport(e: IpcMainInvokeEvent, kind: unknown): Promise<IpcResult<string[]>> {
+  const win = BrowserWindow.fromWebContents(e.sender)
+  if (!win || (kind !== 'files' && kind !== 'folders')) return { ok: false, error: '无法打开选择窗口' }
+  const result = await dialog.showOpenDialog(win, {
+    title: kind === 'folders' ? '选择要导入的文件夹' : '选择要导入的文件',
+    buttonLabel: '导入',
+    properties: [kind === 'folders' ? 'openDirectory' : 'openFile', 'multiSelections', 'noResolveAliases']
+  })
+  return { ok: true, data: result.canceled ? [] : result.filePaths }
 }
 
-/**
- * 注册「从资源管理器拖入外部文件」的 IPC。
- * 只负责把文件复制到项目根目录；数据库索引由渲染端在成功后自行 scan。
- * 所有异常都在这里兜住，绝不向 IPC 抛未捕获异常。
- */
-export function registerExternalImportIpc(): void {
-  ipcMain.removeHandler(CH.fileImportExternal)
-  handleIpc(
-    CH.fileImportExternal,
-    async (_e, args: unknown): Promise<IpcResult<ExternalImportResult>> => {
-      try {
-        const parsed = parseArgs(args)
-        if ('error' in parsed) return { ok: false, error: parsed.error }
+/** 目录逐层独占创建，绝不合并或沿用现有的同名目录（可能是联接）。 */
+export async function copyExternal(
+  projectId: string, filePaths: unknown[], progress: (count: number, indexing: boolean) => void
+) {
+  const project = await resolveProjectRoot(projectId)
+  if ('error' in project) return project
+  const { root, rootReal } = project
+  if (existsSync(join(root, EXPORT_MARKER_NAME))) return { error: '项目目录带有导出标记，无法导入' }
+  const categories = new Map<string, string>()
+  const failed: ExternalImportFailure[] = []
+  const candidates = collectCandidates(filePaths, failed)
+  const pending = new Set(candidates.map(item => normalizedKey(item.raw)))
+  const suffixes = new Map<string, number>()
+  // 离线记录也占用原路径，避免新副本继承历史版本或手动标注。
+  const occupied = new Set<string>()
+  for (const file of store.data.files) {
+    if (file.projectId !== projectId) continue
+    occupied.add(normalizedKey(join(root, file.relativePath.split('/')[0])))
+  }
+  let directories = 0
+  let lastProgress = 0
 
-        const rootResult = await resolveProjectRoot(parsed.projectId)
-        if ('error' in rootResult) return { ok: false, error: rootResult.error }
-        const { root, rootReal } = rootResult
-
-        const imported: ExternalImportItem[] = []
-        const failed: ExternalImportFailure[] = []
-
-        const candidates = collectCandidates(parsed.filePaths, failed)
-        for (const candidate of candidates) {
-          const source = await checkSource(candidate.raw, root)
-          if (!source.ok) {
-            failed.push({ name: candidate.fallbackName, reason: source.reason })
-            logWarn('外部文件导入被拒绝', {
-              name: candidate.fallbackName,
-              reason: source.reason
-            })
-            continue
-          }
-
-          const placed = await placeFile(source, root, rootReal)
-          if (!placed.ok) {
-            failed.push({ name: candidate.fallbackName, reason: placed.reason })
-            logWarn('外部文件导入被拒绝', {
-              name: candidate.fallbackName,
-              reason: placed.reason
-            })
-            continue
-          }
-
-          imported.push(placed.item)
+  const copy = async (raw: string, parent: string, display: string, folder?: string): Promise<void> => {
+    pending.delete(normalizedKey(raw))
+    const reject = (reason: string) => { failed.push({ name: display, reason }) }
+    const source = await checkSource(raw, root)
+    if (!source.ok) return reject(source.reason)
+    const { abs, name, stat } = source
+    const directory = stat.isDirectory()
+    if (!directory) {
+      const error = await checkDiskSpace(root, stat.size)
+      if (error) return reject(error)
+    }
+    try {
+      // 复制前重新校验源与目标父目录，拒绝途中被换成链接的路径。
+      if (!isPathInside(rootReal, parent) || !isSamePath(await fsp.realpath(parent), parent) ||
+          !isSamePath(await fsp.realpath(abs), abs)) return reject('路径发生变化或包含链接')
+      const baseKey = normalizedKey(join(parent, name))
+      for (let seq = suffixes.get(baseKey) ?? 0; ; seq++) {
+        const candidate = !seq ? name : directory
+          ? name.slice(0, MAX_NAME_LENGTH - String(seq).length - 3) + ' (' + seq + ')'
+          : nameWithSuffix(name, seq)
+        const target = join(parent, candidate)
+        if (occupied.has(normalizedKey(target))) continue
+        // Windows 上 file → 已有同名目录可能返回 EPERM，提前避开冲突。
+        if (parent === root && existsSync(target)) continue
+        if (!directory && candidate.toLowerCase().endsWith('.zip') &&
+            existsSync(join(target.slice(0, -4), EXPORT_MARKER_NAME))) continue
+        try {
+          if (directory) await fsp.mkdir(target)
+          else await fsp.copyFile(abs, target, constants.COPYFILE_EXCL)
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code
+          if (code === 'EEXIST' || code === 'EISDIR') continue
+          return reject(copyErrorText(code))
         }
-
-        logInfo('外部文件导入完成', { imported: imported.length, failed: failed.length })
-        return { ok: true, data: { imported, failed } }
-      } catch {
-        // 日志只记通用信息，不写完整敏感路径
-        logError('外部文件导入异常')
-        return { ok: false, error: '导入文件失败，请稍后重试' }
+        if (parent === root || seq) suffixes.set(baseKey, seq + 1)
+        if (directory) {
+          directories++
+          const entries = await fsp.opendir(abs)
+          for await (const entry of entries) {
+            await copy(join(abs, entry.name), target, display + '/' + entry.name, folder ?? basename(abs))
+          }
+        } else {
+          const copied = await fsp.lstat(target).catch(() => null)
+          if (!copied?.isFile() || copied.size !== stat.size) {
+            await unlinkQuietly(target)
+            return reject('复制校验失败，无法读取副本或文件大小不一致')
+          }
+          await fsp.utimes(target, stat.atime, stat.mtime).catch(() => undefined)
+          categories.set(toPosix(relative(root, target)), folder ?? fileTypeOf(extname(name)).label)
+          if (Date.now() - lastProgress >= 150) {
+            progress(categories.size, false)
+            lastProgress = Date.now()
+          }
+        }
+        return
       }
+    } catch {
+      reject('无法访问文件或文件夹，请检查权限与路径')
     }
-  )
+  }
+
+  for (const candidate of candidates) {
+    if (pending.has(normalizedKey(candidate.raw))) await copy(candidate.raw, root, candidate.fallbackName)
+  }
+  logInfo('外部文件导入完成', { imported: categories.size, directories, failed: failed.length })
+  return { categories, directories, failed }
 }

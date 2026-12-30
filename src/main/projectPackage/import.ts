@@ -656,6 +656,18 @@ function buildFiles(
       }
     }
     copyOptionalFileFields(raw, file)
+    if(raw.generatedPhoto===true&&/\.lxpx\.[a-f0-9-]{36}\.png$/i.test(relativePath))file.generatedPhoto=true
+    if(isRecord(raw.retouch)){
+      const r=raw.retouch,work=maps.files.get(text(r.work,200)),output=maps.files.get(text(r.output,200))
+      if(work&&r.source===oldId)file.retouch={source:id,work,output,revision:text(r.revision,120),published:text(r.published,80),stage:r.stage==='返修'||r.stage==='已交付'?r.stage:undefined}
+    }
+    if(Array.isArray(raw.reviews))file.reviews=raw.reviews.filter(isRecord).flatMap(r=>{
+      const key=text(r.id,36)
+      if(!/^[a-f0-9-]{36}$/.test(key)||!['通过','返修','待回复'].includes(String(r.state)))return []
+      const pos=(n:unknown)=>typeof n==='number'&&n>=0&&n<=1?n:undefined
+      return [{id:key,revision:text(r.revision,80),name:text(r.name,160),date:nonNegative(r.date),board:integer(r.board,0),state:String(r.state),
+        note:text(r.note,4000),price:nonNegative(r.price),x:pos(r.x),y:pos(r.y),accepted:r.accepted===true}]
+    })
     used.add(id)
     result.push(file)
   }
@@ -785,6 +797,10 @@ function buildQuotations(
         quantity: finite(rowRaw.quantity, 1)
       }
       if (fileMapped && acceptedFiles.has(fileMapped)) row.fileId = fileMapped
+      if(isRecord(rowRaw.artwork)){
+        const a=rowRaw.artwork,source=maps.files.get(text(a.source,200))
+        if(source&&acceptedFiles.has(source))row.artwork={source,board:integer(a.board,0),label:text(a.label,160),revision:text(a.revision,80)}
+      }
       const processText = text(rowRaw.process, 300)
       if (processText) row.process = processText
       if (typeof rowRaw.totalPrice === 'number' && Number.isFinite(rowRaw.totalPrice)) {

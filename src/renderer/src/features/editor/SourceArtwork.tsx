@@ -7,8 +7,18 @@ import SourcePixels from './SourcePixels'
 
 function VectorGraphic({item,paths,guide}:{item:VectorNode;paths:Curve[];guide:string}){
   const {fill,stroke}=item.appearance
-  if(item.type==='path')return <path d={paths.map(pathData).join(' ')} fillRule={item.fillRule} fill={paint(fill)}
-    stroke={paint(stroke?.paint)} strokeWidth={stroke?.width} strokeLinecap={stroke?.cap} strokeLinejoin={stroke?.join}/>
+  if(item.type==='path'&&item.image&&paths[0]?.points.length===4){
+    const [a,b,,d]=paths[0].points.map(p=>p.anchor)
+    return <image width={1} height={1} preserveAspectRatio="none" href={item.image}
+      transform={'matrix('+[b[0]-a[0],b[1]-a[1],d[0]-a[0],d[1]-a[1],...a].join(' ')+')'}/>
+  }
+  const r=item.appearance.finish?.ramp
+  const stops=r?.stops.map((s,k)=><stop key={k} offset={s.at/100} stopColor={s.color} stopOpacity={s.opacity/100}/>)
+  if(item.type==='path')return <>
+    {r&&<defs>{r.kind==='linear'?<linearGradient id={guide} x1={r.from[0]} y1={r.from[1]} x2={r.to[0]} y2={r.to[1]}>{stops}</linearGradient>:
+      <radialGradient id={guide} cx={r.from[0]} cy={r.from[1]} r={Math.hypot(r.to[0]-r.from[0],r.to[1]-r.from[1])}>{stops}</radialGradient>}</defs>}
+    <path d={paths.map(pathData).join(' ')} fillRule={item.fillRule} fill={r?'url(#'+guide+')':paint(fill)} strokeDasharray={item.appearance.finish?.dash?.join(' ')} strokeMiterlimit={stroke?.miterLimit}
+    stroke={paint(stroke?.paint)} strokeWidth={stroke?.width} strokeLinecap={stroke?.cap} strokeLinejoin={stroke?.join}/></>
   if(item.type!=='text')return null
   const along=item.layout?.kind==='path'
   const x=along?0:item.anchor[0]
@@ -18,7 +28,7 @@ function VectorGraphic({item,paths,guide}:{item:VectorNode;paths:Curve[];guide:s
       fontFamily={run.font} fontSize={run.size} fill={paint(run.fill??fill)}>{line}</tspan>))
   return <>
     {along&&<defs><path id={guide} d={paths.map(pathData).join(' ')}/></defs>}
-    <text x={x} y={along?0:-item.anchor[1]} xmlSpace="preserve" fontSize={item.size}>
+    <text transform={item.glyphMatrix?'translate('+x+' '+(-item.anchor[1])+') matrix('+item.glyphMatrix.join(' ')+' 0 0) translate('+(-x)+' '+item.anchor[1]+')':undefined} x={x} y={along?0:-item.anchor[1]} xmlSpace="preserve" fontSize={item.size}>
       {along?<textPath href={'#'+guide}>{body}</textPath>:body}
     </text>
   </>
@@ -50,7 +60,11 @@ export function SourceArtwork({item,paths,session,raster,fail,children,dx,dy,pla
 }){
   const key=useId().replace(/[^a-zA-Z0-9]/g,'')+'src'
   const position=dx||dy?'translate('+dx+' '+dy+')':undefined
-  if(isVector(item))return <g data-source={item.id} transform={position} opacity={item.appearance.opacity}>
+  if(item.type==='path'&&item.frameMask)return <g data-source={item.id} transform={position} opacity={item.appearance.opacity}>
+    <defs><clipPath id={key}><path d={paths.map(pathData).join(' ')} clipRule={item.fillRule}/></clipPath></defs>
+    <g clipPath={'url(#'+key+')'}>{children}</g>
+  </g>
+  if(isVector(item))return <g style={{mixBlendMode:item.appearance.finish?.blend==='source-over'?'normal':item.appearance.finish?.blend}} data-source={item.id} transform={position} opacity={item.appearance.opacity}>
     <VectorGraphic item={item} paths={paths} guide={key}/>{children}
   </g>
   if(!raster||item.documentPath)return null

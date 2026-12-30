@@ -8,7 +8,7 @@ async function preview(bytes:Uint8Array, format:RasterDesign['pixelFormat'], w:n
   canvas.width=w
   canvas.height=h
   const ctx=canvas.getContext('2d')
-  if(!ctx||w*h>50_000_000||Math.max(w,h)>32767)throw new Error('图层超出显示范围')
+  if(!ctx||canvas.width!==w||canvas.height!==h||ctx.isContextLost())throw new Error('图层显示缓冲区分配失败，请检查可用内存和图形设备')
   const image=ctx.createImageData(w,h)
   const d=image.data
   const channels=mask?1:format.startsWith('cmyk')?5:format.startsWith('gray')?2:4

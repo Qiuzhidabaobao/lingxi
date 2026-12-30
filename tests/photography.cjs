@@ -32,7 +32,9 @@ esbuild.buildSync({
       export { planCategories } from './src/main/projects/classification'
       export { handlePhotoProtocol, withImageSource } from './src/main/files/photoProtocol'
       export { jobs } from './src/main/media/jobs'
-      export { photoUrl } from './src/shared/photoSource'
+      export { photoUrl, brandReviewIds } from './src/shared/photoSource'
+      export { cachedRaw } from './src/main/files/rawCache'
+      export { photoFilesOf, applyLocalPick, libraryRetouchOrder, resolveRetouchOrder } from './src/main/pick/repository'
       export { collapsePhotoPairs } from './src/main/photo/pairs'
       export { writeDeliveryCopy } from './src/main/photoExport/delivery'
       export { __photoExportInternals } from './src/main/photoExport'
@@ -41,6 +43,7 @@ esbuild.buildSync({
     loader: 'ts'
   },
   alias: {
+    '@/media/process': path.join(__dirname, 'media-inline.ts'),
     '@': path.join(project, 'src/main'),
     '@shared': path.join(project, 'src/shared'),
     electron: path.join(__dirname, 'electron-stub.cjs')
@@ -154,6 +157,39 @@ test('语义角色：品牌「定稿」与摄影「已交付」互不串味，�
   const converted = Object.fromEntries(app.store.data.files.map((file) => [file.id, file.isFinal]))
   assert.equal(converted['fp-final'], false)
   assert.equal(converted['fp-brand-final'], true)
+})
+
+test('品牌文件库只允许在线图片进入选片，不增加独立页面，不改变定稿状态', t => {
+  const data = app.store.data
+  const original = { projects: data.projects, files: data.files }
+  t.after(() => Object.assign(data, original))
+  data.projects = [{ id: 'brand-test', industry: 'brand' }, { id: 'photo-test', industry: 'photo' }]
+  const image = (id, ext, projectId = 'brand-test') => ({
+    id, projectId, ext, relativePath: 'a' + ext, categoryIds: [], labelIds: ['final'], isFinal: true
+  })
+  const rows = [
+    image('raw', '.dng'), image('doc', '.pdf'), image('jpeg', '.JPG'),
+    { ...image('offline', '.png'), offline: true }, image('text', '.txt'), image('png', '.png')
+  ]
+  data.files = [...rows, image('other', '.png', 'photo-test'),
+    image('photo-raw', '.dng', 'photo-test'), image('photo-jpeg', '.jpg', 'photo-test')]
+  assert.ok(!app.INDUSTRY_PROFILES.brand.menuKeys.includes('picker'))
+  assert.deepEqual(app.brandReviewIds(rows), ['raw', 'jpeg', 'png'])
+  assert.deepEqual(app.brandReviewIds(rows, new Set()), [])
+  assert.deepEqual(app.brandReviewIds(rows, new Set(['png', 'offline', 'other', 'raw'])), ['raw', 'png'])
+  const files = app.photoFilesOf('brand-test')
+  assert.deepEqual(app.inReviewOrder(files, app.brandReviewIds(rows)).map(f => f.id), ['raw', 'jpeg', 'png'])
+  assert.equal(app.photoFilesOf('photo-test').find(f => f.id === 'photo-jpeg').companionFileId, 'photo-raw')
+  assert.deepEqual(app.libraryRetouchOrder('brand-test', ['jpeg', 'raw']), ['jpeg', 'raw'])
+  for (const ids of [[], ['raw', 'raw'], ['other'], ['doc'], ['offline'], ['missing']]) {
+    assert.throws(() => app.libraryRetouchOrder('brand-test', ids))
+  }
+  assert.throws(() => app.resolveRetouchOrder('brand-test', ['raw']))
+  app.applyLocalPick(rows[0], 'rejected')
+  assert.equal(app.effectiveStatus(rows[0]), 'rejected')
+  assert.equal(rows[0].isFinal, true)
+  assert.deepEqual(rows[0].labelIds, ['final'])
+  assert.equal(rows[2].picks, undefined)
 })
 
 test('项目入口、勾选范围与选片顺序在两方向一致', () => {
@@ -349,6 +385,29 @@ test('摄影一键导出集成：勾选高清交付图写出原图副本，不�
   assert.ok(path.basename(outFile).endsWith('_交付.CR2'), path.basename(outFile))
   assert.equal(fs.statSync(outFile).size, sourceBytes.length)
   assert.deepEqual(fs.readFileSync(outFile), sourceBytes)
+  const only={...options,finishedOnly:true}
+  await assert.rejects(internals.runPhotoExport(only),/成片/)
+  function record(name,id,bytes){
+    const src=path.join(projectRoot,name)
+    fs.writeFileSync(src,bytes)
+    const f={...raw,id,name,relativePath:name,ext:path.extname(name),size:bytes.length,mtime:fs.statSync(src).mtimeMs}
+    app.store.data.files.push(f)
+    return f
+  }
+  raw.mtime=fs.statSync(path.join(projectRoot,raw.name)).mtimeMs
+  const work=record(raw.name+'.lxpx','work',Buffer.from('work'))
+  const {PNG}=require('pngjs')
+  const bytes=PNG.sync.write(new PNG({width:2,height:2}))
+  const end=record(raw.name+'.lxpx.'+require('node:crypto').randomUUID()+'.png','end',bytes)
+  end.generatedPhoto=true
+  raw.retouch={source:raw.id,work:work.id,output:end.id,revision:app.photoRevision(raw)+'/'+app.photoRevision(work),published:app.photoRevision(end)}
+  const result2=await internals.runPhotoExport(only)
+  assert.deepEqual(fs.readFileSync(result2.files[0]),bytes)
+  raw.retouch.stage='返修'
+  await assert.rejects(internals.runPhotoExport(only),/成片/)
+  delete raw.retouch.stage
+  fs.appendFileSync(path.join(projectRoot,work.name),'changed')
+  await assert.rejects(internals.runPhotoExport(only),/已变化/)
 })
 
 test('分类预览与应用一致，手动清空、旧自定义、离线及其他项目不受影响', () => {
@@ -377,6 +436,79 @@ test('分类预览与应用一致，手动清空、旧自定义、离线及其�
   assert.equal(plan('folder', true).changed, 2)
   assert.deepEqual(files[0].categoryIds, [])
   assert.deepEqual(files.slice(2), before.files.slice(2))
+})
+
+test('RAW 快速预览优先 JPEG，纯传感器 DNG 半尺寸显影并按文件版本刷新', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lingxi-raw-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const jpeg = require('jpeg-js')
+  const data = Buffer.alloc(512 * 512 * 4)
+  for (let i = 0; i < data.length; i++) data[i] = (i * 71 + (i >> 6)) & 255
+  const embedded = jpeg.encode({ width: 512, height: 512, data }, 94).data
+  assert.ok(embedded.length > 65536)
+  const header = Buffer.alloc(64)
+  header.write('II')
+  header.writeUInt16LE(42, 2)
+  header.writeUInt32LE(8, 4)
+  header.writeUInt16LE(2, 8)
+  for (const [p, tag, n] of [[10, 513, 64], [22, 514, embedded.length]]) {
+    header.writeUInt16LE(tag, p)
+    header.writeUInt16LE(4, p + 2)
+    header.writeUInt32LE(1, p + 4)
+    header.writeUInt32LE(n, p + 8)
+  }
+  const file = path.join(dir, 'test.dng')
+  fs.writeFileSync(file, Buffer.concat([header, embedded]))
+  assert.deepEqual(await app.jobs.rawPreview(file), embedded)
+  const dng = require('./fixtures/dng.cjs')()
+  fs.writeFileSync(file, dng)
+  const decoded = await app.jobs.rawPreview(file)
+  const { width, height, data: pixels } = jpeg.decode(decoded)
+  assert.deepEqual([width, height], [80, 60])
+  assert.ok(pixels[4 * 65] > pixels[4 * 65 + 2])
+  assert.equal(await app.jobs.rawPreview(file), decoded)
+  assert.deepEqual(fs.readFileSync(file), dng)
+  fs.writeFileSync(file, Buffer.alloc(256))
+  await assert.rejects(app.jobs.rawPreview(file), /RAW/)
+})
+
+test('RAW 本地缓存合并并发，跳过旧图，校验内容与原片版本，清理不影响原片', async t => {
+  const dir = fs.mkdtempSync(path.join(root, 'preview-cache-'))
+  const original = app.jobs.rawPreview
+  t.after(() => {
+    app.jobs.rawPreview = original
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const file = path.join(dir, 'fake.cr2'), cache = path.join(dir, 'thumbs')
+  fs.mkdirSync(cache)
+  fs.writeFileSync(file, 'sample')
+  fs.writeFileSync(path.join(cache, 'item.png'), 'obsolete')
+  const get = (kind = 'preview', only = false) => app.cachedRaw(cache, 'item', file, kind, () => true, only)
+  assert.equal(await get('thumb', true), null)
+  let calls = 0
+  app.jobs.rawPreview = async () => {
+    calls++
+    await new Promise(resolve => setTimeout(resolve, 20))
+    return Buffer.from('generated-' + calls)
+  }
+  const pair = await Promise.all([get(), get()])
+  assert.deepEqual(pair, [Buffer.from('generated-1'), Buffer.from('generated-1')])
+  assert.deepEqual(await get(), pair[0])
+  assert.equal(calls, 1)
+  fs.writeFileSync(path.join(cache, 'item@raw.jpg'), 'corrupt')
+  assert.equal(String(await get()), 'generated-2')
+  fs.writeFileSync(file, 'changed')
+  assert.equal(await get('preview', true), null)
+  assert.equal(String(await get()), 'generated-3')
+  fs.writeFileSync(path.join(cache, 'item@120.sig'), 'small')
+  fs.writeFileSync(path.join(cache, 'item@thumb.sig'), 'primary')
+  await app.jobs.removeCache(cache, ['item'], true)
+  assert.ok(!fs.existsSync(path.join(cache, 'item@120.sig')))
+  assert.ok(fs.existsSync(path.join(cache, 'item@thumb.sig')))
+  assert.equal(String(await get()), 'generated-3')
+  await app.jobs.removeCache(cache, ['item'], false)
+  assert.deepEqual(fs.readdirSync(cache), [])
+  assert.equal(fs.readFileSync(file, 'utf8'), 'changed')
 })
 
 test('RAW 跨块、嵌套 JPEG 与摘要共用异步读取，坏图不会误用数据', async t => {

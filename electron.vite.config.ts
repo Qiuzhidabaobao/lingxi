@@ -1,7 +1,10 @@
 // 2026-12-01 · 0.28.2 将主进程的运行期依赖封装进安装包。
 import { defineConfig } from 'electron-vite'
 import react from '@vitejs/plugin-react'
-import { resolve } from 'path'
+import { dirname, join, resolve } from 'path'
+import { createRequire } from 'node:module'
+import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import type { Plugin } from 'vite'
 
 /**
@@ -46,10 +49,35 @@ function injectCsp(): Plugin {
   }
 }
 
+// 与独立编辑器固定使用同一份 WASM，许可证和源码位置随模块分发。
+function cameraRaw(): Plugin {
+  return {
+    name: 'lingxi-camera-raw',
+    buildStart() {
+      const modules = createRequire(import.meta.url)
+      const entry = modules.resolve('@colorhythm/libraw-wasm')
+      const root = dirname(dirname(entry))
+      const cstruct = dirname(dirname(createRequire(entry).resolve('typed-cstruct')))
+      const wasm = readFileSync(modules.resolve('@colorhythm/libraw-wasm/libraw.wasm'))
+      if (createHash('sha256').update(wasm).digest('hex') !==
+          'c4cb97a7e4372da41a1ff6ec6e1146f38deb125b733b8bbb2e9c52727953aba8' ||
+          JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version !== '1.1.1') {
+        throw new Error('RAW 解码器版本或校验失败，请核实来源和许可说明')
+      }
+      this.emitFile({ type: 'asset', fileName: 'libraw.wasm', source: wasm })
+      const notices = [resolve('third-party/LibRaw.txt'), join(root, 'LICENSE'),
+        join(root, 'LibRaw/COPYRIGHT'), join(root, 'LibRaw/LICENSE.CDDL'), join(cstruct, 'LICENSE')]
+      this.emitFile({ type: 'asset', fileName: 'LibRaw-LICENSE.txt',
+        source: notices.map(path => readFileSync(path, 'utf8')).join('\n\n') })
+    }
+  }
+}
+
 // 两个进程分别执行同一份本地 PDF.js Worker。开发模式仍使用各自的模块解析。
 const pdfWorker = 'pdfjs-dist/build/pdf.worker.mjs'
 export default defineConfig(({ command }) => ({
   main: {
+    plugins: [cameraRaw()],
     build: {
       minify: 'esbuild',
       externalizeDeps: false,

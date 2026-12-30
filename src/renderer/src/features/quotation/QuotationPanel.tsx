@@ -1125,7 +1125,10 @@ export default function QuotationPanel(): JSX.Element {
         // 缩略图来自组件外的模块级缓存，缓存更新时 record 不一定会变，必须每次重渲染
         shouldCellUpdate: () => true,
         render: (_v, row) => (
-          <ThumbCell dataUrl={getThumb(row.fileId)} fileId={row.fileId} />
+          <><ThumbCell dataUrl={getThumb(row.fileId)} fileId={row.fileId} />
+            {row.artwork&&<Button type="text" size="small" icon={<EditOutlined/>}
+              title={'打开源工程 · '+row.artwork.label+' · 画板 '+(row.artwork.board+1)} aria-label="在灵析编辑器打开源工程"
+              onClick={async()=>{const r=await api.designEditor.launchStudio(row.artwork!.source);if(!r.ok)message.error(r.error||'源工程不可用')}}/>}</>
         )
       },
       {

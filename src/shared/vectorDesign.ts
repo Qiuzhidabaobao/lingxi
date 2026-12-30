@@ -34,6 +34,7 @@ export type VectorLiveEffect =
   | { type: 'offset-path'; offset: number; join: 0 | 1 | 2; miterLimit: number }
 
 export interface VectorAppearance {
+  finish?:{dash?:number[];blend?:'multiply'|'screen'|'overlay'|'darken'|'lighten'|'difference'|'exclusion'|'source-over';ramp?:{kind:'linear'|'radial';from:VectorPoint;to:VectorPoint;pitch:number;stops:{at:number;color:string;opacity:number}[]}}
   effects?: VectorLiveEffect[]
   opacity: number
   fill?: VectorPaint
@@ -41,6 +42,9 @@ export interface VectorAppearance {
 }
 
 interface VectorNodeBase {
+  frameMask?:{generated?:boolean;kind:'clip'|'fade';angle:number;start:number;end:number;reverse:boolean}
+  image?:string
+  glyphMatrix?:number[]
   id: string
   parentId: string
   name: string
@@ -53,7 +57,7 @@ interface VectorNodeBase {
 export type VectorNode = VectorNodeBase & (
   | { type: 'layer' | 'group' | 'compound' }
   | { type: 'path'; closed: boolean; fillRule: 'nonzero' | 'evenodd';
-      points: VectorBezierPoint[] }
+      points: VectorBezierPoint[]; subpaths?: {points:VectorBezierPoint[];closed:boolean}[] }
   | { type: 'text'; text: string; anchor: VectorPoint; font: string; size: number; runs?: VectorTextRun[]; layout?: VectorTextLayout }
 )
 
@@ -63,6 +67,7 @@ export interface VectorDesign {
   units: 'pt'
   coordinates: 'y-up'
   artboards: { name: string; rect: VectorRect }[]
+  images?:Record<string,string>
   nodes: VectorNode[]
   sourceColorWarnings?: string[]
   sourceColorMode?: 'rgb' | 'cmyk'

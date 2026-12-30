@@ -5,7 +5,16 @@ const {buildSync}=require('node:module').createRequire(require.resolve('vite'))(
 const mod={}
 const {outputFiles}=buildSync({entryPoints:[path.resolve(__dirname,'../src/main/designDocuments/studioWelcome.ts')],bundle:true,platform:'node',write:false})
 new Function('module','require',outputFiles[0].text)(mod,require)
-const {welcomeRequest}=mod.exports
+const {welcomeRequest,projectMatch}=mod.exports
+test('项目识别只接受在线已收录文件，拒绝含糊的项目归属',()=>{
+  const a={id:'a',rootPath:path.resolve('test')},b={...a,id:'b'}
+  const f={relativePath:'one.dng',projectId:'a'}
+  const db={projects:[a,b],files:[f]}
+  const lookup=()=>projectMatch(db,path.resolve('test/one.dng'),p=>path.join(p.rootPath,'one.dng'))
+  assert.equal(lookup(),a)
+  f.offline=true;assert.equal(lookup(),undefined);f.offline=false
+  db.files.push({...f,projectId:'b'});assert.throws(lookup,/多个项目/)
+})
 
 test('欢迎页按项目访问时间排序，仅返回可编辑文件，查找来源限于所属项目',()=>{
   const db={

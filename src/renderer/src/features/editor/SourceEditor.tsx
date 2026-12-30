@@ -611,10 +611,10 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
     {newSize&&create&&<div className="lx-shade">
       <div className="lx-dialog" role="dialog">
         <h3>新建文档</h3><button className="lx-close" onClick={()=>setNewSize(undefined)}>取消</button>
-        {newSize.map((n,index)=><label key={index}>{index?'高度':'宽度'} <input type="number" min={1} max={16384} value={n||''}
+        {newSize.map((n,index)=><label key={index}>{index?'高度':'宽度'} <input type="number" min={1} value={n||''}
           onChange={e=>setNewSize(newSize.map((v,i)=>i===index?+e.target.value:v))}/></label>)}
         <div className="lx-row">{[false,true].map(isVector=><button key={String(isVector)}
-          disabled={newSize.some(n=>!Number.isInteger(n)||n<1||n>16384)||(!isVector&&newSize[0]*newSize[1]>50000000)}
+          disabled={newSize.some(n=>!Number.isSafeInteger(n)||n<1)||!Number.isSafeInteger(newSize[0]*newSize[1]*4)}
           className={isVector===!!vector?'primary':''} onClick={()=>{
             setNewSize(undefined);guard(()=>create(newSize[0],newSize[1],isVector))
           }}>{isVector?'矢量稿 · pt':'画板 · px'}</button>)}</div>

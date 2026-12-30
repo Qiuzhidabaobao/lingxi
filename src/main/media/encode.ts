@@ -1,7 +1,7 @@
 // 2026-12-03 · 1.0.0 摄影预览图 JPEG 编码：隐藏离屏窗口 + canvas 绘制 + 水印。
 // 设计要点：
 // - 懒创建 offscreen BrowserWindow（必须在 app.whenReady() 之后），所有编码经并发为 1 的队列串行；
-// - 源图在 Node 侧读成 base64 data URL，RAW 使用 rawPreview 提取的内嵌 JPEG；
+// - 源图在 Node 侧读成 base64 data URL，RAW 使用快速预览；
 // - canvas 重绘会天然剥离 EXIF / GPS，输出干净 JPEG；
 // - 单次 60s 超时，窗口级失败重建一次；dispose 未调用也不会阻止进程退出。
 import { app, BrowserWindow } from 'electron'
@@ -204,18 +204,15 @@ async function ensureWindow(): Promise<BrowserWindow> {
   return win
 }
 
-/** 读取源图并转成 data URL；RAW 走内嵌 JPEG 提取。 */
+/** 读取源图并转成 data URL；RAW 走快速预览。 */
 async function loadSourceImage(srcPath: string): Promise<SourceImage> {
   const ext = extname(srcPath).toLowerCase()
   const stat = await fsp.stat(srcPath)
   if (!stat.isFile() || stat.size <= 0) throw new Error('源文件不存在或为空')
 
   if (fileTypeOf(ext).key === 'raw') {
-    const { preview } = await runMedia('inspect', srcPath, { digest: false, preview: true, exif: false })
-    const embedded = preview && Buffer.from(preview.buffer, preview.byteOffset, preview.byteLength)
-    if (!embedded || embedded.length === 0) {
-      throw new Error('无法从 RAW 中提取内嵌预览图')
-    }
+    const preview = await runMedia('rawPreview', srcPath)
+    const embedded = Buffer.from(preview.buffer, preview.byteOffset, preview.byteLength)
     return {
       dataUrl: `data:image/jpeg;base64,${embedded.toString('base64')}`,
       ext

@@ -301,6 +301,81 @@ test('历史库、既有交付与 0.29.0 客户对账回归', async (t) => {
     assert.equal(fixture.contents.listenerCount('destroyed'), 0)
   })
 
+  await t.test('外部多选和目录导入不限批量，保留层级、原件及分类，拒绝递归和链接', async (t) => {
+    const { app: electron, dialog } = require('./electron-stub.cjs')
+    const getPath = electron.getPath
+    t.mock.method(electron, 'getPath', key => key === 'appData' ? path.join(root, 'settings', 'roaming') : getPath(key))
+    const id = 'bulk-import'
+    const rootPath = path.join(root, id)
+    const input = path.join(root, 'synthetic')
+    const folder = path.join(input, '批次甲')
+    const nested = path.join(folder, '子目录', '嵌套.txt')
+    const second = path.join(input, '批次乙')
+    const data = app.store.data
+    data.projects.push({ id, name: id, rootPath, createdAt: 1, updatedAt: 1 })
+    t.after(() => {
+      for (const key of ['files', 'directories', 'categories']) {
+        data[key] = data[key].filter(item => item.projectId !== id)
+      }
+      data.projects = data.projects.filter(p => p.id !== id)
+    })
+    write(path.join(rootPath, '0.txt'), 'existing')
+    write(nested, 'nested')
+    write(path.join(folder, '拒绝.cmd'), 'synthetic')
+    write(path.join(folder, '.hidden'), 'hidden')
+    fs.mkdirSync(path.join(second, '空目录'), { recursive: true })
+    fs.symlinkSync(rootPath, path.join(folder, '循环'), 'junction')
+    const loose = Array.from({ length: 128 }, (_, i) => {
+      const file = path.join(input, i + '.txt')
+      write(file, String(i))
+      return file
+    })
+    write(path.join(input, '类型.csv'), '1,2')
+    const options = []
+    t.mock.method(dialog, 'showOpenDialog', async (_win, opts) => {
+      options.push(opts.properties)
+      return { canceled: false, filePaths: opts.properties.includes('openFile') ? loose : [folder, second] }
+    })
+    const files = await invoke('files:chooseImport', 'files')
+    const folders = await invoke('files:chooseImport', 'folders')
+    assert.equal(files.data.length, 128)
+    assert.equal(folders.data.length, 2)
+    assert.ok(options.every(props => props.includes('multiSelections')))
+    assert.ok(options[1].includes('openDirectory'))
+    const perform = filePaths => invoke('files:importExternal', { projectId: id, filePaths })
+    const result = await perform([...files.data, nested, ...folders.data, folder, path.join(input, '类型.csv')])
+    assert.equal(result.ok, true, result.error)
+    assert.equal(result.data.scanError, undefined)
+    assert.equal(result.data.imported, 130, JSON.stringify(result.data.failed.slice(0, 3)))
+    assert.equal(result.data.failed.length, 3)
+    assert.equal(result.data.directories, 4)
+    assert.equal(read(path.join(rootPath, '0.txt')), 'existing')
+    assert.equal(read(path.join(rootPath, '0 (1).txt')), '0')
+    assert.equal(read(path.join(rootPath, '批次甲', '子目录', '嵌套.txt')), 'nested')
+    assert.equal(read(nested), 'nested')
+    assert.ok(loose.every(file => fs.existsSync(file)))
+    assert.ok(!fs.existsSync(path.join(rootPath, '批次甲', '拒绝.cmd')))
+    assert.ok(data.directories.some(d => d.projectId === id && d.relativePath === '批次乙/空目录'))
+    const lookup = rel => data.files.find(f => f.projectId === id && f.relativePath === rel)
+    const category = rel => lookup(rel).categoryIds.map(cid => data.categories.find(c => c.id === cid).name)
+    assert.deepEqual(category('批次甲/子目录/嵌套.txt'), ['批次甲'])
+    assert.deepEqual(category('类型.csv'), ['表格'])
+    assert.deepEqual(category('0 (1).txt'), ['文档'])
+    assert.deepEqual(category('0.txt'), [])
+    await invoke('files:setCategories', { id: lookup('1.txt').id, categoryIds: [] })
+    const retry = await perform([folder, root, rootPath, path.join(rootPath, '0.txt')])
+    assert.equal(retry.data.imported, 1)
+    assert.equal(retry.data.failed.length, 6)
+    assert.equal((await invoke('projects:scan', { id })).ok, true)
+    assert.deepEqual(category('批次甲 (1)/子目录/嵌套.txt'), ['批次甲'])
+    assert.deepEqual(category('1.txt'), [])
+    assert.deepEqual(category('2.txt'), ['文档'])
+    await invoke('categories:plan', { projectId: id, mode: 'type', apply: true })
+    assert.equal((await invoke('projects:scan', { id })).ok, true)
+    assert.deepEqual(category('批次甲/子目录/嵌套.txt'), ['文档'])
+    assert.deepEqual(category('1.txt'), [])
+  })
+
   const exportOptions = {
     projectId: 'p1', scope: 'final', includeFonts: true, includeLinkedImages: true,
     includeVersions: true, includeTable: true

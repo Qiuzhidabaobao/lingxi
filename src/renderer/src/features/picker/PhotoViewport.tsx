@@ -27,8 +27,9 @@ export function compareDrop(onDrop: (id: string) => void) {
 }
 
 /** 变换只作用于图片显示，滚轮缩放围绕光标，切换文件时父级用 key 重置。 */
-export function PhotoViewport({ src, file, fallback, onError, onClose, onCompare }: {
+export function PhotoViewport({ src, thumb, file, fallback, onError, onClose, onCompare }: {
   src?: string
+  thumb?: string
   file: ProjectFile
   fallback: ReactNode
   onError: () => void
@@ -39,6 +40,7 @@ export function PhotoViewport({ src, file, fallback, onError, onClose, onCompare
   const image = useRef<HTMLImageElement>(null)
   const drag = useRef<{ id: number; x: number; y: number }>()
   const [view, setView] = useState(fit)
+  const [loaded, setLoaded] = useState<string>()
   const [moving, setMoving] = useState(false)
 
   function limit(next: typeof fit): typeof fit {
@@ -88,7 +90,9 @@ export function PhotoViewport({ src, file, fallback, onError, onClose, onCompare
       }}
       onLostPointerCapture={() => { drag.current = undefined; setMoving(false) }}
       onDoubleClick={() => view.scale === 1 && !view.x && !view.y ? onClose() : setView(fit)}>
-      {src ? <img className="picker-fs-img" ref={image} alt={file.name} src={src} draggable={false}
+      {src && thumb && loaded !== src && <img src={thumb} alt="" draggable={false}
+        style={{ position: 'absolute', width: 'calc(100% - 156px)', height: 'calc(100% - 24px)', objectFit: 'contain', pointerEvents: 'none' }} />}
+      {src ? <img onLoad={() => setLoaded(src)} className="picker-fs-img" ref={image} alt={file.name} src={src} draggable={false}
         onError={onError} style={{ transform: `translate(${view.x}px,${view.y}px) scale(${view.scale})` }} /> : fallback}
       {(view.x !== 0 || view.y !== 0 || view.scale !== 1) &&
         <button className="picker-fit" onPointerDown={e => e.stopPropagation()} onClick={() => setView(fit)}>

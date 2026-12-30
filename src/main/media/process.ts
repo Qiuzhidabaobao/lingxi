@@ -78,9 +78,10 @@ function createService(name: string, concurrency: number, timeout: number) {
 }
 
 const cache = createService('灵析 · 缩略图缓存', 4, 20_000)
+const previews = createService('灵析 · RAW 快速预览', 1, 90_000)
 const sources = createService('灵析 · 原片与设计稿分析', 1, 90_000)
 
 export function runMedia<K extends keyof Tasks>(task: K, ...args: Parameters<Tasks[K]>): Promise<Awaited<ReturnType<Tasks[K]>>> {
-  const run = task === 'readCache' || task === 'removeCache' ? cache : sources
+  const run = task === 'rawPreview' ? previews : task === 'readCache' || task === 'removeCache' ? cache : sources
   return run(task, args) as Promise<Awaited<ReturnType<Tasks[K]>>>
 }

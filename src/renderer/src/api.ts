@@ -97,7 +97,7 @@ async function scanProject(id: string, automatic = false): Promise<IpcResult<Pro
 
 export const api = {
   designEditor: {
-    launchStudio: (id:string,order?:string[]):Promise<IpcResult<void>> => invoke(CH.designEditorLaunchStudio,id,order),
+    launchStudio: (id:string,order?:string[],from?:'library'):Promise<IpcResult<void>> => invoke(CH.designEditorLaunchStudio,id,order,from),
     choose: (projectId?:string): Promise<IpcResult<{name:string; session:EditorSessionView; entry?:ProjectFile}|null>> => invoke(CH.designEditorChoose,projectId),
     image: (id:string,versionId:string): Promise<IpcResult<Uint8Array>> => invoke(CH.designVersionImage,id,versionId),
     open: (id:string,versionId?:string): Promise<IpcResult<EditorSessionView>> => invoke(CH.designEditorOpen,id,versionId),
@@ -246,7 +246,9 @@ export const api = {
     /** 在资源管理器中打开项目根目录。 */
     openProjectDir: (projectId: string): Promise<IpcResult<null>> =>
       invoke(CH.fileOpenProjectDir, { projectId }),
-    /** 把外部拖入的文件复制到项目根目录（主进程做危险类型 / 敏感位置校验）。 */
+    chooseImport: (kind: 'files' | 'folders'): Promise<IpcResult<string[]>> =>
+      invoke(CH.fileChooseImport, kind),
+    /** 复制外部文件和文件夹，完成扫描后返回汇总。 */
     importExternal: (
       projectId: string,
       filePaths: string[]
@@ -257,7 +259,7 @@ export const api = {
     /** 小尺寸缩略图（默认 120px 宽）：供报价单等密集图片列表使用，dataUrl 很小。 */
     thumbSmall: (id: string, size?: number): Promise<IpcResult<{ dataUrl: string }>> =>
       invoke(CH.fileThumbSmall, { id, size }),
-    /** 选片台直接读取原图。RAW 原样读取内嵌预览。 */
+    /** 选片台直接读取原图。RAW 使用快速预览。 */
     preview: (id: string): Promise<IpcResult<PhotoPreviewResult>> =>
       invoke(CH.filePreview, { id }),
     /** 用 PS / LR / 系统默认程序打开 RAW；JPG 会自动找同目录同名 RAW。 */
@@ -521,6 +523,7 @@ export const api = {
     saveConfig: (projectId: string, config: PickProjectConfig): Promise<IpcResult<PickProjectConfig>> =>
       invoke(CH.pickConfigSave, { projectId, config }),
     /** 写本地轨；没有客户轨冲突时同步写终选。 */
+    retouchStage:(projectId:string,id:string,stage:string):Promise<IpcResult<null>>=>invoke(CH.retouchStage,{projectId,id,stage}),
     setPick: (
       fileId: string,
       status: PickStatus,

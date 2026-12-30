@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto'
 import {createServer} from 'node:net'
-import {join} from 'node:path'
+import {join,resolve} from 'node:path'
 import {mkdir,writeFile,rename} from 'node:fs/promises'
 import type {Project,ProjectFile} from '@shared/types'
 
@@ -36,9 +36,24 @@ export function welcomeRequest(db:Catalog,q:Request,locate:Locate){
   throw Error('未知请求')
 }
 
-// A fresh, per-run endpoint has no authority over the project editing bridge.
-// Only the two local main processes see the endpoint ticket.
-export async function startStudioWelcome(appData:string,catalog:()=>Catalog,locate:Locate){
+// Identification returns no ticket. Establishing a write session needs manager approval.
+export function projectMatch(db:Catalog,path:string,locate:Locate){
+  if(typeof path!=='string'||!supported.test(path))return
+  const target=resolve(path).toLowerCase()
+  const roots=new Map(db.projects.map(p=>[p.id,p]))
+  let found:Project|undefined
+  for(const f of db.files){
+    const p=roots.get(f.projectId)
+    if(!p||f.offline||resolve(p.rootPath,f.relativePath).toLowerCase()!==target)continue
+    const actual=locate(p,f)
+    if(!actual||resolve(actual).toLowerCase()!==target)continue
+    if(found&&found.id!==p.id)throw Error('文件属于多个项目，请从目标项目打开')
+    found=p
+  }
+  return found
+}
+export async function startStudioWelcome(appData:string,catalog:()=>Catalog,locate:Locate,
+  attach?:(project:Project,client:string,resume?:string)=>Promise<unknown>){
   if(process.platform!=='win32')return
   const token=randomUUID(),key=randomUUID()
   const server=createServer(socket=>{
@@ -46,7 +61,7 @@ export async function startStudioWelcome(appData:string,catalog:()=>Catalog,loca
     const chunks:Buffer[]=[]
     socket.on('error',()=>{})
     socket.setTimeout(3000,()=>socket.destroy())
-    socket.on('data',function receive(chunk:Buffer){
+    socket.on('data',async function receive(chunk:Buffer){
       if((size+=chunk.length)>4096){socket.destroy();return}
       chunks.push(chunk)
       if(chunk.at(-1)!==10)return
@@ -54,6 +69,14 @@ export async function startStudioWelcome(appData:string,catalog:()=>Catalog,loca
       try{
         const q=JSON.parse(Buffer.concat(chunks).toString())
         if(q.key!==key){socket.destroy();return}
+        if(q.op==='match'||q.op==='attach'){
+          const p=projectMatch(catalog(),q.path,locate)
+          if(!p||q.op==='match')return socket.end(JSON.stringify({data:p?{id:p.id,name:p.name}:null}))
+          if(!attach||typeof q.client!=='string'||!/^[0-9a-f-]{36}$/.test(q.client))throw Error('连接请求无效')
+          socket.setTimeout(90000)
+          const data=await attach(p,q.client,q.resume)
+          return socket.end(JSON.stringify({data}))
+        }
         socket.end(JSON.stringify({data:welcomeRequest(catalog(),q,locate)}))
       }catch(e){socket.end(JSON.stringify({error:e instanceof Error?e.message:'无法读取项目'}))}
     })

@@ -3,7 +3,7 @@ import { digest, MAX_MANIFEST_BYTES, parseManifest, type DesignDocument } from '
 
 const COLORS = 'color/palettes'
 const ICC_PREFIX = 'color/icc/'
-const MAX_PROFILE_BYTES = 16 * 1024 * 1024
+const MAX_PROFILE_BYTES = 0xffffffff // ICC header stores its byte length as uint32
 const profileKey = (id: string): string => ICC_PREFIX + id
 const isLabel = (value: unknown): value is string =>
   typeof value === 'string' && value.trim().length > 0 && value.length <= 250

@@ -3,7 +3,7 @@ import { initializeCanvas, readPsd } from 'ag-psd'
 import { PNG } from 'pngjs'
 import type { SourcePreview } from '../../shared/designEditor'
 import { extractXmpThumbnail } from '../ai/xmpThumbnail'
-import { readBounded } from './localFiles'
+import { availableBytes, readBounded } from './localFiles'
 import type { DesignDocument } from './document'
 import { readRasterDocument } from './raster'
 import { readVectorDocument } from './vector'
@@ -15,9 +15,9 @@ function photoshopPreview(bytes:Buffer):SourcePreview|undefined {
   initializeCanvas(()=>{throw new Error('不创建屏幕画布')},
     (width,height)=>({width,height,data:new Uint8ClampedArray(width*height*4),colorSpace:'srgb' as const}))
   const options:import('ag-psd').ReadOptions={skipLayerImageData:true,skipLinkedFilesData:true,useImageData:true,useRawThumbnail:true,
-    totalMemoryLimit:192*1024*1024,imageResourcesWhitelist:['thumbnail']}
+    totalMemoryLimit:availableBytes(),imageResourcesWhitelist:['thumbnail']}
   const pixels=bytes.readUInt32BE(14)*bytes.readUInt32BE(18)
-  const skip=pixels>24*1024*1024||pixels===0
+  const skip=pixels*4>availableBytes()||pixels===0
   for(const skipCompositeImageData of skip?[true]:[false,true]){
     try{
       const psd=readPsd(bytes,{...options,skipCompositeImageData})
@@ -40,7 +40,7 @@ function photoshopPreview(bytes:Buffer):SourcePreview|undefined {
 }
 
 async function reference(path:string,ai:boolean):Promise<SourcePreview|undefined>{
-  const bytes=await readBounded(path,(ai?128:256)*1024*1024)
+  const bytes=await readBounded(path)
   if(!ai)return photoshopPreview(bytes)
   const thumbnail=extractXmpThumbnail(bytes)?.dataUrl
   if(bytes.subarray(0,5).equals(Buffer.from('%PDF-')))return {kind:'pdf',bytes,thumbnail}

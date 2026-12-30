@@ -1,11 +1,14 @@
 // 2026-12-03 · 1.0.0 摄影选片包：项目 / 配置 / 三轨数据 / 批次的公共读写层。
 // 本文件只做「读数据库 + 轻校验 + 标准写法」，不注册 IPC，也不碰 UI。
 // 所有来自渲染进程 / 选片包的值都按不可信处理：先归一化再落库。
+import {withFinishes} from '@shared/workflow'
 import { statSync } from 'fs'
 import { store } from '@/store'
 import { industryProfile } from '@shared/industry'
 import { projectIndustry } from '@/industry/roles'
 import { fileTypeOf } from '@shared/fileTypes'
+import { canRetouch, inReviewOrder, retouchOrder } from '@shared/workflow'
+import { canPickBrandImage } from '@shared/photoSource'
 import { collapsePhotoPairs } from '@/photo/pairs'
 import { resolveProjectFile } from '@/util/security'
 import { sha256File } from '@/util/fileDigest'
@@ -194,13 +197,34 @@ export function compareByPath(a: ProjectFile, b: ProjectFile): number {
   return a.relativePath.localeCompare(b.relativePath, 'zh-CN', { numeric: true, sensitivity: 'base' })
 }
 
-/** 项目内的照片文件；传 sessionId 时只取该场次。RAW + 同名 JPG 只返回一次。 */
+/** 摄影模式折叠同名 RAW + JPG。品牌文件库可分别勾选，必须保留各自的 id。 */
 export function photoFilesOf(projectId: string, sessionId?: string): ProjectFile[] {
+  const photography = projectIndustry(projectId) === 'photo'
   const files = store.data.files
-    .filter((file) => file.projectId === projectId && isPhotoFile(file))
+    .filter((file) => file.projectId === projectId && (photography ? isPhotoFile(file) : canPickBrandImage(file)))
     .filter((file) => !sessionId || file.sessionId === sessionId)
     .sort(compareByPath)
-  return collapsePhotoPairs(files)
+  return photography ? withFinishes(collapsePhotoPairs(files.filter(f=>!f.generatedPhoto)),store.data.files) : files
+}
+
+/** 文件库明确勾选的原件可以直接修图，不读取或改变选片标记。 */
+export function libraryRetouchOrder(projectId: string, order: string[]): string[] {
+  const rows = inReviewOrder(store.data.files.filter(f => f.projectId === projectId), order)
+  if (!order.length || new Set(order).size !== order.length || rows.length !== order.length ||
+      rows.some(f => f.offline || !canRetouch(f.ext))) throw Error('所选图片已变化，请刷新文件库后重试')
+  return order
+}
+
+/** 只接受当前项目中仍然终选的列表项。摄影项目的选中状态记在 JPG 上，修图交给配对原片。 */
+export function resolveRetouchOrder(projectId: string, order: string[]): string[] {
+  const rows = inReviewOrder(photoFilesOf(projectId), order)
+  if (!order.length || new Set(order).size !== order.length || retouchOrder(rows).length !== order.length) {
+    throw Error('选片状态已变化，请刷新图片管理后重试')
+  }
+  if (projectIndustry(projectId) !== 'photo') return order
+  const raw = new Set(store.data.files.filter(f =>
+    f.projectId === projectId && !f.offline && fileTypeOf(f.ext).key === 'raw').map(f => f.id))
+  return rows.map(f => f.companionFileId && raw.has(f.companionFileId) ? f.companionFileId : f.id)
 }
 
 /** 场次列表：优先项目里已重建的 sessions，缺失时按文件的 sessionId 现场归并。 */

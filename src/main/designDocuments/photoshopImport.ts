@@ -6,14 +6,12 @@ import { RASTER_BLEND_MODES, type RasterDesign, type RasterLayer, type RasterSma
 import { nativeDesignDocumentCodec } from './codec'
 import { setDesignColors } from './colors'
 import { createDesignDocument, digest, type DesignDocument } from './document'
-import { readBounded } from './localFiles'
+import { availableBytes, readBounded } from './localFiles'
 import { decodePhotoshopChannel } from './photoshopChannels'
 import { readRasterDocument, validateRasterAdjustment } from './raster'
 import { packSmartDocument } from './smartDocument'
 import { decodeLinkedRaster } from './linkedRaster'
 
-const MAX_PHOTOSHOP_BYTES = 64 * 1024 * 1024
-const MAX_PIXELS = 96 * 1024 * 1024
 const allowedLayerFields = new Set([
   'name', 'nameSource', 'id', 'version', 'top', 'bottom', 'left', 'right', 'blendMode', 'opacity',
   'hidden', 'locked', 'transparencyProtected', 'protected', 'effectsOpen', 'sectionDivider', 'opened',
@@ -104,7 +102,7 @@ function readSiblingSmartSource(parent: PhotoshopSource, reference: LinkedFile):
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
   try {
     const stat = fstatSync(fd)
-    if (!stat.isFile() || stat.size > MAX_PHOTOSHOP_BYTES || stat.size < 26) throw new Error('链接源大小无效')
+    if (!stat.isFile() || stat.size < 26) throw new Error('链接源大小无效')
     const data = Buffer.alloc(stat.size)
     for (let offset = 0; offset < data.length;) {
       const count = readSync(fd, data, offset, data.length - offset, offset)
@@ -121,9 +119,9 @@ function readSiblingSmartSource(parent: PhotoshopSource, reference: LinkedFile):
 
 export function decodePhotoshopEditable(bytes: Buffer, extension: '.psd' | '.psb', documentId: string, nesting = 0, sourceInfo: PhotoshopSource = {}): DesignDocument {
   if (nesting > 4) throw new Error('嵌套智能对象超过迁移深度')
-  if (bytes.length < 26 || bytes.length > MAX_PHOTOSHOP_BYTES || bytes.toString('ascii', 0, 4) !== '8BPS' ||
+  if (bytes.length < 26 || bytes.toString('ascii', 0, 4) !== '8BPS' ||
       bytes.readUInt16BE(4) !== (extension === '.psd' ? 1 : 2)) {
-    throw new Error('Photoshop 文件头与后缀不符，或源文件超过大小上限')
+    throw new Error('Photoshop 文件头与后缀不符')
   }
   const colorMode = bytes.readUInt16BE(24)
   const depth = bytes.readUInt16BE(22)
@@ -135,13 +133,14 @@ export function decodePhotoshopEditable(bytes: Buffer, extension: '.psd' | '.psb
   const channels = colorMode === 4 ? 5 : colorMode === 1 ? 2 : 4
   const sampleBytes = depth / 8
   const stride = channels * sampleBytes
-  if (bytes.readUInt32BE(14) * bytes.readUInt32BE(18) * stride > MAX_PIXELS) {
-    throw new Error('Photoshop 画布超过可编辑导入的像素上限')
+  const memory = availableBytes()
+  if (bytes.readUInt32BE(14) * bytes.readUInt32BE(18) * stride > memory) {
+    throw new Error('可用内存不足以解码 Photoshop 画布')
   }
   const warnings=sourceInfo.warnings
   const psd = readPsd(bytes, {
     skipCompositeImageData: true, skipThumbnail: true, useImageData: true,
-    useRawData: true, skipLinkedFilesData: false, totalMemoryLimit: MAX_PIXELS, throwForMissingFeatures: !warnings,
+    useRawData: true, skipLinkedFilesData: false, totalMemoryLimit: memory, throwForMissingFeatures: !warnings,
     imageResourcesWhitelist: ['iccProfile', 'alphaChannelNames', 'alphaChannelDisplayInfo', 'savedPaths', 'workPath', 'clippingPath']
   })
   if (psd.artboards || psd.globalLayerMaskInfo) {
@@ -243,7 +242,7 @@ export function decodePhotoshopEditable(bytes: Buffer, extension: '.psd' | '.psb
       const height = (mask.bottom ?? y) - y
       const size = width * height * sampleBytes
       decodedBytes += size
-      if (!Number.isSafeInteger(size) || width < 0 || height < 0 || decodedBytes > MAX_PIXELS) {
+      if (!Number.isSafeInteger(size) || width < 0 || height < 0 || decodedBytes > memory) {
         throw new Error(`图层「${name}」的蒙版尺寸无效`)
       }
       const key = size ? `layer/${id}/mask` : undefined
@@ -297,7 +296,7 @@ export function decodePhotoshopEditable(bytes: Buffer, extension: '.psd' | '.psb
           }
           const packed = packSmartDocument(child)
           decodedBytes += packed.length
-          if (decodedBytes > MAX_PIXELS) throw new Error('智能对象超过像素预算')
+          if (decodedBytes > memory) throw new Error('智能对象所需内存不足')
           key = `smart/${id}/document`
           parts.set(key, packed)
           smartParts.set(placed.id, key)
@@ -319,7 +318,7 @@ export function decodePhotoshopEditable(bytes: Buffer, extension: '.psd' | '.psb
     const height = (layer.bottom ?? y) - y
     const size = width * height * stride
     decodedBytes += size
-    if (!Number.isSafeInteger(size) || width < 0 || height < 0 || decodedBytes > MAX_PIXELS) {
+    if (!Number.isSafeInteger(size) || width < 0 || height < 0 || decodedBytes > memory) {
       throw new Error(`图层「${name}」的像素边界无效或超过导入上限`)
     }
     if (!size) {
@@ -380,7 +379,7 @@ export async function readPhotoshopEditable(source: string, documentId = randomU
   const extension = extname(source).toLowerCase()
   if (extension !== '.psd' && extension !== '.psb') throw new Error('请选择 PSD 或 PSB 源稿')
   const canonical = realpathSync(source)
-  return decodePhotoshopEditable(await readBounded(source, MAX_PHOTOSHOP_BYTES), extension, documentId, 0,
+  return decodePhotoshopEditable(await readBounded(source), extension, documentId, 0,
     { path: canonical, warnings, ancestry: new Set([process.platform === 'win32' ? canonical.toLowerCase() : canonical]) })
 }
 
