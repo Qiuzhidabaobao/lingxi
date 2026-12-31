@@ -1,3 +1,5 @@
+import {localAI} from './localAI'
+import {handleIpc as handleLocal} from './util/ipc'
 // 2026-12-01 · 0.28.2 校验主窗口 IPC 并在迁移期间暂停业务请求。
 import { app, shell, BrowserWindow, session, dialog, protocol } from 'electron'
 import { dirname, join } from 'path'
@@ -16,7 +18,8 @@ import { registerWindowIpc } from './window'
 import { migrateLegacyDataDir, migrateLegacyPointer } from './config'
 import { runAutoCleanIfDue } from './settings'
 import { closeAllPropertiesWatch } from './properties'
-import { handleCanvasProtocol } from './canvas'
+import {nativeImage as aiNative} from 'electron'
+import { handleCanvasProtocol,studioCanvasFile } from './canvas'
 import { PHOTO_PROTOCOL } from '@shared/photoSource'
 import { handlePhotoProtocol } from './files/photoProtocol'
 import { handleBrandProtocol } from './brand'
@@ -227,6 +230,19 @@ if (gotSingleInstanceLock) {
     migrateLegacyPointer()
     migrateLegacyDataDir()
     initStore()
+    handleLocal('lingxi:local-ai',async (_event,op:string,q:unknown)=>{
+      try{
+        if(op==='reference'){
+          const {project,id}=q as {project:string;id:string}
+          if(!store.data.projects.some(p=>p.id===project)||!/^[-a-z0-9_]{1,80}$/i.test(id))throw Error('找不到参考图片')
+          const image=aiNative.createFromPath(studioCanvasFile(project,id))
+          if(image.isEmpty())throw Error('无法读取参考图，请改用 PNG 或 JPEG')
+          const {width,height}=image.getSize()
+          return {ok:true,data:(Math.max(width,height)>1536?image.resize(width>=height?{width:1536}:{height:1536}):image).toDataURL()}
+        }
+        return {ok:true,data:await localAI(op,q)}
+      }catch(e){return {ok:false,error:e instanceof Error?e.message:String(e)}}
+    })
     const attached=new Map<string,Awaited<ReturnType<typeof projectLink>>>()
     let approving=false
     app.once('will-quit',()=>{for(const bridge of attached.values())bridge.close()})

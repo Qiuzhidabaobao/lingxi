@@ -1,3 +1,6 @@
+import {SourcePick,Outline,curveRegion,selectionMask,type Selection as PixelSelection} from './SourcePick'
+import {toolCursor} from './toolCursor'
+import {useGrid,GuideLines} from './QuickGrid'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PointerEvent,ReactNode } from 'react'
 import type { EditorEdit, EditorSessionView } from '@shared/designEditor'
@@ -14,12 +17,12 @@ import { curves, dragPoint, changeCurve, pathData, textOf, type Handle, type Ite
 
 type Drag = {kind:'pan'|'move'|'transform'|'draw'|'marquee'|'pen';item?:Item; handle?:Handle;grip?:number
   start:XY;dx:number;dy:number;shift:boolean;alt:boolean;ids:string[];points?:Knot[]}
-export type Tool='选择'|'锚点'|'文字'|'平移'|'矩形'|'椭圆'|'直线'|'钢笔'|'画笔'|'吸管'|'缩放'|'变换'|'矩形选框'
+export type Tool='快速选择'|'选择'|'锚点'|'文字'|'平移'|'矩形'|'椭圆'|'直线'|'钢笔'|'画笔'|'吸管'|'缩放'|'变换'|'矩形选框'
 export default function SourceStage({boardBoxes,assigned,activate,placeBoards,boardEdit,view,items,selected,select,focus,edit,tool,board,zoom,setZoom,fit,fail,preview,
   typeAt,studio,ink,lineWidth,pick,ids,selectMany,space,autoSelect,matrix,setMatrix,region,setRegion,showBox=true,repeatGrip}:{
   boardBoxes:Box[];assigned:Map<string,number>;activate:(i:number)=>void;placeBoards:(next:Box[],i:number)=>void
   boardEdit?:BoardEdit
-  typeAt:(draft:TypeDraft)=>void;autoSelect:boolean;matrix?:number[];setMatrix:(m:number[])=>void;region?:Bounds;setRegion:(b?:Bounds)=>void;showBox?:boolean
+  typeAt:(draft:TypeDraft)=>void;autoSelect:boolean;matrix?:number[];setMatrix:(m:number[])=>void;region?:PixelSelection;setRegion:(b?:PixelSelection)=>void;showBox?:boolean
   repeatGrip:(m:number[])=>void
   view:EditorSessionView;items:ReturnType<typeof tree>;selected?:Item;select:(id:string)=>void;focus:()=>void
   studio:boolean;ink:string;lineWidth:number;pick:(color:string)=>void;ids:string[];selectMany:(ids:string[])=>void;space:boolean
@@ -44,10 +47,11 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
   const [boxes,setBoxes]=useState(new Map<string,Bounds>())
   const [pen,setPen]=useState<Knot[]>([])
   const [cursor,setCursor]=useState<XY>()
-  const original=selected&&boxes.get(selected.id)
+  const original=matrix&&region?region:selected&&boxes.get(selected.id)
   const box=original&&matrix?mapBounds(original,matrix):original
   const scale=zoom||Math.max(.0001,Math.min((size[0]-80)/area.w,(size[1]-80)/area.h))
   useLayoutEffect(()=>{fit.current=scale},[scale,fit])
+  const grid=useGrid(scale,doc.format==='lingxi.vector'?doc.precision:undefined)
   const tx=(size[0]-area.w*scale)/2-area.x*scale+pan.x+(drag?.kind==='pan'?drag.dx:0)
   const ty=(size[1]-area.h*scale)/2-area.y*scale+pan.y+(drag?.kind==='pan'?drag.dy:0)
   useEffect(()=>{
@@ -82,6 +86,14 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
       if(e.isComposing||(e.target as HTMLElement)?.matches?.('input,textarea,select'))return
       if(e.key==='Escape'){setDrag(undefined);setPen([]);setCursor(undefined)}
       if(tool!=='钢笔'||!pen.length)return
+      if(e.key==='Enter'&&e.ctrlKey&&raster){
+        e.preventDefault();e.stopImmediatePropagation()
+        try{
+          if(pen.length<3)throw Error('至少需要三个锚点')
+          setRegion(curveRegion(pathData({points:pen,closed:true}),raster,region,e.altKey))
+        }catch(err){fail((err as Error).message)}
+        return
+      }
       if(e.key==='Enter'){
         if(raster&&pen.length<3){fail('请至少绘制三个锚点');return}
         commitPath(pen,!!raster)
@@ -100,11 +112,12 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
   }
   function point(e:PointerEvent):XY{
     const rect=el.current!.getBoundingClientRect()
-    return [(e.clientX-rect.left-tx)/scale,(e.clientY-rect.top-ty)/scale]
+    const x=(e.clientX-rect.left-tx)/scale,y=(e.clientY-rect.top-ty)/scale
+    return ['矩形','椭圆','直线','钢笔','文字'].includes(tool)?[left+grid.at(x-left,'x'),grid.at(y+top,'y')-top]:[x,y]
   }
   function inline(item:Item){
-    select(item.id)
     if(items.locked.has(item.id))return
+    select(item.id)
     if(!studio){focus();return}
     const rect=Array.from(el.current!.querySelectorAll<SVGGElement>('[data-source]')).find(n=>n.dataset.source===item.id)?.querySelector('text')?.getBoundingClientRect()
     if(!rect){focus();return}
@@ -137,6 +150,7 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
         gesture('move',{item:selected,ids:[selected.id]})
       return
     }
+    if(tool==='快速选择')return
     if(tool==='矩形选框'){
       setRegion()
       gesture('marquee')
@@ -152,7 +166,7 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
     if(tool==='文字'){
       e.preventDefault()
       if(item&&textOf(item)!==undefined){inline(item);return}
-      if(studio)typeAt({left:e.clientX,top:e.clientY-24,width:210,height:24,value:'',multiline:true,
+      typeAt({left:e.clientX,top:e.clientY-24,width:210,height:24,value:'',multiline:true,
         commit:text=>{if(text.trim())edit({type:'insert',kind:'text',board,id:'',at:start,rgb:toRgb(ink),text})}})
       return
     }
@@ -168,7 +182,7 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
     }
     if(!item){
       if(!e.shiftKey)select('')
-      if(studio&&tool==='选择')gesture('marquee',{ids:e.shiftKey?ids:[]})
+      if(tool==='选择')gesture('marquee',{ids:e.shiftKey?ids:[]})
       return
     }
     if(grip!==undefined&&!items.locked.has(item.id)){gesture('transform',{item,grip});return}
@@ -191,8 +205,8 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
       return
     }
     const multiSelection=studio&&tool==='选择'&&ids.includes(item.id)&&ids.length>1
-    if(!multiSelection)select(item.id)
     if(items.locked.has(item.id))return
+    if(!multiSelection)select(item.id)
     if(!handle&&!movable(item))return
     const group=multiSelection?ids:[item.id]
     if(e.altKey&&studio&&!handle&&all.some(i=>group.includes(i.id)&&!canCopy(i))){
@@ -216,6 +230,10 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
       if(d.shift){
         const [x,y]=constrain([0,0],[d.dx,d.dy])
         d.dx=Math.abs(x)<1e-8?0:x;d.dy=Math.abs(y)<1e-8?0:y
+      }
+      if(box){
+        if(d.dx)d.dx=grid.at(box.x-left+d.dx,'x')-box.x+left
+        if(d.dy)d.dy=grid.at(box.y+top+d.dy,'y')-box.y-top
       }
       if(raster){d.dx=Math.round(d.dx);d.dy=Math.round(d.dy)}
     }
@@ -289,7 +307,14 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
     const shift=moving?.ids.includes(i.id)
     const offset=delta(assigned.get(i.id)??-1)
     const placement=pending&&i===selected&&i.type==='pixels'?compose(pending,i.placement??identity):undefined
-    return <SourceArtwork placement={placement} key={i.id} item={i.type==='path'&&i.image&&doc.format==='lingxi.vector'?{...i,image:doc.images?.[i.image]}:i} paths={i===selected?paths:curves(i)} raster={raster}
+    if(raster&&pending&&i===selected&&i.type==='pixels'&&region){
+      const mask=selectionMask(region)
+      const part={...i,vectorMask:mask},rest={...i,vectorMask:{...mask,invert:true}}
+      return <g key={i.id}>
+        {[rest,part].map((n,k)=><SourceArtwork key={k} locked={false} children={null} placement={k?pending:undefined} item={n} paths={curves(n)} raster={raster} session={view.sessionId} fail={fail} dx={0} dy={0}/>)}
+      </g>
+    }
+    return <SourceArtwork locked={items.locked.has(i.id)} placement={placement} key={i.id} item={i.type==='path'&&i.image&&doc.format==='lingxi.vector'?{...i,image:doc.images?.[i.image]}:i} paths={i===selected?paths:curves(i)} raster={raster}
       session={view.sessionId} fail={fail} dx={offset?.x??(shift?dx:0)} dy={offset?.y??(shift?dy:0)}>
       {draw(i.id)}
     </SourceArtwork>
@@ -297,9 +322,9 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
   const handles=selected?.visible&&!(selected.type==='pixels'&&selected.placement)&&(tool==='锚点'||(selected?.type==='pixels'&&selected.documentPath))
   const r=4/scale
   const outline=drag?.kind==='draw'?sketch(drag):pen.length?{closed:false,points:cursor?[...pen,corner(cursor)]:pen}:undefined
-  const resize=studio&&selected&&box&&!items.locked.has(selected.id)&&
+  const resize=selected&&box&&!items.locked.has(selected.id)&&
     ids.length===1&&!!(matrix||(selected.type==='path'&&(tool==='变换'||(showBox&&tool==='选择'))))
-  return <svg ref={el} className="lx-source-stage" style={{cursor:space||tool==='平移'?'grab':tool==='缩放'?'zoom-in':preview?'grab':tool==='文字'?'text':tool==='选择'?'default':'crosshair'}}
+  return <svg ref={el} className="lx-source-stage" style={{cursor:space||tool==='平移'?'grab':tool==='缩放'?'zoom-in':preview?'grab':tool==='文字'?'text':tool==='选择'?'default':toolCursor(tool==='钢笔'?'pen':tool==='画笔'?'brush':String(tool)==='铅笔'?'pencil':'')}}
     onPointerDown={begin} onPointerMove={e=>update(e)} onPointerUp={e=>update(e,true)}
     onPointerCancel={()=>{setDrag(undefined);setPen([])}} onDoubleClick={()=>{if(tool==='选择'&&selected&&textOf(selected)!==undefined)inline(selected)}}
     onWheel={e=>{if(!drag)magnify(e.clientX,e.clientY,e.deltaY<0?1.16:1/1.16)}}>
@@ -311,15 +336,17 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
         {multi&&positions.map((b,i)=>i!==board&&<rect data-other-board="" key={i} x={b.x} y={b.y} width={b.w} height={b.h}/>)}
       </clipPath></defs>
       {preview?<image data-original="true" href={preview.url} width={w} height={h}/>:
-        <g clipPath="url(#lx-board)">{draw('')}</g>}
+        <g>{draw('')}</g>}
       <g transform={'translate('+dx+' '+dy+')'} data-overlay="true" stroke="#13b79e" strokeWidth={1.5/scale} fill="none">
         {outline&&<path pointerEvents="none" d={pathData(outline)} fill={outline.closed?ink:'none'} fillOpacity=".55"
           stroke={tool==='钢笔'?'#13b79e':ink} strokeWidth={outline.closed||tool==='钢笔'?1.5/scale:lineWidth} strokeLinecap="round"/>}
         {pen.map(({anchor:[x,y],left,right},i)=><g key={i} pointerEvents="none">
           <path d={'M'+left+' L'+right}/><circle cx={x} cy={y} r={r} fill={i?'white':'#13b79e'}/>
         </g>)}
-        {region&&<rect {...region} pointerEvents="none" stroke="#121212" strokeWidth={2/scale}/>}
-        {region&&<rect {...region} pointerEvents="none" stroke="white" strokeDasharray={4/scale+' '+4/scale}/>}
+        {region?.edge&&!matrix&&<Outline r={region} z={scale}/>}
+        {region&&!matrix&&!region.edge&&<rect {...region} pointerEvents="none" stroke="#121212" strokeWidth={2/scale}/>}
+        {region&&!matrix&&!region.edge&&<rect {...region} pointerEvents="none" stroke="white" strokeDasharray={4/scale+' '+4/scale}/>}
+        {raster&&!preview&&!space&&!matrix&&tool==='快速选择'&&<SourcePick doc={raster} session={view.sessionId} z={scale} region={region} apply={setRegion} fail={fail} layer={selected?.type==='pixels'?selected:undefined}/>}
         {drag?.kind==='marquee'&&tool==='矩形选框'&&<rect {...selectionRect(drag)} strokeDasharray={4/scale+' '+4/scale}/>}
         {drag?.kind==='marquee'&&tool!=='矩形选框'&&<rect x={Math.min(drag.start[0],end(drag)[0])} y={Math.min(drag.start[1],end(drag)[1])}
           width={Math.abs(drag.dx)} height={Math.abs(drag.dy)} fill="#13b79e" fillOpacity=".12"/>}
@@ -350,6 +377,7 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
     </g>
     {multi&&!boardEdit&&studio&&<BoardLabels boxes={boardBoxes} names={doc.artboards.map(b=>b.name)}
       x={tx} y={ty} z={scale} active={board} activate={activate} place={placeBoards} drag={boardDrag} move={setBoardDrag}/>}
+    {!preview&&!boardEdit&&<GuideLines left={tx+left*scale} top={ty-top*scale} width={size[0]} height={size[1]} z={scale} grid={grid}/>}
     {boardEdit&&<BoardFrame edit={boardEdit} x={tx} y={ty} z={scale}/>}
   </svg>
 }

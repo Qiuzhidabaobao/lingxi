@@ -14,8 +14,13 @@ export const label=(i:Item)=>textOf(i)!==undefined?'文字':
 export function tree(items:Item[]){
   const children=new Map<string,Item[]>()
   const locked=new Set<string>()
+  const parents=new Map(items.map(n=>[n.id,n]))
   for(const item of items){
-    if(locked.has(item.parentId)||(isVector(item)&&item.locked))locked.add(item.id)
+    const seen=new Set<string>()
+    for(let p:Item|undefined=item;p&&!seen.has(p.id);p=parents.get(p.parentId)){
+      if(p.locked||locked.has(p.id)){locked.add(item.id);break}
+      seen.add(p.id)
+    }
     const group=children.get(item.parentId)??[]
     group.push(item)
     children.set(item.parentId,group)

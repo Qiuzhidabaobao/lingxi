@@ -889,6 +889,8 @@ export interface CanvasAsset {
 }
 
 export interface CanvasNode {
+  aiRun?:string
+  aiSources?:string[]
   studioLink?:string
   id: string
   kind: CanvasNodeKind
@@ -1435,6 +1437,7 @@ export const CH = {
   artboardWindow: 'artboard:window',
   designVersionImage: 'designEditor:versionImage',
   designEditorLaunchStudio: 'designEditor:launchStudio',
+  installedFonts:'designEditor:fonts',
   designEditorChoose: 'designEditor:choose',
   designEditorHistory: 'designEditor:history',
   designEditorOpen: 'designEditor:open',

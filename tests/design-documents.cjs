@@ -972,6 +972,30 @@ test('same-directory Photoshop linked objects become editable portable child doc
   assert.deepEqual([...service.readPixels(standalone.sessionId, layerId)], [90, 40, 80, 255])
 })
 
+test('局部变形保留独立像素引用、互补蒙版和撤销记录',async t=>{
+  const {DesignEditorSessions}=await suite
+  const root=await workspace(t)
+  const source=path.join(root,'selection.psd')
+  const data=new Uint8ClampedArray(4*4*4).fill(225)
+  await writeFile(source,require('ag-psd').writePsdBuffer({width:4,height:4,children:[{name:'图层',imageData:{width:4,height:4,data}}]}))
+  const service=new DesignEditorSessions(),view=await service.open(source)
+  const id=view.document.layers[0].id
+  const mask={paths:[{open:false,operation:'combine',fillRule:'even-odd',knots:[[0,0],[2,0],[2,2],[0,2]].map(([x,y])=>({linked:false,points:[x,y,x,y,x,y]}))}]}
+  const adjusted=service.edit(view.sessionId,view.revision,{type:'selection-copy',id,mask,rect:[0,0,2,2],matrix:[1,0,0,1,1,0]})
+  const [original,copy]=adjusted.document.layers
+  assert.equal(original.vectorMask.invert,true)
+  assert.deepEqual(copy.vectorMask,mask)
+  assert.notEqual(copy.pixels,original.pixels)
+  assert.deepEqual(service.readPixels(view.sessionId,id),service.readPixels(view.sessionId,copy.id))
+  const output=path.join(root,'selection.lxpx')
+  await service.saveAs(view.sessionId,adjusted.revision,output)
+  const reopened=await service.open(output)
+  assert.equal(reopened.document.layers.length,2)
+  assert.deepEqual(reopened.document.layers[1].placement,[1,0,0,1,1,0])
+  const undo=service.history(view.sessionId,adjusted.revision,false)
+  assert.equal(undo.document.layers.length,1)
+})
+
 test('existing LXVT live effects can still be edited after retiring the host bridge',async t=>{
   const {DesignEditorSessions,createVectorDocument,nativeDesignDocumentCodec}=await suite
   const root=await workspace(t)

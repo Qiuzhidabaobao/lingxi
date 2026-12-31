@@ -68,6 +68,7 @@ export interface RasterSmartFilters {
 }
 
 export interface RasterLayer {
+  locked?:boolean
   /** Session-only reference for a duplicate until a fresh archive key is assigned. */
   pixelSourceId?:string
   /** 以文档像素为坐标的非破坏性二维仿射变换。 */

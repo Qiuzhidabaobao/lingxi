@@ -1,5 +1,9 @@
 // 无限画布：纯 DOM / CSS 实现，不引入任何绘图库。
 // 画布数据（节点、素材、视口）统一走 api.canvas.* 持久化；本文件只负责交互与渲染。
+import {Workbench,type Placement,type Target} from '../editor/Workbench'
+import {call} from '../editor/ModelSettings'
+import type {RefImage} from '../editor/aiImages'
+import {BulbOutlined,NodeIndexOutlined} from '@ant-design/icons'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   CSSProperties,
@@ -711,7 +715,7 @@ export default function InfiniteCanvas({
 
   const saveBoard = useCallback((targetProjectId: string, targetBoard: CanvasBoard): void => {
     if (!targetProjectId || targetBoard.projectId !== targetProjectId) return
-    void api.canvas.save(targetProjectId, targetBoard).catch(() => undefined)
+    void api.canvas.save(targetProjectId, targetBoard).then(r=>{if(!r.ok)message.error(r.error||'画布保存失败')}).catch(()=>message.error('画布保存失败'))
   }, [])
 
   // 每个项目一块画板：projectId 变化时先保存上一个项目的最后状态，再加载新项目。
@@ -1467,6 +1471,71 @@ export default function InfiniteCanvas({
     [appendNodes, clientToWorld, snapPlacementPoint]
   )
 
+  const [ai,setAi]=useState<Target>()
+  const [marquee,mark]=useState<Rect>()
+  const [boxing,boxMode]=useState(false)
+  const [lines,showLines]=useState(true)
+  const boxStart=useRef<Point>()
+  const promptCanvas=async(reopen?:CanvasNode)=>{
+    const pid=projectIdRef.current,b=boardRef.current
+    if(!pid||pid!==b.projectId)return
+    try{
+      const ids=new Set(selectedIdsRef.current)
+      for(const n of b.nodes)if(ids.has(n.id)&&n.childIds)for(const child of n.childIds)ids.add(child)
+      const refs:RefImage[]=[]
+      for(const n of b.nodes.filter(n=>ids.has(n.id)&&n.kind!=='group').sort((a,b)=>a.z-b.z)){
+        if(n.kind!=='image'&&n.kind!=='text')continue
+        const src=n.kind==='image'?await call('reference',{project:pid,id:n.assetId}):undefined
+        refs.push({id:n.id,title:n.text||n.name||'参考图',src,role:src?'风格':'文字',weight:1,x:n.x,y:n.y,w:n.width,h:n.height,rotation:n.rotation,asset:n.assetId})
+      }
+      if(pid!==projectIdRef.current)return
+      const center=viewportCenter(),area=boundsOfNodes(b.nodes.filter(n=>ids.has(n.id)))
+      const w=Math.min(innerWidth-390,560),h=Math.min(440,innerHeight-310)
+      const x=area?area.x+area.width+32:center.x-210,y=area?area.y:center.y-180
+      setAi({title:'无限画布',manager:true,project:pid,refs,src:'',box:{x,y,w:768,h:768},screen:{x:(innerWidth-336-w)/2,y:72,w,h:Math.min(w,h)},run:reopen?.aiRun,anchor:reopen?.id})
+    }catch(e){message.error(String(e))}
+  }
+  async function placeAI(r:Placement){
+    if(!ai||ai.project!==projectIdRef.current)throw Error('当前项目已切换')
+    const nodes:CanvasNode[]=[]
+    let x=r.box.x,y=r.box.y,row=0
+    for(const [i,src] of r.sources.entries()){
+      const asset=await importDataUrl(src,'AI · '+r.labels[i]+'.png',ai.project)
+      if(!asset)throw Error('置入失败，请检查文件大小')
+      const n=createAssetNode(asset,x,y)
+      n.aiRun=r.run
+      n.aiSources=(ai.anchor?[ai.anchor]:(ai.refs??[]).map(a=>a.id)).slice(0,24)
+      nodes.push(n);row=Math.max(row,n.height)
+      if(i%3===2){x=r.box.x;y+=row+24;row=0}else x+=n.width+24
+    }
+    if(projectIdRef.current!==ai.project)return
+    appendNodes(nodes);setSelectedIds(new Set(nodes.map(n=>n.id)))
+  }
+  useEffect(()=>{
+    if(!marquee)return
+    function move(e:MouseEvent){
+      const a=boxStart.current
+      if(!a)return
+      mark({x:Math.min(a.x,e.clientX),y:Math.min(a.y,e.clientY),width:Math.abs(e.clientX-a.x),height:Math.abs(e.clientY-a.y)})
+    }
+    function finish(e:MouseEvent){
+      const a=boxStart.current
+      if(!a)return
+      const p=clientToWorld(a.x,a.y),q=clientToWorld(e.clientX,e.clientY)
+      const ids=new Set(e.ctrlKey?selectedIdsRef.current:[])
+      for(const n of boardRef.current.nodes)if(n.x<=Math.max(p.x,q.x)&&n.x+n.width>=Math.min(p.x,q.x)&&n.y<=Math.max(p.y,q.y)&&n.y+n.height>=Math.min(p.y,q.y))ids.add(n.id)
+      setSelectedIds(ids);boxStart.current=undefined;mark(undefined);boxMode(false)
+    }
+    window.addEventListener('mousemove',move);window.addEventListener('mouseup',finish)
+    return ()=>{window.removeEventListener('mousemove',move);window.removeEventListener('mouseup',finish)}
+  },[!!marquee,clientToWorld])
+  useEffect(()=>{
+    const key=(e:KeyboardEvent)=>{
+      if(e.ctrlKey&&e.altKey&&e.code==='KeyG'&&!ai){e.preventDefault();void promptCanvas()}
+      if(e.key==='Escape'&&boxing){e.preventDefault();e.stopImmediatePropagation();boxMode(false);mark(undefined);boxStart.current=undefined}
+    }
+    window.addEventListener('keydown',key,true);return()=>window.removeEventListener('keydown',key,true)
+  })
   const handleRootMouseDown = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>): void => {
       const target = event.target as HTMLElement
@@ -1611,6 +1680,7 @@ export default function InfiniteCanvas({
   }),[])
   const handleNodeDoubleClick = useCallback(
     (event: ReactMouseEvent<HTMLDivElement>, node: CanvasNode): void => {
+      if(node.aiRun){event.stopPropagation();void promptCanvas(node);return}
       if(node.kind==='image'&&node.studioLink?.startsWith('studio/')){
         event.stopPropagation()
         void api.designEditor.launchStudio(node.studioLink.split('/')[1]).then(r=>{if(!r.ok)message.error(r.error)})
@@ -2057,6 +2127,10 @@ export default function InfiniteCanvas({
         resizeHandle ? ' is-resizing' : ''
       }`}
       style={canvasStyle}
+      onMouseDownCapture={e=>{
+        if(e.button!==0||(!boxing&&!e.shiftKey)||(e.target as Element).closest('.lx-canvas-toolbar,.lai'))return
+        e.preventDefault();e.stopPropagation();boxStart.current={x:e.clientX,y:e.clientY};mark({x:e.clientX,y:e.clientY,width:0,height:0})
+      }}
       onMouseDown={handleRootMouseDown}
       onDragOver={(event) => {
         event.preventDefault()
@@ -2073,9 +2147,17 @@ export default function InfiniteCanvas({
           transform: `translate(${board.viewport.x}px, ${board.viewport.y}px) scale(${board.viewport.zoom})`
         }}
       >
+        {lines&&<svg width={1} height={1} style={{position:'absolute',overflow:'visible',pointerEvents:'none'}}>
+          {board.nodes.map(n=>n.aiSources?.map(id=>{
+            const a=board.nodes.find(i=>i.id===id)
+            return a?<line key={n.id+id} x1={a.x+a.width/2} y1={a.y+a.height/2} x2={n.x+n.width/2} y2={n.y+n.height/2} stroke="#499c96" strokeDasharray="6 5" strokeWidth={2}/>:null
+          }))}
+        </svg>}
         {projectId && board.projectId === projectId ? orderedNodes.map(renderNode) : null}
       </div>
 
+      {marquee&&<div className="lai-box" style={{left:marquee.x,top:marquee.y,width:marquee.width,height:marquee.height}}/>}
+      {ai&&ai.project===projectId&&<Workbench target={ai} commit={placeAI} close={()=>setAi(undefined)}/>}
       {selectionScreenRect && (
         <div
           className="lx-canvas-selection"
@@ -2104,6 +2186,9 @@ export default function InfiniteCanvas({
         <ToolButton title="退出画布" onClick={onExit}>
           <LogoutOutlined />
         </ToolButton>
+        <ToolButton title="框选参考元素 · Shift 拖动" active={boxing} onClick={()=>boxMode(!boxing)}><BorderOutlined/></ToolButton>
+        <ToolButton title="AI 创作与项目参考组 · Ctrl+Alt+G" disabled={!projectId||loading} onClick={()=>void promptCanvas()}><BulbOutlined/></ToolButton>
+        <ToolButton title="显示生成来源连线" active={lines} onClick={()=>showLines(!lines)}><NodeIndexOutlined/></ToolButton>
 
         <div className="lx-canvas-tool-sep" />
 

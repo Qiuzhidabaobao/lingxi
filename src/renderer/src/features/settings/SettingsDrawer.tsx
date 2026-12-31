@@ -1,3 +1,4 @@
+import {ModelSettings} from '../editor/ModelSettings'
 // 2026-12-01 · 0.28.2 保护迁移数据与历史备份。
 // 2026-12-03 · 1.0.0 新增「通用」页签：默认方向、首启向导、启动检查更新。
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -60,7 +61,7 @@ interface SettingsDrawerProps {
   onSettingsSaved?: () => void
 }
 
-type SettingsTab = 'general' | 'appearance' | 'shortcuts' | 'storage' | 'logs' | 'about'
+type SettingsTab = 'models' | 'general' | 'appearance' | 'shortcuts' | 'storage' | 'logs' | 'about'
 
 /** 缩略图自动清理的默认天数（与主进程 DEFAULT_SETTINGS 保持一致）。 */
 const DEFAULT_AUTO_CLEAN_DAYS = 30
@@ -1205,13 +1206,14 @@ export default function SettingsDrawer({
   )
 
   return (
-    <Drawer title="设置" width={460} open={open} onClose={onClose}>
+    <Drawer title="设置" width={activeTab==='models'?700:460} open={open} onClose={onClose}>
       <Tabs
         activeKey={activeTab}
         onChange={(key) => setActiveTab(key as SettingsTab)}
         items={[
           { key: 'general', label: '通用', children: generalPane },
           { key: 'appearance', label: '外观', children: appearancePane },
+          { key: 'models', label: '模型', children: open && activeTab==='models'?<ModelSettings/>:null },
           { key: 'shortcuts', label: '快捷键设置', children: shortcutsPane },
           { key: 'storage', label: '存储', children: storagePane },
           { key: 'logs', label: '日志', children: logsPane },

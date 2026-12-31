@@ -1,5 +1,5 @@
 export type Kind = 'image' | 'text' | 'rect' | 'ellipse' | 'stroke' | 'line'
-export type Tool = 'select' | 'hand' | 'brush' | 'pen' | 'rect' | 'ellipse' | 'text' | 'line' | 'pick' | 'zoom' | 'crop' | 'marquee'
+export type Tool = 'quick'|'bucket'| 'select' | 'hand' | 'brush' | 'pen' | 'rect' | 'ellipse' | 'text' | 'line' | 'pick' | 'zoom' | 'crop' | 'marquee'
 export type Point = { x: number; y: number }
 export type Box = Point & { w: number; h: number }
 export type Layer = Box & {
@@ -21,9 +21,10 @@ export type Layer = Box & {
   font?: string
   bold?: boolean
   src?: string
-  blend?: 'source-over' | 'multiply' | 'screen' | 'difference'
+  blend?:import('@shared/paintModes').Mix
+  side?:import('@shared/paintModes').Side
 }
-export type Sheet = { origin?:Point; name: string; w: number; h: number; bg: string; layers: Layer[] }
+export type Sheet = { precision?:import('@shared/precision').Precision; origin?:Point; name: string; w: number; h: number; bg: string; layers: Layer[] }
 export const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(min, n))
 export const imageAccept = 'image/jpeg,image/png,image/webp,image/bmp,image/avif'
 export const supported = (ext: string) => /^\.?(jpe?g|jfif|png|webp|bmp|avif)$/i.test(ext)
@@ -114,7 +115,7 @@ export function draw(canvas: HTMLCanvasElement, sheet: Sheet, images: Map<string
       const image = images.get(item.src!)
       if (image) ctx.drawImage(image, 0, 0, w, h)
     } else if (kind === 'text') {
-      ctx.font = (item.bold ? 'bold ' : '') + '100px "' + (item.font ?? 'Microsoft YaHei') + '", sans-serif'
+      ctx.font = (item.bold ? 'bold ' : '') + '100px "' + (item.font ?? '') + '", sans-serif'
       const str = item.text || ' '
       const metrics = ctx.measureText(str)
       const top = metrics.actualBoundingBoxAscent || 74
@@ -127,11 +128,19 @@ export function draw(canvas: HTMLCanvasElement, sheet: Sheet, images: Map<string
       item.points.forEach((p, i) => i ? ctx.lineTo(p.x*w, p.y*h) : ctx.moveTo(p.x*w, p.y*h))
       ctx.stroke()
     } else {
-      ctx.beginPath()
-      if (kind === 'ellipse') ctx.ellipse(w/2,h/2,w/2,h/2,0,0,Math.PI*2)
-      else ctx.rect(0, 0, w, h)
-      ctx.fill()
-      if (weight) ctx.stroke()
+      const path=new Path2D()
+      if(kind==='ellipse')path.ellipse(w/2,h/2,w/2,h/2,0,0,Math.PI*2)
+      else path.rect(0,0,w,h)
+      ctx.fill(path)
+      if(weight){
+        if(item.side==='inside'){ctx.clip(path);ctx.lineWidth=weight*2}
+        if(item.side==='outside'){
+          const outside=new Path2D(path)
+          outside.rect(-weight*3,-weight*3,w+weight*6,h+weight*6)
+          ctx.clip(outside,'evenodd');ctx.lineWidth=weight*2
+        }
+        ctx.stroke(path)
+      }
     }
     ctx.restore()
   }

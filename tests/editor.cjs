@@ -33,7 +33,7 @@ test('快捷编辑默认显示一块居中空白画板，指定图片时不先�
   const { outputFiles, metafile } = esbuild.buildSync({
     entryPoints: ['src/renderer/src/features/editor/Editor.tsx'],
     bundle: true, platform: 'node', format: 'cjs', write: false, jsx: 'automatic',
-    external: ['react', '@ant-design/icons', './Stage'],
+    external: ['react', 'react-dom', '@ant-design/icons', './Stage'],
     loader: { '.png': 'empty', '.css': 'empty' }, metafile: true
   })
   const assets = Object.keys(metafile.inputs).filter(path => !/\.(tsx?|css)$/.test(path))

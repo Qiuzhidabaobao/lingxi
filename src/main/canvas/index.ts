@@ -632,6 +632,10 @@ function checkNode(
     updatedAt: finiteNumber(obj.updatedAt) ?? Date.now()
   }
   if(kind==='image'&&typeof obj.studioLink==='string'&&/^studio\/[a-z0-9_-]+\/\d+$/i.test(obj.studioLink))node.studioLink=obj.studioLink
+  if(kind==='image'&&typeof obj.aiRun==='string'&&/^[a-f0-9-]{36}$/.test(obj.aiRun)){
+    node.aiRun=obj.aiRun
+    if(Array.isArray(obj.aiSources))node.aiSources=obj.aiSources.map(cleanNodeId).filter(Boolean).slice(0,24)
+  }
   const rotation = finiteNumber(obj.rotation)
   if (rotation !== null) node.rotation = rotation
   if (typeof obj.text === 'string') {

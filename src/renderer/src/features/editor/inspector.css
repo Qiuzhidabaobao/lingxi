@@ -1,0 +1,27 @@
+.lx .lx-right{background:#111d25;border-left:1px solid #30404a;--edge:#344752}
+.lx .lx-right .lx-stack,.lx .lx-right .lx-transform{padding:10px 8px;gap:9px;border:1px solid #30424d;border-radius:8px;background:#192832;min-width:0;margin:6px 0}
+.lx .lx-right .lx-transform{align-items:center;gap:8px}
+.lx .lx-right .lx-fields{gap:7px;min-width:0}
+.lx .lx-right .lx-field span,.lx .lx-right input[type=number],.lx .lx-right .lx-stack input:not([type=color],[type=range],[type=checkbox]){background:#0f1b23;color:#e1ecf2;font-variant-numeric:tabular-nums;border-radius:5px}
+.lx .lx-right button:disabled{opacity:.4;cursor:not-allowed}
+.lx .lx-right button[aria-pressed=true]:not(:disabled){color:#83f3d8;background:#154741}
+.lx .lx-right :focus-visible{outline:2px solid #56cbbd;outline-offset:1px}
+.lx .lx-right h4{font-size:12px;letter-spacing:.06em;color:#d6e5eb;margin:11px 0 5px}
+.lx .lx-type textarea,.lx .lx-canvas-type,.lx-canvas-type,.lx-canvas-type canvas{background:transparent!important}
+.lx .lx-type textarea{color:var(--type-ink,#152933)}
+.lx-installed{position:relative;min-width:0;flex:1}
+.lx .lx-installed button{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;padding:6px 7px;border-radius:5px;color:#e6eff6;background:#1d313d;min-width:0}
+.lx-installed button>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lx-installed section{padding:6px;border:1px solid #40555e;border-radius:6px;background:#15242d;min-width:0}
+.lx-installed input{width:100%;min-width:0}
+.lx-font-list{max-height:210px;overflow:auto}
+.lx .lx-installed button:hover{background:#275453}
+.lx-font-list>button{content-visibility:auto;contain-intrinsic-size:auto 33px}
+.lx .lx-ink-pair button[aria-pressed=true]{background:#17574e;color:#a3fff0;box-shadow:inset 0 0 0 1px #4eac9a}
+.lx-font-list b{white-space:nowrap;font-size:15px;font-weight:normal;color:#81dacc}
+.lx-font-preview{padding:8px 3px;font-size:19px;color:#fff;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.lx-inkpair{display:flex;align-items:center;justify-content:space-evenly;gap:6px;border:1px solid #334551;padding:6px;background:#192832;border-radius:7px;font-size:12px;color:#cfdee6}
+.lx-inkpair i{width:17px;height:17px;box-shadow:0 0 0 1px #68818f;border-radius:4px}
+.lx .lx-inkpair button{color:#85e7d2;border-radius:5px;padding:5px 9px;background:#20403f}
+.lx .lx-inkpair button:hover{background:#286860}
+.lx [data-source][pointer-events=none] *{pointer-events:none!important}

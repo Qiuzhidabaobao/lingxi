@@ -5,7 +5,9 @@ import { CH, EVT } from '@shared/types'
 const ALLOWED_INVOKE = new Set<string>(Object.values(CH))
 const ALLOWED_EVENTS = new Set<string>(Object.values(EVT))
 
-contextBridge.exposeInMainWorld('api', {
+contextBridge.exposeInMainWorld('api',{
+  localAI:(op:string,q:unknown={})=>ipcRenderer.invoke('lingxi:local-ai',op,op==='install'?{kind:(q as any).kind}:q),
+  importWeights:(kind:string,files:File[])=>ipcRenderer.invoke('lingxi:local-ai','install',{kind,paths:files.map(f=>webUtils.getPathForFile(f))}),
   invoke: (channel: string, ...args: unknown[]): Promise<unknown> => {
     if (!ALLOWED_INVOKE.has(channel)) {
       return Promise.reject(new Error(`不允许的 IPC 通道：${String(channel)}`))

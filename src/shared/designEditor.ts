@@ -3,6 +3,10 @@ import type { RasterAdjustment, RasterBlendMode, RasterDesign, RasterMask, Raste
 import type { VectorBezierPoint, VectorPoint, VectorDesign, VectorNode, VectorLiveEffect, VectorPaint, VectorTextLayout, VectorTextRun } from './vectorDesign'
 
 export type EditorEdit =
+  | {type:'ai-pixels';id:string;aiRun:string;name:string;data:Uint8Array;x:number;y:number;w:number;h:number}
+  | {type:'ai-detach';id:string}
+  | {type:'exchange';id:string}
+  | {type:'project-art';precision?:VectorDesign['precision'];id:'';nodes:VectorNode[];artboards:VectorDesign['artboards'];images:Record<string,string>}
   | {type:'layout';id:'';board:number;boxes:{x:number;y:number;w:number;h:number;dx:number;dy:number}[];owners:number[]}
   | {type:'artboard';id:'';board:number;add:boolean;name:string;x:number;y:number;w:number;h:number}
   | { type:'clipboard';id:'';ids:string[];cut:boolean }
@@ -11,13 +15,13 @@ export type EditorEdit =
   | { type:'ungroup';id:string }
   | { type:'arrange';id:string;front:boolean }
   | { type:'matrix';id:string;matrix:number[] }
-  | { type:'selection-copy';id:string;rect:number[] }
+  | { type:'selection-copy';mask?:import('./rasterDesign').RasterVectorMask;matrix?:number[];id:string;rect:number[] }
   | { type:'batch';id:'';edits:EditorEdit[] }
   | { type:'draw';id:'';board:number;name:string;rgb:number[];width:number;closed:boolean;points:VectorBezierPoint[] }
   | { type:'duplicate';id:string;dx?:number;dy?:number }
   | { type:'lock'; id:string;locked:boolean }
   | { type: 'font'; id:string; font:string }
-  | { type: 'insert'; id:''; kind:'rect'|'ellipse'|'text'; board:number;at?:VectorPoint;rgb?:number[];text?:string }
+  | { type: 'insert'; font?:string; id:''; kind:'rect'|'ellipse'|'text'; board:number;at?:VectorPoint;rgb?:number[];text?:string }
   | { type:'transform'; id:string; degrees:number; sx:number; sy:number }
   | { type:'stroke'; id:string; width:number; rgb?:number[] }
   | { type: 'delete'; id:string }
@@ -34,7 +38,7 @@ export type EditorEdit =
   | { type: 'vector-mask'; id: string; value: RasterVectorMask }
   | { type: 'smart-filters'; id: string; value: RasterSmartFilters }
   | { type: 'blend'; id: string; mode: RasterBlendMode }
-  | { type: 'layer';  id: string; name?: string; visible?: boolean; opacity?: number; order?: number; x?: number; y?: number }
+  | { type: 'layer'; blendMode?:import('./rasterDesign').RasterBlendMode;  id: string; name?: string; visible?: boolean; opacity?: number; order?: number; x?: number; y?: number }
 
 export type EditorResource = 'pixels' | 'mask'
 

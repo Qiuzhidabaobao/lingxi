@@ -1,4 +1,15 @@
-import { useEffect, useRef, useState } from 'react'
+import {AiTool,bitmapCapture,bitmapPlace} from './AiTool'
+import {Preferences} from './ModelSettings'
+import {Mixing,Sides,GroupEdge} from './PaintControls'
+import {groupEdge,clip,lift,pathSelection,type Area} from './pixelArea'
+import {SelectOutlined as AreaIcon,BgColorsOutlined as PaintIcon} from '@ant-design/icons'
+import {Lab,flatten} from './DrawingLab'
+import {SplitGrid} from './SplitGridDialog'
+import {pathRect,splitLayer,splitVector} from './splitGrid'
+import {fromLayers,fromVector,appendDrawing} from './drawingBridge'
+import {GridTools} from './QuickGrid'
+import {SystemFont,InkPair} from './SystemFont'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ScissorOutlined,HomeOutlined, PlusOutlined, MinusOutlined, CloseOutlined, ExpandOutlined, ZoomInOutlined, SearchOutlined,
   SelectOutlined, DragOutlined, FontSizeOutlined, BorderOutlined, HighlightOutlined, EditOutlined, LineOutlined,
@@ -25,14 +36,14 @@ import logo from '../../../../../build/icon.png'
 import './editor.css'
 
 const tools = [
-  ['select','选择','V',SelectOutlined], ['hand','抓手','H',DragOutlined],
+  ['select','选择','V',SelectOutlined],['quick','快速选择 · Alt 减去','W',AreaIcon],['bucket','填充','G',PaintIcon], ['hand','抓手','H',DragOutlined],
   ['brush','画笔','B',HighlightOutlined], ['pen','铅笔','P',EditOutlined],
   ['rect','矩形','M',BorderOutlined], ['ellipse','椭圆','L',BorderOutlined],
   ['text','文字','T',FontSizeOutlined], ['line','直线','\\',LineOutlined],
   ['pick','吸管','I',AimOutlined], ['zoom','缩放','Z',ZoomInOutlined], ['crop','裁剪','C',ScissorOutlined]
 ] as const
 const photoTools = [
-  ['select','移动','V',SelectOutlined],['marquee','矩形选框','M',BorderOutlined],
+  ['select','移动','V',SelectOutlined],['marquee','矩形选框','M',BorderOutlined],['quick','快速选择 · Alt 减去','W',AreaIcon],['bucket','填充','G',PaintIcon],
   ['crop','裁剪','C',ScissorOutlined],['pick','吸管','I',AimOutlined],
   ['brush','画笔','B',HighlightOutlined],['pen','铅笔','Shift+B',EditOutlined],
   ['text','文字','T',FontSizeOutlined],['rect','矩形','U',BorderOutlined],
@@ -65,6 +76,7 @@ function AssetThumb({ asset }: {asset:Material}) {
 type Props = {
   initialSheet?:ArtFile
   assetEdit?:{apply:(src:string)=>Promise<void>;parentDirty:boolean}
+  aiProject?:string
   project?: string
   owner?: string
   materials?: Material[]
@@ -86,7 +98,7 @@ function Tabs({ names, active, choose }: { names: string[]; active:number; choos
 }
 type Action = [string, ()=>void, string?, boolean?]
 
-export default function Editor({ assetEdit,initialSheet, project, owner, materials=[], initial, versions, newVector, dropSource, openSource, save, minimize, maximize, closeWindow, exit }: Props) {
+export default function Editor({ aiProject,assetEdit,initialSheet, project, owner, materials=[], initial, versions, newVector, dropSource, openSource, save, minimize, maximize, closeWindow, exit }: Props) {
   const [fileId,setFileId] = useState<string>()
   const [history,setHistory] = useState<RecordItem[]>(()=>{
     const file=initialSheet??{boards:[empty()],active:0}
@@ -103,7 +115,7 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
   const photoshop=!!dropSource||!!assetEdit
   const toolList=photoshop?photoTools:tools
   const [typing,setTyping]=useState<TypeDraft>()
-  const [region,setRegion]=useState<Box>()
+  const [region,setRegion]=useState<Area>()
   const [autoSelect,setAutoSelect]=useState(true)
   const [controls,setControls]=useState(true)
   const [transformDraft,setTransformDraft]=useState<Sheet>()
@@ -113,12 +125,15 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
   const sheet=transformDraft??current
   const [saved,setSaved] = useState(boards)
   const dirty = saved!==boards||!!transformDraft||!!frame
-  const [ids,selectMany]=useState<string[]>([])
+  const [requested,selectMany]=useState<string[]>([])
+  const ids=useMemo(()=>requested.filter(id=>sheet.layers.some(n=>n.id===id&&!n.locked)),[requested,sheet.layers])
+  useEffect(()=>{if(ids.length!==requested.length)selectMany(ids)},[ids,requested])
   const clipboard=useRef<Layer[]>([])
   const chosen=sheet.layers.filter(i=>ids.includes(i.id))
   const multi=chosen.length>1
   const active=ids.at(-1)
   function setActive(id?:string){selectMany(id?[id]:[])}
+  const [hoverFont,setHoverFont]=useState<string>()
   const selected = sheet.layers.find(i=>i.id===active)
   const index = sheet.layers.findIndex(i=>i.id===active)
   const editable = !!selected && chosen.every(i=>!i.locked)
@@ -162,13 +177,60 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
     if(transformDraft){setTransformDraft(next);return}
     record(next,name,coalesce)
   }
+  const restore=useRef<{id:string;area:Area}>()
+  function convertSelection(minus=false){
+    if(!selected||multi||selected.locked)return
+    try{
+      const r=pathSelection(sheet,selected,imageCache.current,region,minus)
+      setRegion(r)
+      const target=sheet.layers.slice().reverse().find(n=>n.kind==='image'&&!n.hidden&&!n.locked)
+      if(target)setActive(target.id)
+      setTool('quick');message(r?'已创建选区 · Alt 减去 · Ctrl+T 变形':'选区为空')
+    }catch(err){message((err as Error).message)}
+  }
+  function paintSelection(r:Area){
+    void task(async()=>{
+      const node=document.createElement('canvas');node.width=r.w;node.height=r.h
+      const c=node.getContext('2d')!;c.fillStyle=color;c.fillRect(0,0,r.w,r.h);clip(node,r)
+      const pixels=await trimPixels(node,r);await cache(pixels.src)
+      add(layer('image',{...pixels,name:'填充'}))
+    })
+  }
   function finishTransform(commit:boolean){
+    if(!commit&&restore.current){setActive(restore.current.id);setRegion(restore.current.area)}
+    restore.current=undefined
     if(commit&&transformDraft&&transformDraft!==current)record(transformDraft,'自由变换')
     setTransformDraft(undefined)
   }
   function freeTransform(){
     if(!editable||multi||selected?.hidden){message('请选择一个可见且未锁定的图层');return}
-    if(region){message('请先用 Ctrl+J 将选区复制到新图层，再变换');return}
+    if(region&&selected){
+      if(selected.kind!=='image'){message('请选择需要变形的位图图层');return}
+      void task(async()=>{
+        const next=await lift(current,selected,imageCache.current,region,cache)
+        restore.current={id:selected.id,area:region}
+        const target=next.layers[next.layers.indexOf(current.layers[current.layers.indexOf(selected)+1])-1]??next.layers.at(-1)!
+        setActive(target.id);setTool('select');setMenu('');setRegion(undefined);setTransformDraft(next)
+      })
+      return
+    }
+    if(selected?.src&&!multi){
+      const image=imageCache.current.get(selected.src)
+      if(image){
+        void task(async()=>{
+          const node=document.createElement('canvas');node.width=image.naturalWidth;node.height=image.naturalHeight
+          node.getContext('2d')!.drawImage(image,0,0)
+          let next=current
+          try{
+            const pixels=await trimPixels(node,selected,true)
+            await cache(pixels.src)
+            next={...current,layers:current.layers.map(n=>n===selected?{...n,...pixels}:n)}
+          }catch(e){if(!(e instanceof Error&&e.message.includes('已贴合')))throw e}
+          setTool('select');setMenu('');setTransformDraft(next)
+        })
+        return
+      }
+    }
     chooseTool('select');setMenu('');setTransformDraft(current)
   }
   function record(next: Sheet, name: string, coalesce=false) {
@@ -245,6 +307,10 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
     if(multi||!selected || (selected.locked && values.locked===undefined && values.hidden===undefined))return
     change({...sheet,layers:sheet.layers.map(i=>i===selected?{...i,...values}:i)},name,continuous)
   }
+  function swapPaints(){
+    setColor(outline);setOutline(color)
+    if(editable&&selected&&['rect','ellipse','text'].includes(selected.kind))patch({color:outline,outline:color,weight:selected.weight||2},'交换填色和描边')
+  }
   function applyColor(value:string) {
     if(strokeMode) {
       setOutline(value)
@@ -282,6 +348,7 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
       const canvas=document.createElement('canvas')
       const layers=merged?sheet.layers:[{...selected!,opacity:100,blend:undefined}]
       draw(canvas,{w,h,name:'选区',bg:merged?sheet.bg:'none',layers:layers.map(i=>({...i,x:i.x-x,y:i.y-y}))},imageCache.current,1)
+      if(region.bits)clip(canvas,region)
       const pixels=await trimPixels(canvas,region)
       await cache(pixels.src)
       const copy=layer('image',{name:'选区',...pixels,opacity:merged?100:selected!.opacity,blend:merged?undefined:selected!.blend})
@@ -322,8 +389,12 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
     change({...sheet,layers},'调整层级')
   }
   function chooseTool(next:Tool) {
+    if((next==='quick'||next==='bucket')&&(!selected||selected.hidden||selected.locked)){
+      const target=sheet.layers.slice().reverse().find(n=>n.kind==='image'&&!n.hidden&&!n.locked)
+      if(target)setActive(target.id)
+    }
     setTool(next)
-    if(!photoshop&&!['select','hand','pick','zoom'].includes(next)) {
+    if(!photoshop&&!['select','hand','pick','zoom','quick','bucket'].includes(next)) {
       setActive(undefined);setStrokeMode(false)
       if(color==='none')setColor('#ffffff')
     }
@@ -399,8 +470,8 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
         const img=await cache(src)
         const factor=Math.min(1,sheet.w/img.naturalWidth,sheet.h/img.naturalHeight)
         const w=img.naturalWidth*factor,h=img.naturalHeight*factor
-        const x=clamp((point?.x??sheet.w/2)-w/2+added.length*16,0,sheet.w-w)
-        const y=clamp((point?.y??sheet.h/2)-h/2+added.length*16,0,sheet.h-h)
+        const x=(point?.x??sheet.w/2)-w/2+added.length*16
+        const y=(point?.y??sheet.h/2)-h/2+added.length*16
         added.push(layer('image',{name:source.name.replace(/\.[^.]+$/,''),src,x,y,w,h}))
         if(!library.has(src))library.set(src,{name:source.name,url:src})
       }
@@ -596,6 +667,8 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
       if(e.key==='Escape'){if(popup)setPopup(null);else if(menu)setMenu('');else{setTool('select');select()};return}
       if(busy || popup)return
       const k=e.key.toLowerCase()
+      if(e.ctrlKey&&e.key==='Enter'&&selected){e.preventDefault();convertSelection(e.altKey);return}
+      if(k==='x'&&e.shiftKey&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!(e.target instanceof HTMLElement&&e.target.closest('input,textarea,select,[contenteditable=true]'))){e.preventDefault();swapPaints();return}
       const ctrl=e.ctrlKey||e.metaKey
       const shortcut=toolList.find(t=>t[2].toLowerCase()===k)
       if(e.target instanceof HTMLElement && e.target.matches('input,select,textarea') && !(ctrl && ['s','o','n'].includes(k)))return
@@ -615,7 +688,7 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
         else if(k==='x'&&editable&&!region){clipboard.current=chosen;remove()}
         else if(k==='v'){paste(clipboard.current,e.shiftKey||photoshop?0:20);setRegion(undefined)}
         else if(k==='t')freeTransform()
-        else if(k==='d'&&photoshop)setRegion(undefined)
+        else if(k==='d'&&(photoshop||region))setRegion(undefined)
         else if(k==='d'||k==='j')duplicate()
         else if(e.code==='BracketLeft'||e.code==='BracketRight')move((e.code==='BracketLeft'?-1:1)*(e.shiftKey?sheet.layers.length:1))
         else if(k==='['||k===']')move((k==='['?-1:1)*(e.shiftKey?sheet.layers.length:1))
@@ -654,7 +727,7 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
     return ()=>{window.removeEventListener('keydown',key);window.removeEventListener('keyup',up);window.removeEventListener('blur',blur)}
   })
   function drawMenu(items:Action[]) {
-    return <div className="lx-dropdown" role="menu">
+    return <div className="lx-dropdown" role="menu">{items===menus.编辑&&<Preferences done={()=>setMenu('')}/>}
       {items.length===0 && <span>无匹配命令</span>}
       {items.map(([name,fn,shortcut,disabled])=><button role="menuitem" disabled={disabled} key={name} onClick={()=>{setMenu('');setQuery('');fn()}}>
         {name}<small>{shortcut}</small></button>)}
@@ -692,8 +765,8 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
     if(f&&/\.lxart$/i.test(f.name)){load(f,false);return}
     const canvas=(e.target as HTMLElement).closest<HTMLCanvasElement>('canvas[data-board]')
     const target=canvas?Number(canvas.dataset.board):board
-    const rect=(canvas??e.currentTarget.querySelector('.lx-stage canvas'))?.getBoundingClientRect()
-    const point=rect&&{x:(e.clientX-rect.left)*boards[target].w/rect.width,y:(e.clientY-rect.top)*boards[target].h/rect.height}
+    const rect=(e.target as Element).closest('.lx-stage')&&(canvas??e.currentTarget.querySelector('.lx-stage canvas[data-board="'+target+'"]'))?.getBoundingClientRect()
+    const point=rect?{x:(e.clientX-rect.left)*boards[target].w/rect.width,y:(e.clientY-rect.top)*boards[target].h/rect.height}:undefined
     const idx=e.dataTransfer.getData('application/x-lingxi-material')
     if(idx&&subjects[+idx])placeImages([subjects[+idx]],point,target)
     else if(files.length)placeImages(files,point,target)
@@ -707,6 +780,21 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
       e.target.value=''
     }}/>
     <header className="lx-top">
+      <GridTools clear={sheet.precision?.lines.length?()=>change({...sheet,precision:{...sheet.precision!,lines:[]}},'清除参考线'):undefined}/>
+      <AiTool bitmap board={board} page={{x:0,y:0,w:sheet.w,h:sheet.h}} region={region} title={sheet.name}
+        item={selected} items={sheet.layers} fail={message} project={aiProject} disabled={!!transformDraft||!!frame||!!busy||!!typing}
+        capture={()=>bitmapCapture(sheet,imageCache.current)} commit={async r=>{
+         const result=await bitmapPlace(r,sheet,cache)
+         change({...sheet,layers:result.layers},r.action==='detach'?'栅格化 AI 图层':'采用 AI 方案')
+         select(result.id);setRegion(undefined);setTool('select')
+        }}/>
+      <Lab disabled={!!transformDraft||!!frame||!!busy} seed={()=>fromLayers(chosen,sheet.w,sheet.h)} commit={async r=>{
+        const {image,bounds}=r.image?{image:r.image,bounds:r.bounds}:flatten(r.marks)
+        await cache(image)
+        const added=layer('image',{name:r.name,src:image,...bounds})
+        if(r.recipe)Object.assign(added,{drawingRecipe:r.recipe})
+        add(added)
+      }}/>
       <img src={logo} alt="灵析"/>
       {assetEdit&&<div className="lx-mode lx-accept"><button onClick={close}>返回文档</button><button onClick={()=>output('lxart')}>应用到素材</button></div>}
       {!assetEdit&&<button title="主页" onClick={close}><HomeOutlined/></button>}
@@ -747,11 +835,11 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
         <div className="lx-paints">
           <button title="描边" aria-pressed={strokeMode} style={{borderColor:outline==='none'?'#617780':outline}} onClick={()=>{setStrokeMode(true);showPanel(0)}}/>
           <button title="填充" aria-pressed={!strokeMode} style={{background:color==='none'?'transparent':color}} onClick={()=>{setStrokeMode(false);showPanel(0)}}/>
-          <button title="交换填充和描边" onClick={()=>{setColor(outline);setOutline(color);patch({color:outline,outline:color,weight:selected?.weight||2},'交换颜色')}}><SwapOutlined/></button>
+          <button title="交换填充和描边" aria-label="交换填充和描边" onClick={swapPaints}><SwapOutlined/></button>
         </div>
         <span>{toolList.find(t=>t[0]===tool)?.[1]}</span>
       </aside>
-      <Stage boards={boards} activeBoard={board} boxes={boxes} activate={i=>switchBoard(i,false)} placeBoards={placeBoards} boardEdit={boardEdit} autoSelect={autoSelect} controls={controls} transforming={!!transformDraft} {...{photoshop,region,setRegion,sheet,images,ids,selectMany,tool,setTool:chooseTool,color,outline,penSize,keepRatio,selected,select,change,command,setZoom,space}}
+      <Stage fillRegion={paintSelection} failSelection={message} boards={boards} activeBoard={board} boxes={boxes} activate={i=>switchBoard(i,false)} placeBoards={placeBoards} boardEdit={boardEdit} autoSelect={autoSelect} controls={controls} transforming={!!transformDraft} {...{photoshop,region,setRegion,sheet:hoverFont?{...sheet,layers:sheet.layers.map(n=>n===selected?{...n,font:hoverFont}:n)}:sheet,images,ids,selectMany,tool,setTool:chooseTool,color,outline,penSize,keepRatio,selected,select,change,command,setZoom,space}}
         crop={area=>{
           setRegion(undefined);change({...sheet,w:area.w,h:area.h,layers:sheet.layers.map(i=>({...i,x:i.x-area.x,y:i.y-area.y}))},'裁剪画板')
           select();chooseTool('select');view('fit')
@@ -801,11 +889,16 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
           {multi?<h4>已选择 {chosen.length} 个对象</h4>:<>
           {selected?.kind==='text'&&<div className="lx-stack">
             <input ref={textBox} aria-label="编辑文字" disabled={!editable} value={selected.text} onChange={e=>patch({text:e.target.value,name:e.target.value || '文字'},'编辑文字',true)}/>
-            <div className="lx-row"><select disabled={!editable} value={selected.font??'Microsoft YaHei'} onChange={e=>patch({font:e.target.value},'字体')}>
-              {['Microsoft YaHei','SimSun','KaiTi','Arial','Impact','Georgia'].map(f=><option key={f}>{f}</option>)}</select>
+            <div className="lx-row"><SystemFont value={selected.font} sample={selected.text} preview={setHoverFont} apply={font=>patch({font},'字体')}/>
               <button aria-pressed={selected.bold} onClick={()=>patch({bold:!selected.bold},'字体')}>加粗</button></div>
           </div>}
-          <h4>变换</h4>
+          {!multi&&selected&&['rect','ellipse','stroke'].includes(selected.kind)&&<button aria-label="路径转选区" title="路径转选区 Ctrl+Enter · Alt 减去" onClick={e=>convertSelection(e.altKey)}><AreaIcon/></button>}
+          {!multi&&selected?.kind==='rect'&&editable&&true&&<SplitGrid unit="px" rect={selected} apply={s=>{
+            const {layers,precision}=splitLayer(selected,s,sheet.precision)
+            change({...sheet,precision,layers:sheet.layers.flatMap(n=>n===selected?layers:[n])},'拆分为网格')
+            selectMany(layers.map(i=>i.id));setTool('select')
+          }}/>}
+          {!multi&&<InkPair fill={color} stroke={outline} swap={swapPaints}/>}<h4>变换</h4>
           <fieldset className="lx-transform" key={active??'art'} disabled={!!selected&&!editable}>
             <div className="lx-anchor" title="变换参考点">{Array.from({length:9},(_,i)=>
               <button key={i} title={'参考点 '+(i+1)} aria-pressed={anchor===i} onClick={()=>setAnchor(i)}/>)}</div>
@@ -820,6 +913,16 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
             <div className="lx-flip"><button title="水平翻转" onClick={()=>patch({flipX:!selected?.flipX})}><SwapOutlined/></button>
               <button title="垂直翻转" onClick={()=>patch({flipY:!selected?.flipY})}><RetweetOutlined/></button></div>
           </fieldset>
+          {!multi&&selected&&['rect','ellipse'].includes(selected.kind)&&<Sides value={selected.side} change={side=>patch({side},'描边位置')}/>}
+          {multi&&editable&&chosen[0]?.group&&chosen.every(n=>n.group===chosen[0].group)&&<GroupEdge apply={(ink,w)=>void task(async()=>{
+            if(!w){message('轮廓宽度须大于零');return}
+            const family=sheet.layers.filter(n=>n.group===chosen[0].group)
+            const edge=await groupEdge(sheet,family,imageCache.current,ink,w)
+            await cache(edge.src!)
+            change({...sheet,layers:sheet.layers.flatMap(n=>n===family[0]?[edge,n]:[n])},'添加组外轮廓')
+            selectMany([...ids,edge.id])
+          })}/>}
+          {selected&&<Mixing value={selected.blend} disabled={!editable} change={blend=>change({...sheet,layers:sheet.layers.map(n=>ids.includes(n.id)?{...n,blend}:n)},'混合模式')}/>}
           {selected&&<label className="lx-channel">不透明度<input type="range" min="0" max="100" disabled={!editable} value={selected.opacity}
             onChange={e=>patch({opacity:+e.target.value},'不透明度',true)}/>{selected.opacity}%</label>}
           </>}
@@ -847,7 +950,7 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
           {sheet.layers.map(i=><div key={i.id} className={'lx-layer'+(ids.includes(i.id)?' current':'')}>
             <button title={i.hidden?'显示':'隐藏'} onClick={()=>change({...sheet,layers:sheet.layers.map(j=>i===j?{...j,hidden:!j.hidden}:j)},'图层可见性')}>
               {i.hidden?<EyeInvisibleOutlined/>:<EyeOutlined/>}</button>
-            <button title={i.name} onClick={e=>{
+            <button title={i.name} disabled={i.locked} onClick={e=>{
               if(photoshop&&e.shiftKey&&index>=0){
                 const pos=sheet.layers.indexOf(i)
                 selectMany(sheet.layers.slice(Math.min(index,pos),Math.max(index,pos)+1).filter(n=>!n.hidden&&!n.locked).map(n=>n.id))
@@ -856,7 +959,7 @@ export default function Editor({ assetEdit,initialSheet, project, owner, materia
               setTool('select')
             }} onDoubleClick={()=>{setBottom(0);if(i.kind==='text')focusText()}}>
               {i.group&&<small>组 · </small>}{i.src?<img src={i.src}/>:<span style={{background:i.color}}/>}{i.name}</button>
-            <button title={i.locked?'解锁':'锁定'} onClick={()=>change({...sheet,layers:sheet.layers.map(j=>i===j?{...j,locked:!j.locked}:j)},'图层锁定')}>
+            <button aria-label={i.locked?'解锁图层':'锁定图层'} aria-pressed={!!i.locked} title={i.locked?'解锁':'锁定'} onClick={()=>change({...sheet,layers:sheet.layers.map(j=>i===j?{...j,locked:!j.locked}:j)},'图层锁定')}>
               {i.locked?<LockOutlined/>:<UnlockOutlined/>}</button>
           </div>).reverse()}
           {!sheet.layers.length&&<p>画板上还没有对象</p>}

@@ -68,11 +68,11 @@ export default function DesktopEditor({ projectId, project, file, exit }: {
   const initial=file&&!direct?{fileId:file.id,name:file.name,url:photoUrl(file)}:undefined
   const choose=()=>{if(!pending)void loadSource()}
   return <>
-    {source ? <SourceEditor key={source.session.sessionId} initial={source.session} name={source.name}
+    {source ? <SourceEditor aiProject={projectId??undefined} key={source.session.sessionId} initial={source.session} name={source.name}
       open={choose} exit={exit} project={project}
       versions={source.entry ? guard=><FileVersions key={source.entry!.id} id={source.entry!.id}
         open={version=>guard(()=>void loadSource(source.entry,version))}/> : undefined} blocked={pending||!!error}/> : direct ? <main className="lx"/> :
-      <Editor openSource={choose}
+      <Editor aiProject={projectId??undefined} openSource={choose}
         versions={(id,open)=><FileVersions key={id} id={id} open={version=>{
           const asset=materials.find(m=>m.fileId===id)??initial
           if(!asset || asset.fileId!==id)return

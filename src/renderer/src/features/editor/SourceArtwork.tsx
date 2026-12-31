@@ -1,3 +1,4 @@
+import {GroupContour} from './PaintControls'
 import { useId } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import type { RasterDesign, RasterLayer } from '@shared/rasterDesign'
@@ -17,8 +18,13 @@ function VectorGraphic({item,paths,guide}:{item:VectorNode;paths:Curve[];guide:s
   if(item.type==='path')return <>
     {r&&<defs>{r.kind==='linear'?<linearGradient id={guide} x1={r.from[0]} y1={r.from[1]} x2={r.to[0]} y2={r.to[1]}>{stops}</linearGradient>:
       <radialGradient id={guide} cx={r.from[0]} cy={r.from[1]} r={Math.hypot(r.to[0]-r.from[0],r.to[1]-r.from[1])}>{stops}</radialGradient>}</defs>}
-    <path d={paths.map(pathData).join(' ')} fillRule={item.fillRule} fill={r?'url(#'+guide+')':paint(fill)} strokeDasharray={item.appearance.finish?.dash?.join(' ')} strokeMiterlimit={stroke?.miterLimit}
-    stroke={paint(stroke?.paint)} strokeWidth={stroke?.width} strokeLinecap={stroke?.cap} strokeLinejoin={stroke?.join}/></>
+    <path d={paths.map(pathData).join(' ')} fillRule={item.fillRule} fill={r?'url(#'+guide+')':paint(fill)}/>
+    {item.closed&&item.appearance.finish?.side==='inside'&&<clipPath id={guide+'in'}><path d={paths.map(pathData).join(' ')} clipRule={item.fillRule}/></clipPath>}
+    {item.closed&&item.appearance.finish?.side==='outside'&&<mask id={guide+'out'} x="-200%" y="-200%" width="500%" height="500%"><rect x="-1000000" y="-1000000" width="2000000" height="2000000" fill="white"/><path d={paths.map(pathData).join(' ')} fillRule={item.fillRule} fill="black"/></mask>}
+    {stroke&&<path d={paths.map(pathData).join(' ')} fill="none" strokeDasharray={item.appearance.finish?.dash?.join(' ')} strokeMiterlimit={stroke.miterLimit}
+      clipPath={item.closed&&item.appearance.finish?.side==='inside'?'url(#'+guide+'in)':undefined}
+      mask={item.closed&&item.appearance.finish?.side==='outside'?'url(#'+guide+'out)':undefined}
+      stroke={paint(stroke.paint)} strokeWidth={stroke.width*(item.closed&&item.appearance.finish?.side&&item.appearance.finish.side!=='center'?2:1)} strokeLinecap={stroke.cap} strokeLinejoin={stroke.join}/>}</>
   if(item.type!=='text')return null
   const along=item.layout?.kind==='path'
   const x=along?0:item.anchor[0]
@@ -54,18 +60,18 @@ function RasterText({layer}:{layer:RasterLayer}){
   </text>
 }
 
-export function SourceArtwork({item,paths,session,raster,fail,children,dx,dy,placement}:{
-  item:Item;paths:Curve[];session:string;raster?:RasterDesign;fail:(s:string)=>void
+export function SourceArtwork({locked,item,paths,session,raster,fail,children,dx,dy,placement}:{
+  locked?:boolean;item:Item;paths:Curve[];session:string;raster?:RasterDesign;fail:(s:string)=>void
   children:ReactNode;dx:number;dy:number;placement?:number[]
 }){
   const key=useId().replace(/[^a-zA-Z0-9]/g,'')+'src'
   const position=dx||dy?'translate('+dx+' '+dy+')':undefined
-  if(item.type==='path'&&item.frameMask)return <g data-source={item.id} transform={position} opacity={item.appearance.opacity}>
+  if(item.type==='path'&&item.frameMask)return <g pointerEvents={locked?'none':undefined} data-source={item.id} transform={position} opacity={item.appearance.opacity}>
     <defs><clipPath id={key}><path d={paths.map(pathData).join(' ')} clipRule={item.fillRule}/></clipPath></defs>
     <g clipPath={'url(#'+key+')'}>{children}</g>
   </g>
-  if(isVector(item))return <g style={{mixBlendMode:item.appearance.finish?.blend==='source-over'?'normal':item.appearance.finish?.blend}} data-source={item.id} transform={position} opacity={item.appearance.opacity}>
-    <VectorGraphic item={item} paths={paths} guide={key}/>{children}
+  if(isVector(item))return <g style={{mixBlendMode:item.appearance.finish?.blend==='source-over'?'normal':item.appearance.finish?.blend}} pointerEvents={locked?'none':undefined} data-source={item.id} transform={position} opacity={item.appearance.opacity}>
+    <VectorGraphic item={item} paths={paths} guide={key}/><GroupContour id={key} value={item.groupContour}>{children}</GroupContour>
   </g>
   if(!raster||item.documentPath)return null
   const pixels={layer:item,session,format:raster.pixelFormat,fail}
@@ -76,7 +82,7 @@ export function SourceArtwork({item,paths,session,raster,fail,children,dx,dy,pla
   const d=(inverse?'M0 0 H'+raster.width+' V'+raster.height+' H0Z ':'')+paths.map(pathData).join(' ')
   const background=mask?'rgb('+[mask.defaultColor,mask.defaultColor,mask.defaultColor]+')':''
   const m=placement??item.placement
-  return <g data-source={item.id} transform={m?(position??'')+' matrix('+m.join(' ')+')':position} opacity={item.opacity}
+  return <g pointerEvents={locked?'none':undefined} data-source={item.id} transform={m?(position??'')+' matrix('+m.join(' ')+')':position} opacity={item.opacity}
     style={{mixBlendMode:item.blendMode?.replaceAll(' ','-') as CSSProperties['mixBlendMode']}}>
     <defs>
       {clip&&<clipPath id={key}><path d={d} clipRule={inverse||item.vectorMask?.paths.some(p=>p.fillRule==='even-odd'||p.operation==='subtract')?'evenodd':'nonzero'}/></clipPath>}

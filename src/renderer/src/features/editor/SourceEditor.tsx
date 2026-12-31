@@ -1,3 +1,17 @@
+import {AiTool,sourcePlace} from './AiTool'
+import {Preferences} from './ModelSettings'
+import {Review} from './Review'
+import {selectionMask,curveRegion,type Selection as PixelSelection} from './SourcePick'
+import {pathData as pathString} from './sourceModel'
+import {Mixing,Sides,GroupEdge} from './PaintControls'
+import {currentFont} from './machineFonts'
+import {Lab,flatten} from './DrawingLab'
+import {SplitGrid} from './SplitGridDialog'
+import {pathRect,splitLayer,splitVector} from './splitGrid'
+import {fromLayers,fromVector,appendDrawing} from './drawingBridge'
+import {fileData,loadImage} from './model'
+import {GridTools} from './QuickGrid'
+import {SystemFont,InkPair} from './SystemFont'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { CloseOutlined, DragOutlined, EditOutlined, ExpandOutlined, EyeInvisibleOutlined, EyeOutlined,
   FolderOpenOutlined, FontSizeOutlined, HomeOutlined, LockOutlined, MinusOutlined, PlusOutlined, RedoOutlined,
@@ -26,6 +40,7 @@ const tools = [
   ['锚点',EditOutlined,'A','拖动锚点和方向手柄'],
   ['文字',FontSizeOutlined,'T','单击添加文字或编辑文字层'],
   ['平移',DragOutlined,'H','按住空格临时平移'],
+  ['快速选择',SelectOutlined,'W','拖动增加选区 · 按住 Alt 减去 · Shift 精细取样'],
   ['矩形选框',SelectOutlined,'M','拖出选区 · Shift 正方形 · Ctrl+J 通过拷贝的图层'],
   ['矩形',BorderOutlined,'M','Shift 正方形 · Alt 从中心绘制'],
   ['椭圆',BorderOutlined,'L','Shift 正圆 · Alt 从中心绘制'],
@@ -43,8 +58,8 @@ const alignments=[
 const service=api.designEditor
 type Guard=(fn:()=>void)=>void
 
-export default function SourceEditor({initial,name,open,exit,project,blocked,versions,dropSource,create}:{
-  initial:EditorSessionView;name:string;open:()=>void;exit:()=>void;project?:string;blocked:boolean
+export default function SourceEditor({aiProject,initial,name,open,exit,project,blocked,versions,dropSource,create}:{
+  aiProject?:string;initial:EditorSessionView;name:string;open:()=>void;exit:()=>void;project?:string;blocked:boolean
   dropSource?:(file:File)=>void
   create?:(w:number,h:number,vector:boolean)=>void
   versions?:(guard:Guard)=>ReactNode
@@ -77,7 +92,7 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
   const [outline,setOutline]=useState(false)
   const [showBox,setShowBox]=useState(true)
   const [autoSelect,setAutoSelect]=useState(true)
-  const [region,setRegion]=useState<Bounds>()
+  const [region,setRegion]=useState<PixelSelection>()
   const [matrix,setMatrix]=useState<number[]>()
   const [menu,setMenu]=useState('')
   const repeat=useRef<((id:string)=>EditorEdit)|number[]|null>(null)
@@ -103,7 +118,7 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
   const boxes=useMemo(()=>vector?vectorBoxes(vector):[],[vector])
   const assigned=useMemo(()=>vector?owners(vector,boxes):new Map<string,number>(),[vector,boxes])
   function placeBoards(next:Box[],index:number,shift?:{x:number;y:number}){
-    if(!vector||!studio)return
+    if(!vector)return
     edit({type:'layout',id:'',board:index,owners:vector.nodes.map(n=>assigned.get(n.id)??-1),
       boxes:next.map((b,i)=>({...b,dx:i===index&&shift?shift.x:b.x-boxes[i].x,dy:i===index&&shift?shift.y:b.y-boxes[i].y}))})
   }
@@ -125,13 +140,16 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
     if(moving)setBoardShift({x:boardShift.x+next.x-boardBox.x,y:boardShift.y+next.y-boardBox.y})
     setBoardBox(next)
   },ratio:boardRatio,lock:setBoardRatio,finish:finishBoard}:undefined
-  const items=doc.format==='lingxi.vector'?doc.nodes:doc.layers
+  const [hoverFont,setHoverFont]=useState<string>()
+  const originalItems=doc.format==='lingxi.vector'?doc.nodes:doc.layers
+  const items=hoverFont?originalItems.map(i=>i.id!==selection.at(-1)?i:i.type==='text'?{...i,font:hoverFont,runs:i.runs?.map(r=>({...r,font:hoverFont}))}:i.type==='pixels'&&i.text?{...i,text:{...i.text,style:{...i.text.style,font:{name:hoverFont}},styleRuns:i.text.styleRuns?.map(r=>({...r,style:{...r.style,font:{name:hoverFont}}}))}}:i):originalItems
   const model=useMemo(()=>tree(items),[items])
-  const ids=selection.filter(id=>items.some(i=>i.id===id))
+  const ids=selection.filter(id=>!model.locked.has(id)&&items.some(i=>i.id===id))
+  useEffect(()=>{if(selection.some(id=>model.locked.has(id)))setSelection(prev=>prev.filter(id=>!model.locked.has(id)))},[selection,model])
   const active=ids.at(-1)??''
   const chosen=items.filter(i=>ids.includes(i.id))
   const multi=ids.length>1
-  const allowed=tools.filter(([name],i)=>(studio||i<4)&&(vector?name!=='矩形选框':!['直线','画笔'].includes(name)))
+  const allowed=tools.filter(([name],i)=>(studio||vector||i<4||['快速选择','钢笔','变换','矩形选框'].includes(name))&&(vector?!['快速选择','矩形选框'].includes(name):!['直线','画笔'].includes(name)))
   function shortcut(name:Tool,defaultKey:string){
     if(name==='变换'&&vector)return 'E'
     if(!vector&&name==='矩形')return 'U'
@@ -161,9 +179,13 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
     }))
   }
   function choose(next:Tool){
+    if(next==='快速选择'&&doc.format==='lingxi.raster'&&(!item||item.type!=='pixels'||!item.pixels)){
+      const target=doc.layers.find(n=>n.pixels&&n.visible&&!model.locked.has(n.id))
+      if(target)setActive(target.id)
+    }
     if(preview&&next!=='平移'&&next!=='缩放')return
     if(next==='变换'){
-      if(region){message('请先用 Ctrl+J 将选区复制到新层');return}
+      if(region&&(multi||item?.type!=='pixels'||item.vectorMask||item.placement||item.text)){message('请选择未变换且没有矢量蒙版的像素层');return}
       if(multi||!item||disabled||!item.visible||!(item.type==='path'||(item.type==='pixels'&&!item.documentPath))){
         message(vector?'请选择一个可编辑路径':'请选择一个可见的像素、形状或文字层');return
       }
@@ -184,11 +206,14 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
   const duplicate=()=>{
     if(!vector&&region){
       if(multi||!item){message('请先选择一个像素图层');return}
-      edit({type:'selection-copy',id:active,rect:[region.x,region.y,region.width,region.height]})
+      edit({type:'selection-copy',id:active,mask:selectionMask(region),rect:[region.x,region.y,region.width,region.height]})
     }else if(copyable)batch(ids.map(id=>({type:'duplicate',id,dx:0,dy:0})))
   }
   const remove=()=>batch(ids.map(id=>({type:'delete',id})))
   const stroke=item?.type==='path'?item.appearance.stroke:undefined
+  function exchangeInk(){
+    if(item?.type==='path'&&!disabled&&!preview&&!typing&&!matrix)edit({type:'exchange',id:item.id})
+  }
   function transform(sx:number,sy:number,degrees=0){edit({type:'transform',id:active,sx,sy,degrees})}
   const size=item?.type==='text'?item.size:item?.type==='pixels'?item.text?.style?.fontSize??item.text?.styleRuns?.[0]?.style.fontSize:undefined
   const color=item&&(item.type==='path'||item.type==='text'?paint(item.appearance.fill):
@@ -196,6 +221,10 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
     !isVector(item)&&item.text?psColor(item.text.style?.fillColor??item.text.styleRuns?.[0]?.style.fillColor):undefined)
   const suffix=vector?'.lxvt':'.lxpx'
   function finishTransform(commit:boolean){
+    if(region&&matrix&&!vector){
+      if(commit&&matrix.some((v,i)=>v!==identity[i]))edit({type:'selection-copy',id:active,mask:selectionMask(region),rect:[region.x,region.y,region.width,region.height],matrix})
+      setMatrix(undefined);setTool('选择');return
+    }
     if(commit&&matrix&&matrix.some((n,i)=>n!==identity[i])&&item?.type==='pixels'){
       if(item.vectorFill&&paths.length&&!item.placement)edit(changeCurve(item,mapCurves(paths,matrix)))
       else edit({type:'matrix',id:active,matrix:compose(matrix,item.placement??identity)})
@@ -212,12 +241,15 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
     else if(item?.type==='path'&&!multi)edit(changeCurve(item,mapCurves(paths,last)))
     else message('请选择一个路径以再次变换')
   }
-  function enqueue(action:(v:EditorSessionView)=>Promise<void>){
-    queue.current=queue.current.then(()=>action(latest.current)).catch(e=>message(e instanceof Error?e.message:String(e)))
+  function enqueue(action:(v:EditorSessionView)=>Promise<void>,propagate=false){
+    const job=queue.current.then(()=>action(latest.current))
+    queue.current=job.catch(e=>message(e instanceof Error?e.message:String(e)))
+    return propagate?job:queue.current
   }
-  function edit(change:EditorEdit|'undo'|'redo'){
+  function edit(change:EditorEdit|'undo'|'redo',propagate=false){
+    if(typeof change!=='string'&&change.type==='insert'&&change.kind==='text')change={...change,font:change.font||currentFont()}
     if(preview||initial.previewOnly)return
-    enqueue(async v=>{
+    return enqueue(async v=>{
       const r=typeof change==='string'?await service.history(v.sessionId,v.revision,change==='redo'):
         await service.edit(v.sessionId,v.revision,change)
       if(!r.ok||!r.data)throw new Error(r.error||'修改失败')
@@ -235,7 +267,7 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
           if(dx||dy)repeat.current=id=>({type,id,dx,dy})
         }else if(vector&&first.type==='transform')repeat.current=id=>({...first,id})
         if(change.type==='selection-copy')setRegion(undefined)
-        if(ops[0].type==='duplicate'||change.type==='selection-copy'||change.type==='insert'||change.type==='draw'||change.type==='paste'){
+        if(ops[0].type==='duplicate'||ops[0].type==='ai-pixels'||change.type==='selection-copy'||change.type==='insert'||change.type==='draw'||change.type==='paste'){
           const before=v.document.format==='lingxi.vector'?v.document.nodes:v.document.layers
           const next=after.slice(change.type==='paste'?before.length:-ops.length).map(i=>i.id)
           setSelection(next);setTab(0)
@@ -257,7 +289,7 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
       setView(r.data)
       setChanged(true)
       message('')
-    })
+    },propagate)
   }
   function exportPng(){
     enqueue(async ()=>{
@@ -347,6 +379,16 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
     const key=(e:KeyboardEvent)=>{
       if(blocked||e.isComposing||e.defaultPrevented)return
       const k=e.key.toLowerCase()
+      if(e.ctrlKey&&e.key==='Enter'&&doc.format==='lingxi.raster'&&tool!=='钢笔'&&paths.length){
+        try{
+          e.preventDefault();setRegion(curveRegion(paths.map(pathString).join(' '),doc,region,e.altKey))
+          const target=doc.layers.find(l=>l.pixels&&l.visible&&!model.locked.has(l.id)&&!l.vectorMask)
+          if(target)setActive(target.id)
+          setTool('快速选择')
+        }catch(err){message((err as Error).message)}
+        return
+      }
+      if(k==='x'&&e.shiftKey&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!(e.target instanceof HTMLElement&&e.target.closest('input,textarea,select,[contenteditable=true]'))){e.preventDefault();exchangeInk();return}
       const input=e.target instanceof HTMLElement&&e.target.matches('input,textarea,select')
       const ctrl=e.ctrlKey||e.metaKey
       if(arranging){if(k==='escape')setArranging(false);return}
@@ -387,6 +429,10 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
         else if(k==='o')guard(open)
         else if(k==='+'||k==='='||k==='-')setZoom(Math.min(80,Math.max(.001,fit.current*(k==='-'?.8:1.25))))
         else if(!studio&&(k==='z'||k==='y'))edit(k==='y'||e.shiftKey?'redo':'undo')
+        else if(!studio&&vector&&k==='g')toggleGroup(e.shiftKey)
+        else if(!studio&&k==='t')choose('变换')
+        else if(!studio&&k==='j'&&region)duplicate()
+        else if(!studio&&k==='d')setRegion(undefined)
         else if(!studio&&k==='0')setZoom(0)
         else if(!studio&&k==='1')setZoom(1)
         else return
@@ -396,7 +442,7 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
         const dx=k==='arrowleft'?-step:k==='arrowright'?step:0,dy=k==='arrowup'?-step:k==='arrowdown'?step:0
         if(region)setRegion({...region,x:region.x+dx,y:region.y+dy})
         else batch(ids.map(id=>({type:e.altKey?'duplicate':'move',id,dx,dy})))
-      }else if(studio&&active&&(k==='delete'||k==='backspace')){
+      }else if((studio||vector)&&active&&(k==='delete'||k==='backspace')){
         if(region)message('按 Ctrl+D 取消选区后才能删除整层')
         else remove()
       }else if(k==='enter'&&tool==='变换')setTool('选择')
@@ -421,16 +467,16 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
       <div className={'lx-layer'+(ids.includes(i.id)?' current':'')} style={{paddingLeft:Math.min(depth,6)*12}}>
         <button title={i.visible?'隐藏':'显示'} disabled={!!preview||model.locked.has(i.id)}
           onClick={()=>edit({type:'layer',id:i.id,visible:!i.visible})}>{i.visible?<EyeOutlined/>:<EyeInvisibleOutlined/>}</button>
-        <button title={i.name} onClick={e=>{if(preview)switchMode(false)
+        <button title={i.name} disabled={model.locked.has(i.id)} onClick={e=>{if(preview)switchMode(false)
             if(studio&&!vector&&e.shiftKey&&item&&i.parentId===item.parentId){
               const n=siblings.indexOf(i)
               selectMany(siblings.slice(Math.min(position,n),Math.max(position,n)+1).map(o=>o.id));setTool('选择');return
             }
-            if(studio&&(e.shiftKey||e.ctrlKey||e.metaKey)&&movable(i)){selectMany(ids.includes(i.id)?ids.filter(id=>id!==i.id):[...ids,i.id]);setTool('选择');return}
+            if((e.shiftKey||e.ctrlKey||e.metaKey)&&movable(i)){selectMany(ids.includes(i.id)?ids.filter(id=>id!==i.id):[...ids,i.id]);setTool('选择');return}
             setActive(i.id);setTool('选择');if(i.type==='pixels'&&i.documentPath)setTool('锚点')}}
           onDoubleClick={()=>{if(textOf(i)!==undefined)focus();else if(curves(i).length)setTool('锚点')}}>
           {i.name||textOf(i)||label(i)}</button>
-        {studio&&isVector(i)&&!preview?<button title={i.locked?'解锁':'锁定'} disabled={model.locked.has(i.parentId)}
+        {!preview?<button aria-label={i.locked?'解锁图层':'锁定图层'} aria-pressed={!!i.locked} title={i.locked?'解锁':'锁定'} disabled={model.locked.has(i.parentId)}
           onClick={()=>edit({type:'lock',id:i.id,locked:!i.locked})}>{model.locked.has(i.id)?<LockOutlined/>:<UnlockOutlined/>}</button>:
           model.locked.has(i.id)&&<LockOutlined/>}<small>{label(i)}</small>
       </div>
@@ -443,16 +489,56 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
     onPointerDown={e=>{if(!(e.target as Element).closest('.lx-menu'))setMenu('')}} onDragOver={e=>e.preventDefault()} onDrop={e=>{
     e.preventDefault()
     const f=e.dataTransfer.files[0]
+    if(vector&&f&&!preview&&!blocked&&!matrix&&!boardEdit&&(e.target as Element).closest('.lx-source-stage')){
+      const images=Array.from(e.dataTransfer.files).filter(i=>/^image\/(png|jpeg|gif|bmp|webp|avif)$/i.test(i.type))
+      const ctm=(e.target as Element).closest('svg')?.querySelector('g')?.getScreenCTM()
+      if(images.length&&ctm){
+        const point=new DOMPoint(e.clientX,e.clientY).matrixTransform(ctm.inverse())
+        void (async()=>{
+          let next=vector
+          const keys:string[]=[]
+          for(const [i,file] of images.entries()){
+            let src=await fileData(file)
+            const bitmap=await loadImage(src)
+            const w=bitmap.naturalWidth,h=bitmap.naturalHeight
+            if(!/^image\/(png|jpeg)$/i.test(file.type)){
+              const c=document.createElement('canvas')
+              c.width=w;c.height=h;c.getContext('2d')!.drawImage(bitmap,0,0);src=c.toDataURL()
+            }
+            const result=appendDrawing(next,{name:file.name,marks:[],image:src,bounds:{x:point.x-w/2+16*i,y:point.y-h/2+16*i,w,h}})
+            next={...next,nodes:result.op.nodes,images:result.op.images}
+            keys.push(...result.ids)
+          }
+          if(latest.current.document!==doc)throw Error('画布已变化，请重新拖入素材')
+          edit({type:'project-art',id:'',nodes:next.nodes,artboards:next.artboards,images:next.images??{}})
+          setSelection(keys);setTool('选择')
+        })().catch(e=>message(e.message))
+        return
+      }
+    }
     if(f&&dropSource&&!blocked&&!boardEdit){(document.activeElement as HTMLElement)?.blur();guard(()=>dropSource(f))}
   }}>
     <header className="lx-top">
+      <GridTools clear={vector?.precision?.lines.length?()=>edit({type:'project-art',id:'',nodes:vector.nodes,images:vector.images??{},artboards:vector.artboards,precision:{...vector.precision!,lines:[]}}):undefined}/>
+      {vector&&!preview&&!matrix&&!boardEdit&&!initial.previewOnly&&<Review doc={vector} locked={model.locked}
+        locate={keys=>{const index=assigned.get(keys[0]);if(index!==undefined)setBoard(index);setTool('选择');setSelection(keys);setTab(0)}}
+        apply={nodes=>edit({type:'project-art',id:'',nodes,artboards:vector.artboards,images:vector.images??{}})}/>}
+      <AiTool board={board} page={doc.format==='lingxi.vector'?{x:bx,y:-by,w:br-bx,h:by-bb}:{x:0,y:0,w:doc.width,h:doc.height}}
+        vector={!!vector} items={items} item={item} title={name} fail={message} project={aiProject}
+        region={region?{x:region.x,y:region.y,w:region.width,h:region.height,bits:region.bits}:undefined}
+        disabled={!!blocked||!!boardEdit||!!matrix||!!preview||!!initial.previewOnly||!!typing}
+        commit={async r=>{await sourcePlace(r,doc,board,op=>edit(op,true),setSelection);setRegion(undefined);setTool('选择')}}/>
+      {vector&&<Lab vector disabled={!!blocked||!!boardEdit||!!matrix||!!preview||!!initial.previewOnly} seed={()=>fromVector(vector,board,ids)} commit={async r=>{
+        const {op,ids:next}=appendDrawing(vector,r)
+        await edit(op);setSelection(next);setTool('选择')
+      }}/>}
       <img src={logo} alt="灵析"/><button title="主页" onClick={()=>guard(exit)}><HomeOutlined/></button>
       {boardEdit&&<span>画板工具　{boardEdit.box.w} × {boardEdit.box.h} pt</span>}
-      {studio&&!matrix&&!boardEdit&&<nav>{Object.entries(menus).map(([section,actions])=>
+      {!studio&&<nav><div className="lx-menu"><button onClick={()=>setMenu(menu==='编辑'?'':'编辑')}>编辑</button>{menu==='编辑'&&<div className="lx-dropdown"><Preferences done={()=>setMenu('')}/></div>}</div></nav>}{studio&&!matrix&&!boardEdit&&<nav>{Object.entries(menus).map(([section,actions])=>
         <div className="lx-menu" key={section}>
           <button aria-expanded={menu===section} onClick={()=>setMenu(menu===section?'':section)}
             onMouseEnter={()=>{if(menu)setMenu(section)}}>{section}</button>
-          {menu===section&&<div className="lx-dropdown" role="menu">{actions.map(a=>
+          {menu===section&&<div className="lx-dropdown" role="menu">{section==='编辑'&&<Preferences done={()=>setMenu('')}/>}{actions.map(a=>
             <button key={a[0]} disabled={a[3]||(preview&&!['文件','视图','窗口'].includes(section))} onClick={()=>execute(a)}>{a[0]}<small>{a[1]}</small></button>)}</div>}
         </div>)}</nav>}
       {matrix&&<div className="lx-mode lx-accept"><span>自由变换</span><button onClick={()=>finishTransform(false)}>取消 Esc</button>
@@ -485,7 +571,7 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
         {allowed.map(([name,Icon,key,hint])=><button disabled={!!preview&&!['平移','缩放'].includes(name)} title={name+' ('+shortcut(name,key)+')　'+hint} key={name} aria-label={name} aria-pressed={tool===name}
           onClick={()=>choose(name)}><Icon className={name==='椭圆'?'lx-oval':''}/></button>)}
       </div>
-      {studio&&!preview&&<input className="lx-ink" type="color" aria-label="绘制颜色" title="绘制颜色" value={ink} onChange={e=>setInk(e.target.value)}/>}
+      {!preview&&<input className="lx-ink" type="color" aria-label="绘制颜色" title="绘制颜色" value={ink} onChange={e=>setInk(e.target.value)}/>}
       <span>{space?'平移':tool==='选择'&&!vector?'移动':tool==='锚点'?'直接选择':tool==='矩形选框'?'选框':tool}</span></aside>
       {preview&&!frame?<section className="lx-preview-message">{previewError||'正在渲染原稿…'}</section>:
       <SourceStage boardEdit={boardEdit} key={preview?'preview-'+previewPage:'layers'}
@@ -536,14 +622,19 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
             <div className="lx-row"><button disabled={!copyable} onClick={duplicate}>复制</button>
               <button onClick={remove}>删除</button><button onClick={()=>setActive('')}>取消选择</button></div>
           </div>:item?<fieldset className="lx-stack" key={active} disabled={disabled}>
+            {vector&&isVector(item)&&pathRect(item)&&!multi&&<SplitGrid unit="pt" rect={pathRect(item)!} apply={s=>{
+              const {nodes,precision,ids:next}=splitVector(vector,item,s,board)
+              const op={type:'project-art' as const,id:'' as const,nodes,images:vector.images??{},artboards:vector.artboards}
+              edit({...op,precision})
+              setSelection(next);setTool('选择')
+            }}/>}
+            {item.type==='path'&&!item.image&&!item.frameMask&&<InkPair fill={color||'none'} stroke={paint(item.appearance.stroke?.paint)} swap={exchangeInk}/>}
             <small>{label(item)}{disabled?' · 已锁定':''}</small>
             <input aria-label="名称" key={item.name} defaultValue={item.name} placeholder="对象名称"
               onChange={()=>setDraft(true)} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur()}}
               onBlur={e=>{setDraft(false);if(e.target.value!==item.name)edit({type:'layer',id:active,name:e.target.value})}}/>
             {content!==undefined&&<>
-              {dropSource&&<label>字体 <input aria-label="字体" key={'font-'+font} defaultValue={font}
-                onChange={()=>setDraft(true)} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur()}}
-                onBlur={e=>{setDraft(false);if(e.target.value!==font)edit({type:'font',id:active,font:e.target.value})}}/></label>}
+              <SystemFont value={font} sample={content} preview={setHoverFont} apply={font=>edit({type:'font',id:active,font})}/>
               <textarea aria-label="文字内容" ref={text} key={'text-'+content} defaultValue={content} rows={4}
                 onChange={()=>setDraft(true)} onKeyDown={e=>{if(e.ctrlKey&&e.key==='Enter')e.currentTarget.blur()}}
                 onBlur={e=>{setDraft(false);if(e.target.value!==content.replace(/\r\n?/g,'\n'))edit({type:'text',id:active,text:e.target.value})}}/>
@@ -554,6 +645,12 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
                 <button title="Ctrl+Enter" onClick={()=>text.current?.blur()}>应用文字</button>
               </div>
             </>}
+            {vector&&group&&!model.locked.has(group.id)&&<GroupEdge apply={(color,width)=>edit({type:'project-art',id:'',nodes:vector.nodes.map(n=>n.id===group.id?{...n,groupContour:width?{color,width}:undefined}:n),images:vector.images??{},artboards:vector.artboards})}/>}
+            {vector&&isVector(item)&&<>
+              {item.type==='path'&&item.closed&&!item.image&&<Sides value={item.appearance.finish?.side} change={side=>edit({type:'project-art',id:'',nodes:vector.nodes.map(n=>n.id===item.id?{...n,appearance:{...n.appearance,finish:{...n.appearance.finish,side}}}:n),images:vector.images??{},artboards:vector.artboards})}/>}
+              <Mixing value={item.appearance.finish?.blend} change={blend=>edit({type:'project-art',id:'',nodes:vector.nodes.map(n=>n.id===item.id?{...n,appearance:{...n.appearance,finish:{...n.appearance.finish,blend}}}:n),images:vector.images??{},artboards:vector.artboards})}/>
+            </>}
+            {!isVector(item)&&<Mixing value={item.blendMode} change={v=>edit({type:'layer',id:item.id,blendMode:(v==='source-over'?'normal':v.replaceAll('-',' ')) as import('@shared/rasterDesign').RasterBlendMode})}/>}
             <label className="lx-channel">不透明度<input type="number" aria-label="不透明度" min={0} max={100}
               key={'o'+opacity} defaultValue={opacity} onChange={()=>setDraft(true)}
               onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur()}}
@@ -569,7 +666,7 @@ export default function SourceEditor({initial,name,open,exit,project,blocked,ver
                 onChange={e=>{const hex=e.target.value;edit({type:'fill',id:active,paint:{model:'rgb',
                   channels:[parseInt(hex.slice(1,3),16),parseInt(hex.slice(3,5),16),parseInt(hex.slice(5),16)]}})}}/>
               {item.type==='path'&&<button onClick={()=>edit({type:'fill',id:active})}>无填充</button>}</label>}
-            {dropSource&&item.type==='path'&&<>
+            {item.type==='path'&&<>
               <label className="lx-channel">描边<input type="color" value={stroke?paint(stroke.paint):'#000000'}
                 onChange={e=>edit({type:'stroke',id:active,width:stroke?.width||1,rgb:e.target.value.slice(1).match(/../g)!.map(x=>parseInt(x,16))})}/>
                 <input type="number" aria-label="描边宽度" key={'stroke'+stroke?.width} min="0" max="4096" step="0.5" defaultValue={stroke?.width??0}

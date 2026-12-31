@@ -1,3 +1,8 @@
+import {currentFont} from './machineFonts'
+import {AreaOutline,PickSurface} from './PickSurface'
+import {isolated,type Area} from './pixelArea'
+import {toolCursor} from './toolCursor'
+import {useGrid,SheetGuides} from './QuickGrid'
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
 import { constrain,grips } from './geometry'
 import { layerBounds,type Box,box, clamp, draw, hit, layer, type Layer, type Point, type Sheet, type Tool } from './model'
@@ -17,7 +22,9 @@ type Props = {
   controls:boolean
   photoshop:boolean
   transforming:boolean
-  region?:Box
+  region?:Area
+  fillRegion:(r:Area)=>void
+  failSelection:(s:string)=>void
   setRegion:(value?:Box)=>void
   sheet: Sheet
   images: Map<string, HTMLImageElement>
@@ -41,6 +48,31 @@ type Props = {
 }
 
 type Gesture = { kind: 'pan'|'move'|'resize'|'paint'|'crop'|'marquee'; ids?:string[];copy?:boolean;grip?:number;area?:Box; start: Point; item?: Layer; points: Point[]; next?: Sheet }
+function Overflow({sheet,images,x,y,z}:{sheet:Sheet;images:Map<string,HTMLImageElement>;x:number;y:number;z:number}){
+  const ref=useRef<HTMLCanvasElement>(null)
+  useLayoutEffect(()=>{
+    const c=ref.current,host=c?.parentElement
+    if(!host||!c)return
+    const render=()=>{
+      const w=host.clientWidth/z,h=host.clientHeight/z
+      const layers=sheet.layers.filter(i=>{
+        const b=layerBounds(i),m=i.weight+2
+        return b.x<m||b.y<m||b.x+b.width+m>sheet.w||b.y+b.height+m>sheet.h
+      })
+      c.hidden=!layers.length
+      if(!layers.length||!w||!h)return
+      draw(c,{...sheet,bg:'none',w,h,layers:layers.map(i=>({...i,x:i.x+x/z,y:i.y+y/z}))},images,Math.min(z*devicePixelRatio,4096/Math.max(w,h)))
+      const ctx=c.getContext('2d')!
+      ctx.setTransform(c.width/w,0,0,c.height/h,0,0)
+      ctx.clearRect(x/z,y/z,sheet.w,sheet.h)
+    }
+    const ro=new ResizeObserver(render)
+    ro.observe(host);render()
+    return ()=>ro.disconnect()
+  },[sheet,images,x,y,z])
+  return <canvas ref={ref} data-overflow="" style={{position:'absolute',left:0,top:0,width:'100%',height:'100%',pointerEvents:'none',boxShadow:'none',background:'transparent'}}/>
+}
+
 function PreviewBoard({sheet,images,z,left,top,index}:{sheet:Sheet;images:Props['images'];z:number;left:number;top:number;index:number}){
   const ref=useRef<HTMLCanvasElement>(null)
   useLayoutEffect(()=>{
@@ -49,7 +81,7 @@ function PreviewBoard({sheet,images,z,left,top,index}:{sheet:Sheet;images:Props[
   return <canvas ref={ref} data-board={index} style={{left,top,width:sheet.w*z,height:sheet.h*z,background:sheet.bg==='none'?'#35454e':sheet.bg}}/>
 }
 
-export default function Stage({ boards,boxes,activeBoard,activate,placeBoards,boardEdit,autoSelect,controls,photoshop,transforming,region,setRegion,sheet, ids,selectMany,crop,selected, images, select, tool, setTool, color, outline, penSize, keepRatio,
+export default function Stage({fillRegion,failSelection, boards,boxes,activeBoard,activate,placeBoards,boardEdit,autoSelect,controls,photoshop,transforming,region,setRegion,sheet, ids,selectMany,crop,selected, images, select, tool, setTool, color, outline, penSize, keepRatio,
   pick, change, command, setZoom, textFocus, space }: Props) {
   const stage = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -72,6 +104,7 @@ export default function Stage({ boards,boxes,activeBoard,activate,placeBoards,bo
   },[cut,crop,tool])
   const [moving,moveBoard]=useState<BoardDrag>()
   const {x:ox,y:oy,z}=view
+  const grid=useGrid(z,sheet.precision)
   const areaBox=extent(boxes)
   const positions=boxes.map((b,i)=>{
     const d=moving?.i===i?{x:moving.dx,y:moving.dy}:i===activeBoard?boardEdit?.shift:null
@@ -138,7 +171,8 @@ export default function Stage({ boards,boxes,activeBoard,activate,placeBoards,bo
 
   function pos(e: PointerEvent) {
     const b = stage.current!.getBoundingClientRect()
-    return { x: (e.clientX-b.left-x)/z, y: (e.clientY-b.top-y)/z }
+    const u=(e.clientX-b.left-x)/z,v=(e.clientY-b.top-y)/z
+    return ['rect','ellipse','line','pen','text'].includes(tool)?{x:grid.at(u,'x'),y:grid.at(v,'y')}:{x:u,y:v}
   }
   function down(e: PointerEvent<HTMLDivElement>) {
     if (e.button === 2 || drag.current) return
@@ -161,7 +195,7 @@ export default function Stage({ boards,boxes,activeBoard,activate,placeBoards,bo
       }
       return
     }
-    if (p.x < 0 || p.x > sheet.w || p.y < 0 || p.y > sheet.h) {
+    if ((tool==='crop'||tool==='marquee'||tool==='pick')&&(p.x<0||p.x>sheet.w||p.y<0||p.y>sheet.h)) {
       if (!(e.target as HTMLElement).hasAttribute('data-resize')) { select(); return }
     }
     if(tool==='marquee'){
@@ -181,7 +215,7 @@ export default function Stage({ boards,boxes,activeBoard,activate,placeBoards,bo
     }
     if (tool === 'select') {
       const resize = (e.target as HTMLElement).hasAttribute('data-resize')
-      const item = resize || (photoshop&&autoSelect===(e.ctrlKey||e.metaKey)) ? selected : [...sheet.layers].reverse().find(i => hit(i, p, 4/z, images))
+      const item = resize || (photoshop&&autoSelect===(e.ctrlKey||e.metaKey)) ? selected : [...sheet.layers].reverse().find(i => !i.locked&&hit(i, p, 4/z, images))
       if(!item){
         if(!e.shiftKey)select()
         drag.current={kind:'marquee',start:p,points:[],ids:e.shiftKey?ids:[]};return
@@ -204,13 +238,13 @@ export default function Stage({ boards,boxes,activeBoard,activate,placeBoards,bo
     }
     if (tool === 'text') {
       e.preventDefault()
-      const existing=[...sheet.layers].reverse().find(i=>hit(i,p,4/z,images))
+      const existing=[...sheet.layers].reverse().find(i=>!i.locked&&hit(i,p,4/z,images))
       if(existing?.kind==='text'){
         if(!existing.locked){select(existing.id);setTool('select');textFocus(existing,e.clientX,e.clientY,existing.h*z)}
         return
       }
       const size = Math.min(sheet.w*.32, 180/z)
-      const item = layer('text', { ...p, color, name:'文字', text:'双击编辑', w:size, h:size/4, bold:true })
+      const item = layer('text', { ...p, color, name:'文字',font:currentFont(), text:'双击编辑', w:size, h:size/4, bold:true })
       if(photoshop){textFocus({...item,text:''},e.clientX,e.clientY,size*z/4);return}
       change({ ...sheet, layers: [...sheet.layers,item] },'添加文字')
       select(item.id)
@@ -218,6 +252,7 @@ export default function Stage({ boards,boxes,activeBoard,activate,placeBoards,bo
       textFocus()
       return
     }
+    if(tool==='quick'||tool==='bucket')return
     const free = tool==='pen' || tool==='brush'
     const item = layer(free ? 'stroke' : tool, { ...p, color, outline, weight: free || tool==='line'
       ? tool === 'pen' ? Math.max(1,penSize/3) : penSize : outline==='none' ? 0 : 2 })
@@ -244,8 +279,8 @@ export default function Stage({ boards,boxes,activeBoard,activate,placeBoards,bo
     }
     const next = { ...item }
     if (g.kind === 'move') {
-      const x=e.shiftKey&&Math.abs(dy)>Math.abs(dx)?0:Math.round(dx)
-      const y=e.shiftKey&&Math.abs(dx)>=Math.abs(dy)?0:Math.round(dy)
+      const x=e.shiftKey&&Math.abs(dy)>Math.abs(dx)?0:grid.at(item.x+Math.round(dx),'x')-item.x
+      const y=e.shiftKey&&Math.abs(dx)>=Math.abs(dy)?0:grid.at(item.y+Math.round(dy),'y')-item.y
       const moving=sheet.layers.filter(i=>g.ids!.includes(i.id)&&!i.locked)
       const moved=moving.map(i=>({...i,x:i.x+x,y:i.y+y}))
       g.next={...sheet,layers:g.copy?[...sheet.layers,...moved.map(i=>({...i,id:'preview-'+i.id}))]:
@@ -321,17 +356,25 @@ export default function Stage({ boards,boxes,activeBoard,activate,placeBoards,bo
     change(g.next, g.kind==='paint' ? '绘制'+g.item!.name : g.kind==='resize' ? '缩放对象' : '移动对象')
     if (g.kind==='paint') { select(g.item?.id); if(!photoshop&&!['brush','pen'].includes(tool))setTool('select') }
   }
-  return <div className="lx-stage" tabIndex={0} ref={stage} data-tool={space?'hand':tool}
+  return <div className="lx-stage" tabIndex={0} ref={stage} data-tool={space?'hand':tool} style={!space&&['brush','pen','bezier'].includes(tool)?{cursor:toolCursor(tool==='pen'?'pencil':'brush')}:undefined}
     onDoubleClick={e=>{ if(!transforming&&tool==='select' && selected?.kind==='text' && !selected.locked)textFocus(selected,e.clientX,e.clientY,selected.h*z) }}
     onPointerDown={down} onPointerMove={move} onPointerUp={()=>finish()} onPointerCancel={()=>finish(true)}>
     <canvas ref={canvas} data-board={activeBoard} style={{...board,background:sheet.bg==='none'?'#35454e':sheet.bg}} />
     {boards.map((b,i)=>i!==activeBoard&&<PreviewBoard key={i} index={i} sheet={b} images={images}
       z={z} left={ox+positions[i].x*z} top={oy+positions[i].y*z}/>)}
+    {boards.map((b,i)=><Overflow key={'b'+i} sheet={i===activeBoard?displayed:b} images={images} x={ox+positions[i].x*z} y={oy+positions[i].y*z} z={z}/>)}
+    {!boardEdit&&<SheetGuides left={x} top={y} z={z} grid={grid}/>}
     {boards.length>1&&!boardEdit&&!transforming&&<svg className="lx-board-overlay" style={{pointerEvents:'none'}}>
       <BoardLabels boxes={boxes} names={boards.map(b=>b.name)} x={ox} y={oy} z={z} active={activeBoard} activate={activate} move={moveBoard} place={placeBoards} drag={moving}/>
     </svg>}
     {boardEdit&&<svg className="lx-board-overlay"><BoardFrame edit={boardEdit} x={ox} y={oy} z={z}/></svg>}
-    {region&&<div className="lx-region" style={{left:x+region.x*z,top:y+region.y*z,width:region.w*z,height:region.h*z}}/>}
+    {((!space&&(tool==='quick'||tool==='bucket'))||region?.edge)&&<svg data-overlay="true" style={{position:'absolute',left:x,top:y,width:sheet.w*z,height:sheet.h*z,pointerEvents:'none',overflow:'visible',zIndex:4}} viewBox={'0 0 '+sheet.w+' '+sheet.h}>
+      {region&&<AreaOutline r={region} z={z}/>}
+      {!space&&(tool==='quick'||tool==='bucket')&&<PickSurface w={sheet.w} h={sheet.h} region={region} fill={tool==='bucket'} fail={failSelection}
+        source={()=>{if(!selected||selected.locked||selected.hidden)throw Error('请先选中可见的位图图层');return isolated(sheet,selected,images)}}
+        apply={r=>tool==='bucket'?r&&fillRegion(r):setRegion(r)}/>}
+    </svg>}
+    {region&&!region.edge&&<div className="lx-region" style={{left:x+region.x*z,top:y+region.y*z,width:region.w*z,height:region.h*z}}/>}
     {tool==='select'&&(controls||transforming)&&displayed.layers.filter(i=>ids.includes(i.id)&&!i.hidden).map(current=>
       <div key={current.id} data-layer={current.id} className="lx-bound" style={{left:x+current.x*z,top:y+current.y*z,width:current.w*z,
         height:current.h*z,transform:'rotate('+current.angle+'deg)'}}>

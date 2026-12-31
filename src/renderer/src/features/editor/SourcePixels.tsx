@@ -2,6 +2,14 @@ import { useEffect, useState } from 'react'
 import type { RasterDesign, RasterLayer } from '@shared/rasterDesign'
 import { api } from '@/api'
 
+import {fileData} from './model'
+export async function pixelPhoto(session:string,layer:RasterLayer,format:RasterDesign['pixelFormat']){
+  const b=layer.bounds
+  if(!b||!layer.pixels)throw Error('请先选择像素图层')
+  const r=await api.designEditor.pixels(session,layer.id,'pixels')
+  if(!r.ok||!r.data)throw Error(r.error||'无法读取图层')
+  return fileData(await preview(r.data,format,b.width,b.height,false))
+}
 // Display conversion only. Native bit depth, channels and ICC data stay in the session.
 async function preview(bytes:Uint8Array, format:RasterDesign['pixelFormat'], w:number,h:number, mask:boolean){
   const canvas=document.createElement('canvas')

@@ -34,7 +34,7 @@ export type VectorLiveEffect =
   | { type: 'offset-path'; offset: number; join: 0 | 1 | 2; miterLimit: number }
 
 export interface VectorAppearance {
-  finish?:{dash?:number[];blend?:'multiply'|'screen'|'overlay'|'darken'|'lighten'|'difference'|'exclusion'|'source-over';ramp?:{kind:'linear'|'radial';from:VectorPoint;to:VectorPoint;pitch:number;stops:{at:number;color:string;opacity:number}[]}}
+  finish?:{dash?:number[];blend?:import('./paintModes').Mix;side?:import('./paintModes').Side;ramp?:{kind:'linear'|'radial';from:VectorPoint;to:VectorPoint;pitch:number;stops:{at:number;color:string;opacity:number}[]}}
   effects?: VectorLiveEffect[]
   opacity: number
   fill?: VectorPaint
@@ -42,6 +42,7 @@ export interface VectorAppearance {
 }
 
 interface VectorNodeBase {
+  groupContour?:{color:string;width:number}
   frameMask?:{generated?:boolean;kind:'clip'|'fade';angle:number;start:number;end:number;reverse:boolean}
   image?:string
   glyphMatrix?:number[]
@@ -62,6 +63,7 @@ export type VectorNode = VectorNodeBase & (
 )
 
 export interface VectorDesign {
+  precision?:import('./precision').Precision
   format: 'lingxi.vector'
   version: 1
   units: 'pt'

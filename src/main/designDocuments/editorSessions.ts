@@ -1,3 +1,4 @@
+import {digest as aiDigest} from './document'
 import { randomUUID } from 'node:crypto'
 import { extname } from 'node:path'
 import type { EditorEdit, EditorResource, EditorSessionView } from '../../shared/designEditor'
@@ -70,15 +71,95 @@ export class DesignEditorSessions {
   edit(id: string, expected: number, edit: EditorEdit): EditorSessionView {
     const session = this.current(id, expected)
     const current = session.document
-    if (current.manifest.kind === 'vector') {
-      const vector = readVectorDocument(current)
+    if(edit.type==='batch'){
+      if(!edit.edits.length||edit.edits.length>512||edit.edits.some(e=>e.type==='batch'))throw Error('无效的批量操作')
+      const tmp=randomUUID(),draft={...session,history:undefined}
+      this.sessions.set(tmp,draft)
+      try{for(const op of edit.edits)this.edit(tmp,draft.revision,op);session.document=draft.document}
+      finally{this.sessions.delete(tmp)}
+    }else if (current.manifest.kind === 'vector') {
+      const vector=readVectorDocument(current)
+      if(edit.type==='project-art'){
+        const keep=new Map(edit.nodes.map(n=>[n.id,n]))
+        const frozen=new Set<string>()
+        for(const n of vector.nodes)if(n.locked||frozen.has(n.parentId)){
+          frozen.add(n.id)
+          if(JSON.stringify(n)!==JSON.stringify(keep.get(n.id)))throw Error('请先解锁对象')
+        }
+        if(edit.precision)vector.precision=edit.precision
+        vector.nodes=edit.nodes;vector.images=edit.images;vector.artboards=edit.artboards
+      }else if(edit.type==='group'){
+        const members=vector.nodes.filter(n=>edit.ids.includes(n.id))
+        if(members.length<2||members.some(n=>n.parentId!==members[0].parentId||n.locked||n.type==='layer'))throw Error('请选择未锁定的同级对象')
+        const parent=members[0].parentId,id=randomUUID()
+        const at=vector.nodes.indexOf(members[0])
+        vector.nodes.splice(at,0,{id,parentId:parent,type:'group',name:'编组',appearance:{opacity:1},order:members[0].order,visible:true,locked:false})
+        members.forEach(n=>{n.parentId=id})
+      }else if(edit.type==='draw'||edit.type==='insert'){
+        const [l,t,r,b]=vector.artboards[edit.board].rect
+        const x=(l+r)/2,y=(t+b)/2
+        const parent=vector.nodes.find(n=>n.type==='layer'&&!n.locked&&n.visible&&!n.parentId)
+        if(!parent)throw Error('请先解锁可见图层')
+        const base={id:randomUUID(),parentId:parent.id,visible:true,locked:false,order:vector.nodes.length}
+        const ink={model:'rgb' as const,channels:(edit.rgb??[24,115,128]) as [number,number,number]}
+        if(edit.type==='insert'&&edit.kind==='text'){
+          vector.nodes.push({...base,name:'文字',type:'text',text:edit.text||'文字',font:edit.font||'sans-serif',size:24,
+            anchor:edit.at?[edit.at[0],-edit.at[1]]:[x,y],appearance:{opacity:1,fill:ink}})
+        }else{
+          const closed=edit.type==='draw'?edit.closed:true
+          const flip=([a,b]:number[]):[number,number]=>[a,-b]
+          const points=edit.type==='draw'?edit.points.map(p=>({...p,anchor:flip(p.anchor),left:flip(p.left),right:flip(p.right)})):
+            edit.kind==='ellipse'?Array.from({length:4},(_,i)=>{
+              const t=i*Math.PI/2,point=(d:number):[number,number]=>[x+50*Math.cos(t)-d*Math.sin(t),y+50*Math.sin(t)+d*Math.cos(t)]
+              return {anchor:point(0),left:point(-27.61424),right:point(27.61424),smooth:true}
+            }):
+            [[-1,-1],[1,-1],[1,1],[-1,1]].map(([a,b])=>{const anchor:[number,number]=[x+50*a,y+50*b];return {anchor,left:anchor,right:anchor,smooth:false}})
+          vector.nodes.push({...base,name:edit.type==='draw'?edit.name:'图形',type:'path',points,closed,fillRule:'nonzero',appearance:closed?{opacity:1,fill:ink}:
+            {opacity:1,stroke:{paint:ink,width:edit.type==='draw'?edit.width:1,cap:'round',join:'round',miterLimit:4}}})
+        }
+      }else{
       const item = vector.nodes.find(node => node.id === edit.id)
-      if (!item || item.locked) throw new Error('找不到对象或对象已锁定')
+      if (!item || item.locked&&edit.type!=='lock') throw new Error('找不到对象或对象已锁定')
       const byId = new Map(vector.nodes.map(node => [node.id,node]))
       for (let parent = byId.get(item.parentId); parent; parent = byId.get(parent.parentId)) {
         if (parent.locked) throw new Error('上级图层已锁定')
       }
-      if (edit.type === 'move') translate(item, edit.dx, edit.dy)
+      if(edit.type==='lock')item.locked=edit.locked
+      else if(edit.type==='ungroup'&&item.type==='group'){
+        for(const child of vector.nodes)if(child.parentId===item.id){
+          if(child.locked)throw Error('请先解锁组内对象')
+          child.parentId=item.parentId
+        }
+        vector.nodes=vector.nodes.filter(n=>n!==item)
+      }else if(edit.type==='delete'&&item.type!=='layer'){
+        const remove=new Set([item.id])
+        for(const n of vector.nodes)if(remove.has(n.parentId)){
+          if(n.locked)throw Error('请先解锁组内对象')
+          remove.add(n.id)
+        }
+        vector.nodes=vector.nodes.filter(n=>!remove.has(n.id))
+      }else if(edit.type==='duplicate'&&(item.type==='text'||item.type==='path')){
+        const copied=structuredClone(item)
+        copied.id=randomUUID();copied.name+=' 副本';translate(copied,edit.dx??0,edit.dy??0)
+        vector.nodes.push(copied)
+      }else if(edit.type==='transform'&&item.type==='path'){
+        const all=[...item.points,...(item.subpaths??[]).flatMap(l=>l.points)]
+        let left=Infinity,right=-Infinity,top=-Infinity,bottom=Infinity
+        for(const {anchor:[x,y]} of all){left=Math.min(left,x);right=Math.max(right,x);top=Math.max(top,y);bottom=Math.min(bottom,y)}
+        const cx=(left+right)/2,cy=(top+bottom)/2,a=-edit.degrees*Math.PI/180
+        for(const k of all)for(const p of [k.anchor,k.left,k.right]){
+          const u=(p[0]-cx)*edit.sx,v=(p[1]-cy)*edit.sy
+          p[0]=cx+u*Math.cos(a)-v*Math.sin(a);p[1]=cy+u*Math.sin(a)+v*Math.cos(a)
+        }
+      }else if(edit.type==='font'&&item.type==='text'){item.font=edit.font;for(const run of item.runs??[])run.font=edit.font}
+      else if(edit.type==='exchange'&&item.type==='path'){
+        const {fill,stroke}=item.appearance
+        item.appearance.fill=stroke?.paint
+        item.appearance.stroke=fill?{width:1,cap:'butt',join:'miter',miterLimit:4,...stroke,paint:fill}:undefined
+      }else if(edit.type==='stroke'&&item.type==='path'){
+        item.appearance.stroke=edit.width?{cap:'butt',join:'miter',miterLimit:4,...item.appearance.stroke,
+          width:edit.width,paint:edit.rgb?{model:'rgb',channels:edit.rgb as [number,number,number]}:item.appearance.stroke?.paint??{model:'rgb',channels:[0,0,0]}}:undefined
+      }else if (edit.type === 'move') translate(item, edit.dx, edit.dy)
       else if (edit.type === 'swap') swapOrder(vector.nodes,item,edit.sibling)
       else if (edit.type === 'text-size') resizeText(item,edit.size)
       else if (edit.type === 'text' && item.type === 'text') {
@@ -102,12 +183,63 @@ export class DesignEditorSessions {
         if (edit.opacity !== undefined) item.appearance.opacity = edit.opacity
         if (edit.order !== undefined) item.order = edit.order
       } else throw new Error('当前矢量对象不支持此操作')
+      }
       session.document = setVectorDocument(current, vector)
     } else {
       const raster = readRasterDocument(current)
+      let base=current
+      if(edit.type==='ai-pixels'){
+        if(raster.pixelFormat!=='rgba8')throw Error('快速编辑仅支持 8 位 RGB，请用独立编辑器处理此文档')
+        if(!(edit.data instanceof Uint8Array)||edit.data.length!==edit.w*edit.h*4)throw Error('生成像素格式不正确')
+        const pixels='pixels-'+randomUUID(),data=Buffer.from(edit.data),sha256=aiDigest(data)
+        base={...current,blobs:new Map(current.blobs).set(sha256,data),manifest:{...current.manifest,parts:[...current.manifest.parts,{key:pixels,sha256,size:data.length}]}}
+        const old=raster.layers.find(n=>n.id===edit.id)
+        if(old){
+          if(old.locked||!(old as any).aiRun)throw Error('请先解锁 AI 图层')
+          Object.assign(old,{pixels,aiRun:edit.aiRun})
+        }else{
+          for(const n of raster.layers)if(!n.parentId)n.order++
+          raster.layers.push(Object.assign({id:randomUUID(),name:edit.name,type:'pixels' as const,visible:true,parentId:'',opacity:1,order:0,pixels,bounds:{x:edit.x,y:edit.y,width:edit.w,height:edit.h}},{aiRun:edit.aiRun}))
+        }
+      }else if(edit.type==='insert'||edit.type==='draw'){
+        const [r,g,b]=edit.rgb??[24,115,128]
+        const [x,y]=edit.type==='insert'&&edit.at?edit.at:[raster.width/2,raster.height/2]
+        const layer:import('../../shared/rasterDesign').RasterLayer={
+          id:randomUUID(),parentId:'',name:edit.type==='draw'?edit.name:'文字',type:'pixels',visible:true,opacity:1,order:0,
+          bounds:{x:0,y:0,width:0,height:0}
+        }
+        if(edit.type==='insert'&&edit.kind==='text'){
+          layer.text={text:edit.text||'文字',transform:[1,0,0,1,x,y],style:{font:{name:edit.font||'sans-serif'},fontSize:24,fillColor:{r,g,b}}}
+        }else if(edit.type==='draw'){
+          layer.vectorMask={paths:[{open:!edit.closed,operation:'combine',fillRule:'non-zero',knots:edit.points.map(k=>({linked:k.smooth,points:[...k.left,...k.anchor,...k.right]}))}]}
+          if(edit.closed)layer.vectorFill={type:'color',color:{r,g,b}}
+          else layer.documentPath='work'
+        }else throw Error('请在画布上拖动绘制形状')
+        for(const i of raster.layers)if(!i.parentId)i.order++
+        raster.layers.push(layer)
+      }else{
       const item = raster.layers.find(layer => layer.id === edit.id)
       if (!item) throw new Error('找不到位图图层')
-      if (edit.type === 'move') translate(item, edit.dx, edit.dy)
+      const index=new Map(raster.layers.map(n=>[n.id,n]))
+      for(let n=index.get(item.parentId);n;n=index.get(n.parentId))if(n.locked)throw Error('上级图层已锁定')
+      if(edit.type==='lock')item.locked=edit.locked
+      else if(item.locked)throw Error('图层已锁定')
+      else if(edit.type==='ai-detach'){delete (item as any).aiRun;item.name='图片'}
+      else if(edit.type==='selection-copy'){
+        if(!item.pixels||item.text||item.placement||item.vectorMask||!edit.mask?.paths.length)throw Error('请先选择未变换且没有矢量蒙版的像素层')
+        const source=current.manifest.parts.find(p=>p.key===item.pixels)
+        if(!source)throw Error('找不到像素内容')
+        const key='pixels-'+randomUUID()
+        base={...current,manifest:{...current.manifest,parts:[...current.manifest.parts,{...source,key}]}}
+        const copy={...item,id:randomUUID(),pixels:key,vectorMask:edit.mask,name:item.name+' · 选区',placement:edit.matrix}
+        for(const n of raster.layers)if(n.parentId===item.parentId&&n.order>=copy.order)n.order++
+        if(edit.matrix)item.vectorMask={...edit.mask,invert:true}
+        raster.layers.push(copy)
+      }else if(edit.type==='matrix'&&item.type==='pixels')item.placement=edit.matrix
+      else if(edit.type==='font'&&item.text){
+        item.text.style={...item.text.style,font:{name:edit.font}}
+        for(const run of item.text.styleRuns??[])run.style.font={name:edit.font}
+      }else if (edit.type === 'move') translate(item, edit.dx, edit.dy)
       else if (edit.type === 'swap') swapOrder(raster.layers,item,edit.sibling)
       else if (edit.type === 'text-size') resizeText(item,edit.size)
       else if (edit.type === 'fill' && edit.paint?.model === 'rgb' && (item.text || item.vectorFill)) {
@@ -140,6 +272,7 @@ export class DesignEditorSessions {
       } else if (edit.type === 'layer' && (item.bounds || (edit.x === undefined && edit.y === undefined))) {
         if (edit.name !== undefined) item.name = edit.name
         if (edit.visible !== undefined) item.visible = edit.visible
+        if(edit.blendMode)item.blendMode=edit.blendMode
         if (edit.opacity !== undefined) item.opacity = edit.opacity
         if (edit.order !== undefined) item.order = edit.order
         if (item.bounds) {
@@ -147,7 +280,8 @@ export class DesignEditorSessions {
           item.bounds.y = edit.y ?? item.bounds.y
         }
       } else throw new Error('当前位图图层不支持此操作')
-      session.document = setRasterDocument(current, raster)
+      }
+      session.document = setRasterDocument(base, raster)
     }
     // Pixel blobs are shared. Drop this stack if a different API replaced the resources.
     const past = session.history?.current === current ? session.history.past : []

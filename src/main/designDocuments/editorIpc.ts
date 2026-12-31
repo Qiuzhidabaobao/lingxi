@@ -1,3 +1,4 @@
+import {installedFamilies} from '../installedFamilies'
 import { app, BrowserWindow, dialog } from 'electron'
 import { canRetouch } from '@shared/workflow'
 import { libraryRetouchOrder, resolveRetouchOrder } from '@/pick/repository'
@@ -126,6 +127,7 @@ export function registerDesignEditorIpc(): void {
       })
     }catch(error){cleanup();throw error}
   }))
+  handleIpc(CH.installedFonts,()=>response(installedFamilies))
   handleIpc(CH.designEditorChoose, (event, projectId?: string) => response(async () => {
     const parent = BrowserWindow.fromWebContents(event.sender)
     if (!parent) throw new Error('找不到编辑窗口')
