@@ -1,5 +1,6 @@
 // Render only the active artboard, independently of zoom, pan and selection.
-export async function exportStage(){
+import {pngDimension} from './coverGuide'
+export async function exportStage(cover?:string,pixelUnits=false){
   const stage=document.querySelector<SVGSVGElement>('svg.lx-source-stage')
   if(!stage)throw new Error('请等画板加载完成')
   if(stage.querySelector('[data-pending-image]'))throw new Error('存在未加载的图片，请稍后再导出')
@@ -9,10 +10,10 @@ export async function exportStage(){
   svg.querySelectorAll('[data-overlay],[data-board-labels],[data-board-frame],[data-other-board]').forEach(n=>n.remove())
   const rect=group.querySelector('rect')!
   const [x,y,w,h]=['x','y','width','height'].map(k=>Number(rect.getAttribute(k)))
-  if(!(w>0&&h>0&&Number.isSafeInteger(Math.ceil(w)*Math.ceil(h)*4)))throw Error('导出像素尺寸无效')
+  if(!(w>0&&h>0&&Number.isSafeInteger(pngDimension(w,cover,pixelUnits)*pngDimension(h,cover,pixelUnits)*4)))throw Error('导出像素尺寸无效')
   svg.setAttribute('viewBox',[x,y,w,h].join(' '))
-  svg.setAttribute('width',String(Math.ceil(w)))
-  svg.setAttribute('height',String(Math.ceil(h)))
+  svg.setAttribute('width',String(pngDimension(w,cover,pixelUnits)))
+  svg.setAttribute('height',String(pngDimension(h,cover,pixelUnits)))
   for(const node of svg.querySelectorAll('image')){
     const url=node.getAttribute('href')||''
     if(url.startsWith('data:'))continue
@@ -32,10 +33,10 @@ export async function exportStage(){
     image.src=url
     await image.decode()
     const canvas=document.createElement('canvas')
-    canvas.width=Math.ceil(w)
-    canvas.height=Math.ceil(h)
+    canvas.width=pngDimension(w,cover,pixelUnits)
+    canvas.height=pngDimension(h,cover,pixelUnits)
     const context=canvas.getContext('2d')
-    if(!context||canvas.width!==Math.ceil(w)||canvas.height!==Math.ceil(h))throw Error('无法分配导出画布，请检查可用内存')
+    if(!context||canvas.width!==pngDimension(w,cover,pixelUnits)||canvas.height!==pngDimension(h,cover,pixelUnits))throw Error('无法分配导出画布，请检查可用内存')
     context.drawImage(image,0,0)
     if(context.isContextLost())throw Error('绘图设备无法完成此尺寸的渲染，已停止导出')
     const blob=await new Promise<Blob>((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('导出失败'))))

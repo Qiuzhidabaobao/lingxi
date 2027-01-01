@@ -7,8 +7,8 @@ export type EditorEdit =
   | {type:'ai-detach';id:string}
   | {type:'exchange';id:string}
   | {type:'project-art';precision?:VectorDesign['precision'];id:'';nodes:VectorNode[];artboards:VectorDesign['artboards'];images:Record<string,string>}
-  | {type:'layout';id:'';board:number;boxes:{x:number;y:number;w:number;h:number;dx:number;dy:number}[];owners:number[]}
-  | {type:'artboard';id:'';board:number;add:boolean;name:string;x:number;y:number;w:number;h:number}
+  | {type:'layout';id:'';board:number;boxes:{cover?:string|null;x:number;y:number;w:number;h:number;dx:number;dy:number}[];owners:number[]}
+  | {type:'artboard';id:'';board:number;add:boolean;count?:number;cover?:string;name:string;x:number;y:number;w:number;h:number}
   | { type:'clipboard';id:'';ids:string[];cut:boolean }
   | { type:'paste';id:'';inPlace:boolean;relativeTo?:string;behind?:boolean }
   | { type:'group';id:'';ids:string[] }

@@ -68,7 +68,7 @@ export interface VectorDesign {
   version: 1
   units: 'pt'
   coordinates: 'y-up'
-  artboards: { name: string; rect: VectorRect }[]
+  artboards: { name: string; rect: VectorRect; cover?:string }[]
   images?:Record<string,string>
   nodes: VectorNode[]
   sourceColorWarnings?: string[]

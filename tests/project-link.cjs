@@ -42,6 +42,24 @@ test('项目管道隔离、素材、选片、品牌新旧引用、画布回传�
    socket.on('connect',()=>socket.write(JSON.stringify({op,key,...data})+'\n'))
  })
  await assert.rejects(call('list',{key:'wrong'}),/不匹配/)
+ // A forwarded document still needs project information after its launcher exits.
+ await assert.rejects(call('retain',{key:'wrong'}),/不匹配/)
+ const retained=net.connect('\\\\.\\pipe\\lingxi-'+token)
+ t.after(()=>retained.destroy())
+ await new Promise((ok,no)=>{
+   let line=''
+   retained.setTimeout(5000,()=>no(Error('retain timeout')))
+   retained.on('error',no)
+   retained.once('connect',()=>retained.write(JSON.stringify({op:'retain',key})+'\n'))
+   retained.on('data',chunk=>{
+     line+=chunk.toString()
+     if(!line.includes('\n'))return
+     retained.setTimeout(0)
+     try{assert.deepEqual(JSON.parse(line),{ok:true,projectId});ok()}catch(e){no(e)}
+   })
+ })
+ link.releaseLauncher()
+ await assert.rejects(call('retain'),/已结束/)
  await call('saved',{path:file,rows:[]})
  const id=(await call('list',{path:file})).current
  assert.ok(id)

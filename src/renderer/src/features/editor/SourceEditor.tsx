@@ -1,5 +1,6 @@
 import {AiTool,sourcePlace} from './AiTool'
-import {Preferences} from './ModelSettings'
+import {SettingsItem,openSettings} from './ModelSettings'
+import {keyLabel,boardDefaults} from './editorKeys'
 import {Review} from './Review'
 import {selectionMask,curveRegion,type Selection as PixelSelection} from './SourcePick'
 import {pathData as pathString} from './sourceModel'
@@ -23,6 +24,7 @@ import { CH } from '@shared/types'
 import {useUnsaved} from './Unsaved'
 import ArrangeDialog from './ArrangeDialog'
 import {owners,vectorBoxes,type Grid} from './boardLayout'
+import {useCovers,toggleCovers} from './CoverOverlay'
 import BoardDialog from './BoardDialog'
 import {BoardTransform,validBoard,type BoardEdit} from './BoardEdit'
 import type {Box} from './model'
@@ -61,7 +63,7 @@ type Guard=(fn:()=>void)=>void
 export default function SourceEditor({aiProject,initial,name,open,exit,project,blocked,versions,dropSource,create}:{
   aiProject?:string;initial:EditorSessionView;name:string;open:()=>void;exit:()=>void;project?:string;blocked:boolean
   dropSource?:(file:File)=>void
-  create?:(w:number,h:number,vector:boolean)=>void
+  create?:(w:number,h:number,vector:boolean,name:string,count:number,cover?:string)=>void
   versions?:(guard:Guard)=>ReactNode
 }){
   const [view,setView]=useState(initial)
@@ -76,6 +78,8 @@ export default function SourceEditor({aiProject,initial,name,open,exit,project,b
   const studio=!!dropSource
   const [tool,setTool]=useState<Tool>('选择')
   const [boardBox,setBoardBox]=useState<Box>()
+  const [draftCover,setCover]=useState<string>()
+  const coversVisible=useCovers()
   const [arranging,setArranging]=useState(false)
   const [grid,setGrid]=useState<Grid>()
   const [boardShift,setBoardShift]=useState({x:0,y:0})
@@ -120,23 +124,23 @@ export default function SourceEditor({aiProject,initial,name,open,exit,project,b
   function placeBoards(next:Box[],index:number,shift?:{x:number;y:number}){
     if(!vector)return
     edit({type:'layout',id:'',board:index,owners:vector.nodes.map(n=>assigned.get(n.id)??-1),
-      boxes:next.map((b,i)=>({...b,dx:i===index&&shift?shift.x:b.x-boxes[i].x,dy:i===index&&shift?shift.y:b.y-boxes[i].y}))})
+      boxes:next.map((b,i)=>({...b,...(i===index&&shift?{cover:draftCover??null}:{}),dx:i===index&&shift?shift.x:b.x-boxes[i].x,dy:i===index&&shift?shift.y:b.y-boxes[i].y}))})
   }
   function resizeBoard(){
     if(!currentBoard||preview||matrix)return
     setTool('选择');setActive('');setPanels(true);setTab(0);setZoom(0)
-    setBoardBox(boxes[board]);setBoardShift({x:0,y:0})
+    setCover(currentBoard.cover);setBoardBox(boxes[board]);setBoardShift({x:0,y:0})
   }
   function finishBoard(apply:boolean){
     if(apply&&boardEdit&&currentBoard){
       if(!validBoard(boardEdit))return
       const {x,y,w,h}=boardEdit.box
-      if(x!==bx||y!==-by||w!==br-bx||h!==by-bb||boardShift.x||boardShift.y)
+      if(x!==bx||y!==-by||w!==br-bx||h!==by-bb||boardShift.x||boardShift.y||draftCover!==currentBoard.cover)
         placeBoards(boxes.map((b,i)=>i===board?boardEdit.box:b),board,boardShift)
     }
     setBoardBox(undefined)
   }
-  const boardEdit:BoardEdit|undefined=boardBox?{box:boardBox,unit:'pt',shift:boardShift,update:(next,moving)=>{
+  const boardEdit:BoardEdit|undefined=boardBox?{cover:draftCover,setCover,box:boardBox,unit:'pt',shift:boardShift,update:(next,moving)=>{
     if(moving)setBoardShift({x:boardShift.x+next.x-boardBox.x,y:boardShift.y+next.y-boardBox.y})
     setBoardBox(next)
   },ratio:boardRatio,lock:setBoardRatio,finish:finishBoard}:undefined
@@ -294,7 +298,7 @@ export default function SourceEditor({aiProject,initial,name,open,exit,project,b
   function exportPng(){
     enqueue(async ()=>{
       await new Promise(resolve=>requestAnimationFrame(resolve))
-      const bytes=await exportStage()
+      const bytes=await exportStage(currentBoard?.cover,vector?.precision?.unit==='px')
       const r=await api.artboard.save(name.replace(/\.[^.]+$/,'')+' 画板','png',bytes)
       if(!r.ok)throw new Error(r.error||'导出失败')
       if(r.data)message('已导出 PNG')
@@ -350,7 +354,7 @@ export default function SourceEditor({aiProject,initial,name,open,exit,project,b
   }
   type Action=[string,string,()=>void,boolean?]
   const menus:Record<string,Action[]>={
-    文件:[['新建…','Ctrl+N',()=>setNewSize([1080,1350]),!create],['打开…','Ctrl+O',()=>guard(open)],['另存为…','Ctrl+Shift+S',save,preview],['导出 PNG…','Ctrl+Alt+Shift+W',exportPng],['关闭文档','Ctrl+W',()=>guard(exit)]],
+    文件:[['新建…','Ctrl+N',()=>setNewSize(boardDefaults()),!create],['打开…','Ctrl+O',()=>guard(open)],['另存为…','Ctrl+Shift+S',save,preview],['导出 PNG…','Ctrl+Alt+Shift+W',exportPng],['关闭文档','Ctrl+W',()=>guard(exit)]],
     编辑:[['撤销','Ctrl+Z',()=>edit('undo'),!view.canUndo],['重做','Ctrl+Shift+Z',()=>edit('redo'),!view.canRedo],
       ['剪切','Ctrl+X',()=>edit({type:'clipboard',id:'',ids,cut:true}),!copyable||!!region],
       ['复制','Ctrl+C',()=>edit({type:'clipboard',id:'',ids,cut:false}),!copyable||!!region],
@@ -366,9 +370,10 @@ export default function SourceEditor({aiProject,initial,name,open,exit,project,b
       ...(vector?([['锁定所选对象','Ctrl+2',()=>visibility(true,false),!active],['全部解锁','Ctrl+Alt+2',()=>visibility(true,true)],
         ['隐藏所选对象','Ctrl+3',()=>visibility(false,false),!active],['显示全部','Ctrl+Alt+3',()=>visibility(false,true)]] as Action[]):[])],
     选择:[['全部','Ctrl+A',selectAll],['取消选择',vector?'Ctrl+Shift+A':'Ctrl+D',()=>vector?setActive(''):setRegion(undefined)]],
-    视图:[['适合画板','Ctrl+0',()=>setZoom(0)],['实际大小','Ctrl+1',()=>setZoom(1)],
+    视图:[[coversVisible?'隐藏封面版心框':'显示封面版心框','',toggleCovers],['适合画板','Ctrl+0',()=>setZoom(0)],['实际大小','Ctrl+1',()=>setZoom(1)],
       ...(vector?([[outline?'预览':'轮廓','Ctrl+Y',()=>setOutline(!outline)],
         [showBox?'隐藏定界框':'显示定界框','Ctrl+Shift+B',()=>setShowBox(!showBox)]] as Action[]):[])],
+    帮助:[['自定义快捷键','F1',()=>openSettings('快捷键')]],
     窗口:[[panels?'隐藏面板':'显示面板','Tab',()=>setPanels(!panels)],['图层','F7',()=>{setPanels(true);setTab(0)}]]
   }
   function execute(action:Action){
@@ -534,12 +539,12 @@ export default function SourceEditor({aiProject,initial,name,open,exit,project,b
       }}/>}
       <img src={logo} alt="灵析"/><button title="主页" onClick={()=>guard(exit)}><HomeOutlined/></button>
       {boardEdit&&<span>画板工具　{boardEdit.box.w} × {boardEdit.box.h} pt</span>}
-      {!studio&&<nav><div className="lx-menu"><button onClick={()=>setMenu(menu==='编辑'?'':'编辑')}>编辑</button>{menu==='编辑'&&<div className="lx-dropdown"><Preferences done={()=>setMenu('')}/></div>}</div></nav>}{studio&&!matrix&&!boardEdit&&<nav>{Object.entries(menus).map(([section,actions])=>
+      {!studio&&<nav><div className="lx-menu"><button onClick={()=>setMenu(menu==='帮助'?'':'帮助')}>帮助</button>{menu==='帮助'&&<div className="lx-dropdown"><SettingsItem done={()=>setMenu('')}/></div>}</div></nav>}{studio&&!matrix&&!boardEdit&&<nav>{Object.entries(menus).map(([section,actions])=>
         <div className="lx-menu" key={section}>
           <button aria-expanded={menu===section} onClick={()=>setMenu(menu===section?'':section)}
             onMouseEnter={()=>{if(menu)setMenu(section)}}>{section}</button>
-          {menu===section&&<div className="lx-dropdown" role="menu">{section==='编辑'&&<Preferences done={()=>setMenu('')}/>}{actions.map(a=>
-            <button key={a[0]} disabled={a[3]||(preview&&!['文件','视图','窗口'].includes(section))} onClick={()=>execute(a)}>{a[0]}<small>{a[1]}</small></button>)}</div>}
+          {menu===section&&<div className="lx-dropdown" role="menu">{section==='帮助'&&<SettingsItem done={()=>setMenu('')}/>}{actions.map(a=>
+            <button key={a[0]} disabled={a[3]||(preview&&!['文件','视图','窗口'].includes(section))} onClick={()=>execute(a)}>{a[0]}<small>{keyLabel(a[1])}</small></button>)}</div>}
         </div>)}</nav>}
       {matrix&&<div className="lx-mode lx-accept"><span>自由变换</span><button onClick={()=>finishTransform(false)}>取消 Esc</button>
         <button onClick={()=>finishTransform(true)}>应用 Enter</button></div>}
@@ -568,7 +573,7 @@ export default function SourceEditor({aiProject,initial,name,open,exit,project,b
     </header>
     <div className="lx-studio">
       <aside className="lx-tools"><div className="lx-grid">
-        {allowed.map(([name,Icon,key,hint])=><button disabled={!!preview&&!['平移','缩放'].includes(name)} title={name+' ('+shortcut(name,key)+')　'+hint} key={name} aria-label={name} aria-pressed={tool===name}
+        {allowed.map(([name,Icon,key,hint])=><button disabled={!!preview&&!['平移','缩放'].includes(name)} title={name+' ('+keyLabel(shortcut(name,key))+')　'+hint} key={name} aria-label={name} aria-pressed={tool===name}
           onClick={()=>choose(name)}><Icon className={name==='椭圆'?'lx-oval':''}/></button>)}
       </div>
       {!preview&&<input className="lx-ink" type="color" aria-label="绘制颜色" title="绘制颜色" value={ink} onChange={e=>setInk(e.target.value)}/>}
@@ -703,19 +708,12 @@ export default function SourceEditor({aiProject,initial,name,open,exit,project,b
     <footer><span>{project||'本地源稿'}</span><span className="lx-info">{matrix?'自由变换 · Shift 切换比例 · Alt 从中心缩放':region?region.width+' × '+region.height+' px 选区':multi?ids.length+' 个对象':item?.name}　{changed||draft?'未保存':'原件保留'}</span><span>灵析编辑器　v0.1</span></footer>
     {arranging&&<ArrangeDialog boxes={boxes} unit="pt" initial={grid} cancel={()=>setArranging(false)}
       apply={(next,g)=>{setGrid(g);setArranging(false);placeBoards(next,board)}}/>}
-    {adding&&vector&&<BoardDialog mode="add" unit="pt" name={'画板 '+(vector.artboards.length+1)} w={br-bx} h={by-bb}
-      cancel={()=>setAdding(false)} apply={(name,w,h)=>{setAdding(false);edit({type:'artboard',id:'',board,add:true,name,w,h,x:0,y:0})}}/>}
-    {newSize&&create&&<div className="lx-shade">
-      <div className="lx-dialog" role="dialog">
-        <h3>新建文档</h3><button className="lx-close" onClick={()=>setNewSize(undefined)}>取消</button>
-        {newSize.map((n,index)=><label key={index}>{index?'高度':'宽度'} <input type="number" min={1} value={n||''}
-          onChange={e=>setNewSize(newSize.map((v,i)=>i===index?+e.target.value:v))}/></label>)}
-        <div className="lx-row">{[false,true].map(isVector=><button key={String(isVector)}
-          disabled={newSize.some(n=>!Number.isSafeInteger(n)||n<1)||!Number.isSafeInteger(newSize[0]*newSize[1]*4)}
-          className={isVector===!!vector?'primary':''} onClick={()=>{
-            setNewSize(undefined);guard(()=>create(newSize[0],newSize[1],isVector))
-          }}>{isVector?'矢量稿 · pt':'画板 · px'}</button>)}</div>
-      </div></div>}
+    {adding&&vector&&<BoardDialog mode="add" initialCover={currentBoard?.cover} unit="pt" name={'画板 '+(vector.artboards.length+1)} w={br-bx} h={by-bb}
+      cancel={()=>setAdding(false)} apply={(name,w,h,count,cover)=>{setAdding(false);edit({type:'artboard',id:'',board,add:true,count,cover,name,w,h,x:0,y:0})}}/>}
+    {newSize&&create&&<BoardDialog mode="new" name="未命名画板" w={newSize[0]} h={newSize[1]}
+      cancel={()=>setNewSize(undefined)}
+      apply={(name,w,h,count,cover)=>{setNewSize(undefined);guard(()=>create(w,h,false,name,count,cover))}}
+      vector={(w,h,count,name,cover)=>{setNewSize(undefined);guard(()=>create(w,h,true,name,count,cover))}}/>}
     {typing&&<InlineType draft={typing} close={()=>setTyping(undefined)}/>}
     {notice&&<button className="lx-notice" role="status" onClick={()=>message('')}>{notice}　×</button>}
     {dialog}

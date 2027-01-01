@@ -16,6 +16,7 @@ import type {
   ProjectStats,
   ScanProgress
 } from '@shared/types'
+import {projectLocation} from '../localAI'
 import { getDefaultProjectBaseDir, getAppRootDir } from '@/config'
 import { store } from '@/store'
 import { finalLabelIds, projectIndustry } from '@/industry/roles'
@@ -208,14 +209,14 @@ export function registerProjectsIpc(): void {
           if (!await confirmProjectPath(e, '将此目录绑定到新项目？', rootPath)) return ok(null)
         } else {
           const win = BrowserWindow.fromWebContents(e.sender)
-          const defaultBase = getDefaultProjectBaseDir()
+          const defaultBase = await projectLocation().catch(()=>getDefaultProjectBaseDir())
           const askOptions: Electron.MessageBoxOptions = {
             type: 'question',
             title: '选择项目创建位置',
             message: `没有填写工作目录，将按项目名称自动创建文件夹「${name}」`,
             detail: `默认位置：${defaultBase}`,
             // 各平台统一使用系统「文档」目录，不再默认写软件安装目录
-            buttons: ['使用「文档」目录', '选择其他位置…', '取消'],
+            buttons: ['使用默认项目位置', '选择其他位置…', '取消'],
             defaultId: 0,
             cancelId: 2,
             noLink: true

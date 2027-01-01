@@ -1,6 +1,7 @@
 import {useEffect,useState,useRef} from 'react'
 import {createPortal} from 'react-dom'
 import {BulbOutlined,CheckOutlined,CloseOutlined,BorderOutlined} from '@ant-design/icons'
+import {keyLabel} from './editorKeys'
 import {Workbench,type Placement,type Target} from './Workbench'
 import {icon,useBlockKeys} from './ModelSettings'
 import {canvas,img,type Box} from './aiImages'
@@ -68,7 +69,7 @@ export function AiTool({disabled,page,board,region,item,items,fail,project,vecto
    }catch(e){fail(String(e))}finally{wait(false)}
  }
  useEffect(()=>{
-   const key=(e:KeyboardEvent)=>{if(e.ctrlKey&&e.altKey&&e.code==='KeyG'&&!disabled&&!ref.current?.closest('.lx-passive')){e.preventDefault();start(item)}}
+   const key=(e:KeyboardEvent)=>{if(e.ctrlKey&&e.altKey&&e.code==='KeyG'&&!document.querySelector('dialog[open]')&&!disabled&&!ref.current?.closest('.lx-passive')){e.preventDefault();start(item)}}
    const dbl=(e:MouseEvent)=>{
      if(disabled||target||rect||ref.current?.closest('.lx-passive'))return
      const el=document.elementFromPoint(e.clientX,e.clientY)
@@ -81,7 +82,7 @@ export function AiTool({disabled,page,board,region,item,items,fail,project,vecto
    window.addEventListener('keydown',key,true);window.addEventListener('dblclick',dbl,true)
    return ()=>{window.removeEventListener('keydown',key,true);window.removeEventListener('dblclick',dbl,true)}
  })
- return <><button ref={ref} className="lai-open" title="AI 创作 · 框选或编辑 AI 图层 Ctrl+Alt+G" aria-label="AI 创作" aria-keyshortcuts="Control+Alt+G" disabled={disabled||loading} aria-pressed={!!rect||!!target} onClick={()=>start(item)}><BulbOutlined/></button>
+ return <><button ref={ref} className="lai-open" title={'AI 创作 · 框选或编辑 AI 图层 '+keyLabel('Ctrl+Alt+G')} aria-label="AI 创作" aria-keyshortcuts={keyLabel('Ctrl+Alt+G').replace('Ctrl','Control')} disabled={disabled||loading} aria-pressed={!!rect||!!target} onClick={()=>start(item)}><BulbOutlined/></button>
  {rect&&<Selection rect={rect} page={page} initial={region} done={b=>prepare(rect,b)} quit={()=>select(undefined)}/>}
  {target&&<Workbench target={target} close={()=>open(undefined)} commit={commit}/>}</>
 }

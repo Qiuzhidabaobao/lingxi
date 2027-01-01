@@ -32,7 +32,7 @@ export interface AboutReleaseNote {
 
 export const APP_RELEASE_NOTES: readonly AboutReleaseNote[] = [
   {
-    version: '1.9.0',
+    version: '1.9.2',
     date: '2026-12-31',
     items: ['增加本机模型库、画布参考组和品牌创作工具。','通过本机 ComfyUI 生成候选图，支持工作流、历史记录和图层置入。']
   },
@@ -42,7 +42,7 @@ export const APP_RELEASE_NOTES: readonly AboutReleaseNote[] = [
     items: ['快速编辑支持在画板外绘制、放置素材，锁定对象不参与选择。','增加画布参考网格、矩形拆分、系统字体预览和填色描边互换。','新增绘图工作台、快速选区、局部变形、描边位置及混合模式。']
   },
   {
-    version: '1.7.1',
+    version: '1.7.2',
     date: '2026-12-30',
     items: ['AI 兼容页支持嵌入图片、复合路径、剪切蒙版和旋转文字。','扩展传统 AI 路径、描边和压缩私有数据读取。']
   },

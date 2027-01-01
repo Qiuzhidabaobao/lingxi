@@ -1,4 +1,4 @@
-import {ModelSettings} from '../editor/ModelSettings'
+import {ModelSettings,call as modelCall} from '../editor/ModelSettings'
 // 2026-12-01 · 0.28.2 保护迁移数据与历史备份。
 // 2026-12-03 · 1.0.0 新增「通用」页签：默认方向、首启向导、启动检查更新。
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -124,6 +124,10 @@ export default function SettingsDrawer({
   } = useAppearanceStore()
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('appearance')
+  const [defaultProject,setDefaultProject]=useState('')
+  useEffect(()=>{
+    if(open&&activeTab==='storage')void modelCall('projectLocation').then(setDefaultProject).catch(e=>message.error(String(e)))
+  },[open,activeTab])
   const [storage, setStorage] = useState<StorageInfo | null>(null)
   const [storageLoading, setStorageLoading] = useState(false)
   const [storageError, setStorageError] = useState<string | null>(null)
@@ -859,10 +863,15 @@ export default function SettingsDrawer({
       <Alert
         type="info"
         showIcon
-        message="切换位置会迁移现有数据"
+        message="切换数据位置会迁移现有数据"
         description="迁移需要空的目标目录。校验通过后切换到新位置，旧位置保留供恢复。"
       />
 
+      <Card size="small" title="默认项目位置" extra={<Button type="text" title="更改默认项目位置" aria-label="更改默认项目位置"
+        icon={<FolderOpenOutlined/>} onClick={()=>void modelCall('projectLocation',{change:true}).then(setDefaultProject).catch(e=>message.error(String(e)))}/>}>
+        <Typography.Text copyable style={{wordBreak:'break-all'}}>{defaultProject}</Typography.Text>
+        <p>新项目和编辑器另存文件共用此位置。已有项目保持原位。</p>
+      </Card>
       {storageLoading && !storage ? (
         <div style={{ padding: '32px 0', textAlign: 'center' }}>
           <Spin />

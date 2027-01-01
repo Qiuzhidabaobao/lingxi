@@ -24,11 +24,12 @@ export type Layer = Box & {
   blend?:import('@shared/paintModes').Mix
   side?:import('@shared/paintModes').Side
 }
-export type Sheet = { precision?:import('@shared/precision').Precision; origin?:Point; name: string; w: number; h: number; bg: string; layers: Layer[] }
+import {coverFor} from './coverGuide'
+export type Sheet = { cover?:string; precision?:import('@shared/precision').Precision; origin?:Point; name: string; w: number; h: number; bg: string; layers: Layer[] }
 export const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(min, n))
 export const imageAccept = 'image/jpeg,image/png,image/webp,image/bmp,image/avif'
 export const supported = (ext: string) => /^\.?(jpe?g|jfif|png|webp|bmp|avif)$/i.test(ext)
-export const empty = (w = 1080, h = 1350, name = '未命名画板'): Sheet => ({ name, w, h, bg: '#ffffff', layers: [] })
+export const empty = (w = 1080, h = 1920, name = '未命名画板'): Sheet => ({ name, w, h, bg: '#ffffff', layers: [] })
 export const layer = (kind: Kind, props: Partial<Layer>): Layer => ({
   id: crypto.randomUUID(), kind, name: { image: '图片', text: '文字', rect: '矩形', ellipse: '椭圆', line: '直线', stroke: '画笔' }[kind],
   x: 0, y: 0, w: 1, h: 1, angle: 0, opacity: 100, color: '#ffffff', outline: 'none', weight: 0, ...props
@@ -199,7 +200,7 @@ export function parseSheet(content: string): ArtFile {
       ids.add(entry.id)
       return { ...entry, src: entry.kind === 'image' ? assets[asset] : undefined }
     })
-    return { ...(board.origin?{origin:{x:board.origin.x,y:board.origin.y}}:{}),name: board.name, w: board.w, h: board.h, bg: board.bg, layers }
+    return { ...(coverFor(board.cover)?{cover:board.cover}:{}),...(board.origin?{origin:{x:board.origin.x,y:board.origin.y}}:{}),name: board.name, w: board.w, h: board.h, bg: board.bg, layers }
   }
 }
 

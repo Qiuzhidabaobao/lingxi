@@ -79,7 +79,35 @@ export class DesignEditorSessions {
       finally{this.sessions.delete(tmp)}
     }else if (current.manifest.kind === 'vector') {
       const vector=readVectorDocument(current)
-      if(edit.type==='project-art'){
+      if(edit.type==='artboard'&&edit.add){
+        const {w,h,count=1,name,board}=edit
+        const current=vector.artboards[board]
+        if(!current||!Number.isInteger(count)||count<1||count>100||![w,h].every(n=>Number.isFinite(n)&&n>0))
+          throw Error('请检查画板尺寸和数量')
+        const x=vector.artboards.reduce((right,b)=>Math.max(right,b.rect[2]),current.rect[2])+64
+        const columns=Math.ceil(Math.sqrt(count)),number=/^画板 (\d+)$/.exec(name)
+        for(let i=0;i<count;i++){
+          const left=x+i%columns*(w+64),top=current.rect[1]-Math.floor(i/columns)*(h+64)
+          const label=count===1?name:number?'画板 '+(Number(number[1])+i):name+' '+(i+1)
+          vector.artboards.push({name:label,cover:edit.cover,rect:[left,top,left+w,top-h]})
+        }
+      }else if(edit.type==='layout'){
+        const {boxes,owners}=edit
+        if(boxes.length!==vector.artboards.length||owners.length!==vector.nodes.length||
+           boxes.some(b=>![b.x,b.y,b.w,b.h,b.dx,b.dy].every(Number.isFinite)||b.w<=0||b.h<=0))
+          throw Error('画板布局无效')
+        boxes.forEach(({x,y,w,h,cover},i)=>{
+          vector.artboards[i].rect=[x,-y,x+w,-y-h]
+          if(cover!==undefined)vector.artboards[i].cover=cover??undefined
+        })
+        vector.nodes.forEach((node,i)=>{
+          const delta=boxes[owners[i]]
+          if(delta&&(delta.dx||delta.dy)&&(node.type==='path'||node.type==='text')){
+            if(node.locked)throw Error('请先解锁对象')
+            translate(node,delta.dx,delta.dy)
+          }
+        })
+      }else if(edit.type==='project-art'){
         const keep=new Map(edit.nodes.map(n=>[n.id,n]))
         const frozen=new Set<string>()
         for(const n of vector.nodes)if(n.locked||frozen.has(n.parentId)){

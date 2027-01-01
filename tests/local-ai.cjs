@@ -21,6 +21,81 @@ test('同一次创作的重复图片只存一份，保留分支和锚点并拒�
  assert.throws(()=>unpackRun({...raw,assets:[]}))
 })
 const {Runner,endpoint,modelNames}=load('main/localRunner')
+test('编辑器快捷键按组合键记录并检测重复和保留键',()=>{
+ const {commands,keyOf,conflict}=load('renderer/src/features/editor/editorKeys')
+ assert.equal(new Set(commands.map(a=>a[2])).size,commands.length)
+ assert.equal(keyOf({code:'KeyN',key:'n',ctrlKey:true,altKey:true}),'Ctrl+Alt+N')
+ assert.match(conflict({},'Ctrl+N','Ctrl+O'),/打开文件/)
+ assert.match(conflict({},'Ctrl+N','Alt+F4'),/保留/)
+ assert.equal(conflict({},'Ctrl+N','Ctrl+Alt+N'),'')
+ assert.match(conflict({'Ctrl+N':'Ctrl+Alt+N'},'Ctrl+O','Ctrl+Alt+N'),/新建文档/)
+})
+const {ModelDownloads,installDownload,projectName,repositoryFiles,domestic}=load('main/modelDownloads')
+function fixtureWeight(){
+ const data=Buffer.from(JSON.stringify({'lora_up.weight':{dtype:'U8',shape:[1],data_offsets:[0,1]}}))
+ const prefix=Buffer.alloc(8);prefix.writeBigUInt64LE(BigInt(data.length))
+ const bytes=Buffer.concat([prefix,data,Buffer.alloc(1)])
+ const file={Path:'loras/unit.safetensors',Size:bytes.length,Sha256:require('node:crypto').createHash('sha256').update(bytes).digest('hex')}
+ return {bytes,file,model:repositoryFiles('test/fixture',[file])[0]}
+}
+test('魔搭仓库可查，拒绝第三方跳转、分片、目录穿越和不带摘要的文件',async()=>{
+ const {file}=fixtureWeight()
+ assert.equal(projectName('https://www.modelscope.cn/models/test/fixture/files'),'test/fixture')
+ assert.throws(()=>projectName('https://example.org/models/test/fixture'))
+ const bad=['../unit.safetensors','foo.exe','foo-00001-of-00003.safetensors','CON.safetensors','file.safetensors:ads']
+ assert.deepEqual(repositoryFiles('test/fixture',[...bad.map(Path=>({...file,Path})),{...file,Sha256:''}]),[])
+ await assert.rejects(()=>domestic('https://modelscope.cn/a',new AbortController().signal,undefined,
+   async()=>new Response(null,{status:302,headers:{Location:'https://outside.invalid/'}})),/重定向/)
+})
+test('选择共享库下载、断点续传、分类入库、校验失败和禁止覆盖',async t=>{
+ const root=await fs.mkdtemp(join(require('node:os').tmpdir(),'lx-weights-'))
+ t.after(()=>fs.rm(root,{recursive:true,force:true}))
+ const lib=new Library(root),{model,bytes}=fixtureWeight()
+ const dir=join(root,'extra','loras'),target=join(dir,model.name)
+ await fs.mkdir(dir,{recursive:true})
+ await fs.writeFile(join(root,'config.json'),JSON.stringify({roots:[join(root,'extra')],port:8188}))
+ const partial=join(dir,'.lingxi-'+model.sha+'.part')
+ await fs.writeFile(partial,bytes.subarray(0,15))
+ assert.equal((await lib.scan()).rows.length,0)
+ const job={model,controller:new AbortController(),info:{root:join(root,'extra')}}
+ await installDownload(job,async (url,opts)=>{
+   assert.equal(opts.headers.Range,'bytes=15-'+(bytes.length-1))
+   return new Response(bytes.subarray(15),{status:206,headers:{'content-range':'bytes 15-'+(bytes.length-1)+'/'+bytes.length}})
+ })
+ assert.deepEqual(await fs.readFile(target),bytes)
+ assert.equal((await lib.scan()).rows[0].kind,'loras')
+ await assert.rejects(()=>installDownload(job),/同名/)
+ await assert.rejects(()=>installDownload({...job,model:{...model,name:'bad.safetensors',sha:'1'.repeat(64)}},async()=>new Response(bytes)),/SHA-256/)
+ assert.deepEqual(await fs.readdir(dir),[model.name])
+ await assert.rejects(()=>installDownload({...job,info:{root:dir},model:{...model,kind:'vae'}}),/仅用于/)
+})
+test('下载队列可暂停再继续，退出设置不影响任务，权重不重复套分类目录',async t=>{
+ const root=await fs.mkdtemp(join(require('node:os').tmpdir(),'lx-pause-'))
+ t.after(()=>fs.rm(root,{recursive:true,force:true}))
+ const dir=join(root,'loras'),{bytes,file}=fixtureWeight()
+ await fs.mkdir(dir)
+ let pending=true
+ const queue=new ModelDownloads(async(url,options)=>{
+   if(url.includes('/repo/files'))return Response.json({Data:{Files:[file]}})
+   if(pending)return new Promise((_,reject)=>options.signal.addEventListener('abort',()=>reject(Error('stop'))))
+   return new Response(bytes)
+ })
+ const [model]=await queue.lookup('test/fixture')
+ const wait=async state=>{
+   for(let i=0;i<200;i++){if(queue.list()[0]?.state===state)return;await new Promise(ok=>setTimeout(ok,15))}
+   assert.fail(JSON.stringify(queue.list()))
+ }
+ queue.start(model.id,dir)
+ assert.throws(()=>queue.start(model.id,dir),/队列/)
+ await new Promise(ok=>setTimeout(ok,60))
+ queue.pause(model.id)
+ await wait('paused')
+ pending=false
+ queue.start(model.id,dir)
+ await wait('done')
+ await queue.discard(model.id)
+ assert.deepEqual(await fs.readdir(dir),[model.name])
+})
 const p={...defaults,model:'synthetic.safetensors',seed:123}
 test('普通工作流、遮罩、多个 LoRA 和输出节点',()=>{
  const a=standard({...p,mode:'局部重绘',control:'test.safetensors',loras:[{name:'a.safetensors',weight:1},{name:'b.safetensors',weight:.5}]})

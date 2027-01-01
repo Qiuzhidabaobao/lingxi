@@ -102,7 +102,7 @@ export function Workbench({target:t,close,commit}:Props){
    await call('put',{name:refKey,value:next});groupList(next);tell('已保存参考组 · '+title)
  }
  async function generate(){
-   if(!shelf?.online)throw Error('请先在设置 → 模型中一键连接')
+   if(!shelf?.online)throw Error('请先在设置的模型页一键连接')
    stopped.current=false
    const include=refs.filter(a=>!a.off&&a.weight>0)
    const positive=[p.positive,rules,...include.filter(a=>a.role==='文字').map(a=>a.title),...palette].filter(Boolean).join(', ')

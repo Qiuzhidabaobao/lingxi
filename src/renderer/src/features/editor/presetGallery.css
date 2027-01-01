@@ -1,0 +1,53 @@
+.lx-board-dialog:not(.lx-preset-dialog) :is(.lx-preset-settings,.lx-preset-actions){display:contents}
+.lx .lx-dialog.lx-preset-dialog{
+  width:min(1140px,96vw);height:min(502px,92vh);padding:0;overflow:hidden;
+  grid-template-columns:minmax(0,1fr) 320px;grid-template-rows:auto minmax(0,1fr);gap:0;
+  background:#101f26;box-shadow:0 18px 65px #0006;
+}
+.lx-preset-dialog>h3{grid-column:1/-1;padding:16px 24px;border-bottom:1px solid var(--edge)}
+.lx-preset-gallery{display:grid;grid-template-rows:auto minmax(0,1fr);min-width:0;min-height:0}
+.lx-preset-tabs{display:flex;gap:22px;padding:0 24px;border-bottom:1px solid #30454e;overflow:auto}
+.lx .lx-preset-tabs button[aria-pressed]{background:none;padding:15px 2px 12px;border:0;border-bottom:2px solid transparent;border-radius:0;color:#b9ccd0}
+.lx .lx-preset-tabs button[aria-pressed=true]{color:var(--lit);border-bottom-color:currentColor;font-weight:600}
+.lx .lx-preset-tabs button:hover:enabled{color:#ecfffc;background:none}
+.lx .lx-preset-tabs button:focus-visible{outline-offset:-4px}
+.lx-preset-scroll,.lx-preset-settings{overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#496069 transparent}
+.lx-preset-scroll{padding:18px 16px;scrollbar-gutter:stable}
+.lx-preset-grid[data-category="常用"]{grid-template-columns:repeat(auto-fit,minmax(min(106px,100%),1fr))}
+.lx-preset-scroll .lx-cover-hint{margin:18px 0 0;gap:22px;padding:14px 20px;background:#0b1a21}
+.lx .lx-preset-scroll .lx-cover-hint select{height:29px;margin-bottom:4px;color:var(--lit)}
+.lx-preset-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(124px,100%),1fr));gap:6px 4px}
+.lx .lx-preset-grid .lx-preset-tile[aria-pressed]{
+  display:flex;flex-direction:column;align-items:center;justify-content:center;min-width:0;
+  padding:10px 2px 12px;background:transparent;border-radius:8px;color:#dbe7e9;font-size:13px;line-height:1.55;
+}
+.lx-preset-tile svg{color:#bdd0d4;margin:0 0 6px}
+.lx-preset-tile small{font-size:12px;color:#9db1b8;font-variant-numeric:tabular-nums}
+.lx .lx-preset-grid .lx-preset-tile:hover:enabled{background:#1c333c;color:white}
+.lx .lx-preset-grid .lx-preset-tile[aria-pressed=true]{background:#173a3d;box-shadow:inset 0 0 0 1px #5bb5aa;color:#abfff0}
+.lx-preset-tile[aria-pressed=true] :is(svg,small){color:var(--lit)}
+.lx-preset-dialog .lx-preset-settings{display:flex;flex-direction:column;gap:14px;min-width:0;padding:22px;background:#0b1a21;border-left:1px solid #314650;font-size:13px}
+.lx-preset-settings>*{flex-shrink:0}
+.lx-preset-dialog .lx-preset-settings>label:first-child{margin-bottom:-7px}
+.lx-preset-format{display:flex;align-items:center;justify-content:space-between;padding-top:6px}
+.lx .lx-preset-format button.lx-orientation{display:grid;place-items:center;color:var(--lit);background:#19313a;border-radius:5px;padding:4px 6px}
+.lx-preset-dialog .lx-preset-settings .lx-row{gap:10px;justify-content:space-between;flex-wrap:wrap}
+.lx-preset-dialog .lx-preset-settings .lx-size-input{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:9px}
+.lx-preset-dialog .lx-preset-settings :is(select,input){height:34px}
+.lx-preset-dialog .lx-preset-settings .lx-ratio{flex:none}
+.lx-preset-dialog .lx-preset-settings small{color:#a7bfc6;font-size:12px}
+.lx-preset-dialog .lx-preset-settings .lx-board-count{padding-top:14px;border-top:1px solid #2c404a}
+.lx-preset-dialog .lx-preset-settings .lx-board-count input{width:58px}
+.lx-preset-dialog .lx-preset-actions{display:grid;gap:8px;margin-top:auto}
+.lx-preset-actions small[role=alert]{color:#ffb39d}
+@media(max-width:970px){
+  .lx .lx-dialog.lx-preset-dialog{grid-template-columns:minmax(0,1fr) 300px}
+  .lx-preset-dialog .lx-preset-settings{padding:16px}
+  .lx-preset-tabs{gap:12px;padding:0 14px}
+}
+@media(max-width:760px){
+  .lx .lx-dialog.lx-preset-dialog{display:flex;flex-direction:column;overflow:auto}
+  .lx-preset-dialog .lx-preset-gallery{flex:none;height:min(340px,50vh)}
+  .lx-preset-dialog .lx-preset-settings{flex:none;border:0;border-top:1px solid var(--edge)}
+  .lx-preset-tabs{gap:9px}
+}

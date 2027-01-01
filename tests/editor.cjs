@@ -49,7 +49,7 @@ test('快捷编辑默认显示一块居中空白画板，指定图片时不先�
   const render = initial => renderToStaticMarkup(createElement(module.exports.default, { openSource() {}, initial }))
   render()
   assert.equal(stages.length, 1)
-  assert.deepEqual(stages[0].boards, [{ name: '未命名画板', w: 1080, h: 1350, bg: '#ffffff', layers: [] }])
+  assert.deepEqual(stages[0].boards, [{ name: '未命名画板', w: 1080, h: 1920, bg: '#ffffff', layers: [] }])
   assert.equal(stages[0].images.size, 0)
   assert.equal(stages[0].command.type, 'fit')
   assert.notEqual(stages[0].color, stages[0].sheet.bg)
@@ -122,6 +122,94 @@ test('损坏、远程引用、重复标识和无效尺寸不会作为可编辑�
   assert.ok(validSize(35000,3000))
   assert.equal(parseSheet(JSON.stringify({...file,h:50000,w:20000})).boards[0].w,20000)
   assert.ok(!validSize(1.5,2)&&!validSize(Infinity,4)&&!validSize(2,Number.MAX_SAFE_INTEGER))
+})
+
+test('打印、手机、网页预设与批量画板按本机单位换算并独立编辑',()=>{
+  const load=file=>{
+    const result=esbuild.buildSync({entryPoints:['src/renderer/src/features/editor/'+file+'.ts'],
+      bundle:true,platform:'node',format:'cjs',write:false})
+    const mod={}
+    new Function('module',result.outputFiles[0].text)(mod)
+    return mod.exports
+  }
+  const {presets,nativeSize,categories,sizeTiles}=load('boardPresets')
+  assert.deepEqual(categories,['常用','平台封面','电商设计','打印','手机','网页'])
+  const available=new Set()
+  for(const category of categories){
+    const sizes=new Set()
+    for(const {items,label} of sizeTiles(category)){
+      const {w,h,unit}=items[0]
+      assert.ok(label&&items.every(p=>p.w===w&&p.h===h&&p.unit===unit))
+      assert.ok(!sizes.has(w+'x'+h+unit))
+      sizes.add(w+'x'+h+unit)
+      for(const p of items)available.add(p.key)
+    }
+  }
+  assert.deepEqual(available,new Set(presets.map(p=>p.key)))
+  const common=sizeTiles('常用').map(t=>t.label)
+  assert.deepEqual(common,['竖版海报','方形','社交图文','横版演示','A4','iPhone X'])
+  assert.deepEqual(nativeSize(presets.find(p=>p.name==='iPhone X'),'px'),[1125,2436])
+  assert.deepEqual(nativeSize(presets.find(p=>p.name==='横版演示'),'px'),[1920,1080])
+  assert.ok(presets.some(p=>p.unit==='mm'&&p.w===197.6&&p.h===101.6))
+  const {boardSeries,sheetBoxes}=load('boardLayout')
+  const {coverGuide,covers,pngDimension}=load('coverGuide')
+  assert.equal(pngDimension(1440),1440)
+  const ecommerce=presets.filter(p=>p.category==='电商设计')
+  assert.equal(new Set(ecommerce.map(p=>p.group)).size,3)
+  for(const p of ecommerce){
+    assert.equal(p.cover,undefined)
+    assert.deepEqual(nativeSize(p,'pt').map(x=>pngDimension(x,undefined,true)),[p.w,p.h])
+  }
+  for(const platform of ['抖音','B站','小红书','微信公众号','快手'])
+    assert.ok(presets.some(p=>p.category==='平台封面'&&p.cover&&p.name.includes(platform)))
+  const bili=presets.find(p=>p.cover==='bili')
+  assert.deepEqual(nativeSize(bili,'px'),[1920,1440])
+  assert.deepEqual(nativeSize(presets.find(p=>p.cover==='bili-player'),'px'),[1920,1080])
+  for(const [id,w,h] of [['bili',1920,1440],['bili',1920,1080],['bili-player',1920,1080],['bili',1080,1440]]){
+    const g=coverGuide(id,w,h)
+    assert.equal(g.ratio,'4∶3')
+    assert.ok(Math.abs(w*(1-g.left-g.right)/(h*(1-g.top-g.bottom))-4/3)<1e-8)
+  }
+  assert.equal(coverGuide('bili',1920,1080).cropX,.125)
+  const listGuide=coverGuide('bili',1920,1440)
+  assert.equal(listGuide.cropX,0)
+  assert.deepEqual([listGuide.top,listGuide.bottom,listGuide.left,listGuide.right],[.06,.18,.12,.12])
+  assert.equal(coverGuide('bili-player',1920,1080).bottom,.18)
+  const square=coverGuide('wechat',900,383)
+  assert.equal(square.ratio,'1∶1')
+  assert.equal(Math.round(900*(1-2*square.cropX)),383)
+  const guide=coverGuide('douyin',1080,1920)
+  assert.equal(guide.cropY,.125)
+  assert.equal(guide.right,.06)
+  assert.ok(Math.abs(guide.bottom-.17)<1e-8)
+  assert.equal(coverGuide('douyin-home',1080,1440).cropY,0)
+  assert.equal(coverGuide(undefined,1080,1920),undefined)
+  for(const c of covers){
+    const preset=presets.find(p=>p.cover===c.id)
+    assert.deepEqual(nativeSize(preset,'pt').map(v=>pngDimension(v,c.id)),[c.w,c.h])
+    for(const [w,h] of [[c.w,c.h],[c.h,c.w],[1,100],[100,1]]){
+      const g=coverGuide(c.id,w,h)
+      assert.equal(g.left,g.right)
+      if(c.id==='bili'||c.id==='bili-player')assert.ok(g.bottom>g.top)
+      else assert.equal(g.top,g.bottom)
+      assert.ok(g.left+g.right<1&&g.top+g.bottom<1&&g.left>=g.cropX&&g.top>=g.cropY)
+    }
+  }
+  const pages=boardSeries({...empty(),cover:'douyin'},2)
+  pages.push(empty(),{...empty(),cover:'unknown'})
+  assert.deepEqual(parseSheet(serialize({boards:pages,active:0})).boards.map(b=>b.cover),['douyin','douyin',undefined,undefined])
+  assert.equal(new Set(presets.map(p=>p.key)).size,presets.length)
+  const a4=presets.find(p=>p.name==='A4'&&p.unit==='mm')
+  assert.deepEqual(nativeSize(a4,'px'),[794,1123])
+  assert.deepEqual(nativeSize(a4,'pt'),[595.27559,841.88976])
+  assert.deepEqual(nativeSize(presets.find(p=>p.name==='A4'&&p.unit==='px'),'px'),[2480,3508])
+  for(const group of ['手机页面','网页'])assert.ok(presets.some(p=>p.group===group&&p.unit==='px'))
+  const boards=boardSeries(empty(390,844,'画板 3'),3)
+  assert.deepEqual(boards.map(b=>b.name),['画板 3','画板 4','画板 5'])
+  assert.deepEqual(sheetBoxes(boards).map(b=>[b.x,b.y]),[[0,0],[454,0],[0,908]])
+  boards[0].layers.push(layer('text',{x:10,y:20,text:'测试'}))
+  assert.deepEqual(boards[1].layers,[])
+  for(const n of [0,1.2,101,NaN])assert.throws(()=>boardSeries(empty(),n))
 })
 
 test('画板网格采用每行、每列的最大值，排布后图层仍在原有局部位置',()=>{

@@ -1,6 +1,20 @@
 import type {Box,Point,Sheet} from './model'
 import type {VectorDesign} from '@shared/vectorDesign'
 
+import {validCount} from './boardPresets'
+
+export function seriesName(name:string,count:number,index:number){
+  if(count===1)return name
+  const numbered=/^画板 (\d+)$/.exec(name)
+  return numbered?'画板 '+(Number(numbered[1])+index):name+' '+(index+1)
+}
+
+export function boardSeries(first:Sheet,count:number){
+  if(!validCount(count))throw Error('画板数量无效')
+  if(count===1)return [first]
+  return Array.from({length:count},(_,i)=>({...structuredClone(first),name:seriesName(first.name,count,i)}))
+}
+
 export type Grid={rows:number;columns:number;gapX:number;gapY:number;vertical:boolean}
 export function defaultGrid(n:number):Grid{
   const columns=Math.ceil(Math.sqrt(n))

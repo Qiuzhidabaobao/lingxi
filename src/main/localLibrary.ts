@@ -38,7 +38,7 @@ export async function identify(path:string){
  return hash.digest('hex')
 }
 const extensions=['.safetensors','.gguf','.ckpt','.pt','.pth','.bin','.onnx']
-async function metadata(path:string,size:number){
+export async function metadata(path:string,size:number){
  const fd=await open(path,'r')
  try{
    const prefix=Buffer.alloc(8)
@@ -54,6 +54,23 @@ async function metadata(path:string,size:number){
    const kind=keys.some(k=>/lora_(up|down)|lora_[ab]\./i.test(k))?'loras':keys.some(k=>/first_stage_model/.test(k))?'checkpoints':''
    return {kind,arch,meta}
  }finally{await fd.close()}
+}
+export function folderKind(dir:string){
+ const name=basename(dir).toLowerCase()
+ return categories.find(k=>k===name)??(name==='unet'?'diffusion_models':name==='clip'?'text_encoders':name==='stable-diffusion'?'checkpoints':undefined)
+}
+export async function modelFolder(root:string,kind:string){
+ if(!categories.includes(kind))throw Error('请选择模型分类')
+ const direct=folderKind(root)
+ if(direct&&kind!==direct)throw Error('当前目录仅用于 '+direct+'，请选择模型库根目录')
+ const dir=direct?root:join(root,kind)
+ for(const path of new Set([root,dir])){
+   const info=await lstat(path).catch(e=>{if(e.code!=='ENOENT')throw e;return null})
+   if(!info&&path!==root)await mkdir(path,{recursive:true})
+   const stat=info||await lstat(path)
+   if(!stat.isDirectory()||stat.isSymbolicLink())throw Error('请选择普通本地目录')
+ }
+ return dir
 }
 export class Library{
  entries=new Map<string,{row:Entry;path:string;stamp:string}>()
@@ -76,7 +93,7 @@ export class Library{
      for(const f of children){
        if(f.isSymbolicLink()||f.name.startsWith('.'))continue
        const file=join(path,f.name)
-       const cat=categories.find(x=>x===f.name.toLowerCase())??({unet:'diffusion_models',clip:'text_encoders','stable-diffusion':'checkpoints'} as Record<string,string>)[f.name.toLowerCase()]
+       const cat=folderKind(f.name)
        if(f.isDirectory()){await walk(root,file,depth+1,folder??cat,!folder&&cat?file:base);continue}
        const ext=extname(f.name).toLowerCase()
        if(!f.isFile()||!extensions.includes(ext)||next.size>=5000)continue
@@ -84,7 +101,7 @@ export class Library{
        if(!s)continue
        const key=createHash('sha256').update(file).digest('hex'),stamp=s.size+'-'+s.mtimeMs,old=previous.get(key)
        if(old?.stamp===stamp){next.set(key,old);continue}
-       const row:Entry={key,kind:folder||'待分类',name:relative(base,file),size:s.size,arch:''}
+       const row:Entry={key,root,kind:folder||'待分类',name:relative(base,file),size:s.size,arch:''}
        if(ext==='.safetensors'){
          try{
            const m=await metadata(file,s.size)
@@ -96,9 +113,9 @@ export class Library{
        next.set(key,{row,path:file,stamp})
      }
    }
-   for(const root of roots)await walk(root,root,0,categories.find(c=>c===basename(root)))
+   for(const root of roots)await walk(root,root,0,folderKind(root))
    this.entries=next
-   return {roots,warnings,rows:[...next.values()].map(e=>e.row)}
+   return {roots,rootKinds:roots.map(folderKind),warnings,rows:[...next.values()].map(e=>e.row)}
  }
  async hash(key:string){
    const entry=this.entries.get(key)
@@ -118,9 +135,7 @@ export class Library{
    if(!categories.includes(kind)||extname(path).toLowerCase()!=='.safetensors'||!(await lstat(path)).isFile())throw Error('仅导入本地 safetensors 权重')
    const meta=await metadata(path,(await stat(path)).size).catch(()=>{throw Error('模型文件不完整或头信息损坏')})
    if(meta.kind&&meta.kind!==kind)throw Error('该模型应归入 '+meta.kind)
-   const dir=join((await this.setup()).roots[0],kind)
-   await mkdir(dir,{recursive:true})
-   if((await lstat(dir)).isSymbolicLink())throw Error('请选择普通目录')
+   const dir=await modelFolder((await this.setup()).roots[0],kind)
    await copyFile(path,join(dir,basename(path)),constants.COPYFILE_EXCL).catch((e:any)=>{throw Error(e.code==='EEXIST'?'同名模型已存在，未覆盖':'复制模型失败，请检查磁盘空间和权限')})
  }
 }

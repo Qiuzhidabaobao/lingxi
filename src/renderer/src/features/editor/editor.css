@@ -155,6 +155,26 @@
 .lx-unsaved .lx-row{justify-content:flex-end;gap:12px}
 .lx-unsaved button:first-child{color:#ffb3a4}
 .lx-shade{inset:0;display:grid;place-items:center;background:#0007;z-index:8}
+.lx-board-categories{display:flex;gap:2px;flex-wrap:wrap;margin:6px 0 0;max-width:380px}
+.lx-board-categories button[aria-pressed]{flex:1 0 auto;white-space:nowrap;border:0;border-radius:5px;font-size:12px;min-width:0;height:28px;padding:0 4px;color:inherit;background:transparent}
+.lx-board-categories button[aria-pressed=true]{background:#184b45;color:#7ff7da}
+.lx-board-categories button[aria-pressed=false]:hover{background:#ffffff12}
+.lx-board-dialog .lx-board-categories{margin-bottom:-12px}
+.lx-cover-hint{display:flex;align-items:center;gap:12px;background:var(--field,#0c222a);border-radius:8px;padding:10px;font-size:12px;line-height:1.6}
+.lx-cover-hint svg{flex:none;max-width:30%;outline:1px solid var(--edge)}
+.lx-cover-hint strong{color:#62e5ce}
+.lx-cover-hint div div:last-child{opacity:.76}
+.lx-board-sizes{display:flex;align-items:center;gap:8px;min-width:0;margin:6px 0}
+.lx-board-sizes select{min-width:0;width:0;flex:1;height:34px;text-overflow:ellipsis}
+.lx-board-sizes button.lx-orientation{display:grid;place-items:center;flex:none;width:36px;height:34px;padding:0;color:var(--accent,#57dfd0);border:1px solid var(--edge);border-radius:6px}
+.lx-board-sizes button.lx-orientation:disabled{opacity:.5;cursor:default}
+.lx .lx-board-count{display:flex;align-items:center;gap:12px}
+.lx-board-count small{margin-left:auto}
+.lx-dialog.lx-board-dialog{max-height:94vh;overflow:auto;grid-template-columns:minmax(0,1fr)}
+.lai-software .lx-board-sizes{max-width:344px}
+.lai-software .lx-default-size label{display:grid;gap:4px}
+.lai-software .lai-row.lx-default-size{align-items:flex-end}
+.lai-software .lx-default-size span:not(.anticon){line-height:32px}
 .lx-dialog{position:relative;display:grid;gap:14px;padding:26px;background:var(--panel);width:min(410px,95vw);border-radius:16px;border:1px solid var(--edge);font-size:14px}
 .lx-dialog h3,.lx-dialog p{margin:0;line-height:1.75}
 .lx-dialog .lx-close{position:absolute;top:12px;right:12px}

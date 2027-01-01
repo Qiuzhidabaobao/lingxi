@@ -1,3 +1,4 @@
+import {projectLocation} from '../localAI'
 import {installedFamilies} from '../installedFamilies'
 import { app, BrowserWindow, dialog } from 'electron'
 import { canRetouch } from '@shared/workflow'
@@ -61,7 +62,7 @@ export function registerDesignEditorIpc(): void {
     const png = format === 'png'
     const result = await dialog.showSaveDialog(win, {
       title: png ? '导出 PNG' : '另存分层画板',
-      defaultPath: basename(name).replace(/[\\/:*?"<>|]/g, '-').slice(0,100) + '.' + format,
+      defaultPath: join(await projectLocation(),basename(name).replace(/[\\/:*?"<>|]/g, '-').slice(0,100) + '.' + format),
       filters: [{ name: png ? 'PNG 图片' : '灵析画板', extensions: [format] }]
     })
     if (result.canceled || !result.filePath) return false
@@ -95,7 +96,7 @@ export function registerDesignEditorIpc(): void {
       throw Error('项目文件不可用或格式不支持')
     // The renderer can supply only a managed file ID, never a program path.
     const exe = findStudioExecutable(
-      app.isPackaged ? join(dirname(process.execPath), 'LingxiStudio') : join(app.getAppPath(), '..', 'lingxi-studio','release','LingxiStudio-1.5.0'),
+      app.isPackaged ? join(dirname(process.execPath), 'LingxiStudio') : join(app.getAppPath(), '..', 'lingxi-studio','release','LingxiStudio-1.7.2'),
       process.platform === 'win32' ? process.env.LOCALAPPDATA : undefined,
       await registeredStudioFolder()
     )
@@ -122,7 +123,12 @@ export function registerDesignEditorIpc(): void {
         const child=spawn(exe,[source],{cwd:folder,detached:true,stdio:'ignore',windowsHide:true,
           env:{...process.env,LINGXI_LINK:bridge.env,LINGXI_PROJECT_TOKEN:project.snapshots.length?token:''}})
         child.once('error',reject)
-        child.once('exit',cleanup)
+        child.once('exit',()=>{
+          setTimeout(()=>{
+            bridge.releaseLauncher()
+            if(project.snapshots.length)void unlink(manifest).catch(()=>{})
+          },30000).unref()
+        })
         child.once('spawn',()=>{child.unref();resolve()})
       })
     }catch(error){cleanup();throw error}
@@ -132,7 +138,7 @@ export function registerDesignEditorIpc(): void {
     const parent = BrowserWindow.fromWebContents(event.sender)
     if (!parent) throw new Error('找不到编辑窗口')
     const result = await dialog.showOpenDialog(parent, {
-      title: '打开可编辑源稿', properties: ['openFile'],
+      title: '打开可编辑源稿', defaultPath:await projectLocation(), properties: ['openFile'],
       filters: [{ name: 'AI、PSD、PSB 和灵析源稿', extensions: EDITABLE_SOURCES.map(ext => ext.slice(1)) }]
     })
     const path = result.filePaths[0]
@@ -175,7 +181,7 @@ export function registerDesignEditorIpc(): void {
     const current = sessions.get(id)
     const suffix = current.document.format === 'lingxi.vector' ? 'lxvt' : 'lxpx'
     const parent = BrowserWindow.fromWebContents(event.sender)
-    const options = { title: '另存可编辑源稿', filters: [{ name: '灵析源稿', extensions: [suffix] }] }
+    const options = { title: '另存可编辑源稿', defaultPath:await projectLocation(), filters: [{ name: '灵析源稿', extensions: [suffix] }] }
     const dialogResult = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options)
     if (dialogResult.canceled || !dialogResult.filePath) return null
     const path = extname(dialogResult.filePath) ? dialogResult.filePath : dialogResult.filePath + '.' + suffix

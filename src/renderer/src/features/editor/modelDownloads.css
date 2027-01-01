@@ -1,0 +1,31 @@
+.lai-settings-window{padding:0;width:min(860px,92vw);height:min(680px,88vh);overflow:hidden;background:var(--panel);color:var(--ink);border-radius:13px;border:1px solid var(--line);box-shadow:0 16px 70px #0008}
+.lai-settings-window::backdrop{background:#000b10ab}
+.lai-settings-window>header{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;border-bottom:1px solid var(--line)}
+.lai-settings-window>header h3{font-size:16px}
+.lai-pages{display:grid;grid-template-columns:152px minmax(0,1fr);height:calc(100% - 57px)}
+.lai-pages>nav{border-right:1px solid var(--line);padding:16px 10px;background:#0c1e25}
+.lai-pages>nav button{width:100%;justify-content:flex-start;gap:10px;margin-bottom:6px;padding:10px 14px;height:38px;background:none;border-color:transparent}
+.lai-settings-content{overflow:auto;scrollbar-gutter:stable;padding:16px 20px;scrollbar-color:#375963 transparent}
+.lai-settings-content>.lai-settings{padding:0}
+.lai-key-row{display:grid;grid-template-columns:58px minmax(0,1fr) 166px 34px;align-items:center;padding:6px 0;gap:7px;border-bottom:1px solid var(--line)}
+.lai-key-row button{font-size:13px}
+.lai-software h4{font-size:14px;margin-top:22px}
+.lai-software h4:first-child{margin-top:6px}
+.lai-software .lai-row small{font-size:13px;background:var(--field);padding:8px;border-radius:6px;color:var(--ink)}
+.lai .lai-model-nav{display:flex;gap:6px;flex-wrap:wrap;padding:12px 0 8px;border-top:1px solid var(--line);margin-top:12px}
+.lai .lai-model-nav button{flex:auto;font-size:13px;white-space:nowrap}
+.lai-linked{max-height:148px;overflow:auto;background:var(--field);border-radius:6px;padding:4px 10px;margin-bottom:12px}
+.lai-linked>div{display:grid;grid-template-columns:74px minmax(0,1fr) auto;align-items:center;gap:8px}
+.lai-linked>div+div,.lai-offer+.lai-offer{border-top:1px solid var(--line)}
+.lai .lai-offer{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;padding:12px 2px}
+.lai .lai-offer span{font-size:12px;color:var(--accent);white-space:nowrap}
+.lai .lai-offer small{display:block;margin:3px 0;line-height:1.45}
+.lai .lai-offer progress{width:100%;height:6px;display:block;accent-color:var(--accent)}
+.lai .lai-actions{display:flex;gap:5px;flex-wrap:wrap}
+.lai .lai-downloads [role=alert]{color:#ffb395}
+.lai .lai-downloads .lai-row h4{margin:0}
+.lai .lai-downloads>section{background:var(--field);padding:0 12px;margin:10px 0;border-radius:8px}
+.lai .lai-downloads .lai-row input{min-width:135px}
+.lai .lai-downloads .lai-row select{min-width:90px;max-width:100%}
+.lai .lai-downloads>.lai-row:first-child b{flex:0 0 auto}
+.lai .lai-downloads>.lai-row:first-child select{flex:1 1 180px}

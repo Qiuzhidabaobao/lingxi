@@ -2,7 +2,10 @@ import { useRef, useState } from 'react'
 import { grips } from './geometry'
 import { clamp, validSize, type Box } from './model'
 
+import {BoardSizes} from './BoardSizes'
 export type BoardEdit = {
+  cover?:string
+  setCover:(cover?:string)=>void
   box:Box
   shift:{x:number;y:number}
   update:(box:Box,moving?:boolean)=>void
@@ -85,6 +88,8 @@ export function BoardTransform({edit}:{edit:BoardEdit}){
   }
   return <>
     <h4>属性　/　画板</h4>
+    <BoardSizes cover={edit.cover} onCover={edit.setCover} w={box.w} h={box.h} unit={unit}
+      resize={(w,h)=>update({x:round(x-w*u),y:round(y-h*v),w,h})}/>
     <h4>变换</h4>
     <fieldset className="lx-transform">
       <div className="lx-anchor" title="参考点">{Array.from({length:9},(_,i)=>

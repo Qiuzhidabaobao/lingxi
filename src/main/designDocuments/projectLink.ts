@@ -172,6 +172,11 @@ export async function projectLink(event:IpcMainInvokeEvent,projectId:string,orde
   }
   dirty()
  }
+ // The short-lived secondary launcher may exit before the existing editor accepts the file.
+ let retained=false,closed=false
+ function close(){
+   if(!closed){closed=true;server.close()}
+ }
  const server=createServer(socket=>{
    const chunks:Buffer[]=[];let size=0,done=false
    socket.on('error',()=>{});socket.setTimeout(120000,()=>socket.destroy())
@@ -184,6 +189,14 @@ export async function projectLink(event:IpcMainInvokeEvent,projectId:string,orde
        try{
          const q=JSON.parse(Buffer.concat(chunks).toString())
          if(q.key!==key)throw Error('连接不匹配')
+         if(q.op==='retain'){
+           if(retained||closed||!base||event.sender.isDestroyed()||store.getProjectRoot(projectId)!==base)throw Error('项目连接已结束')
+           retained=true
+           socket.setTimeout(0)
+           socket.once('close',close)
+           socket.write(JSON.stringify({ok:true,projectId})+'\n')
+           return
+         }
          socket.end(JSON.stringify({ok:true,data:await request(q)}))
        }catch(e){socket.end(JSON.stringify({error:String(e)}))}
      })()
@@ -191,5 +204,5 @@ export async function projectLink(event:IpcMainInvokeEvent,projectId:string,orde
  })
  await new Promise<void>((ok,no)=>{server.once('error',no);server.listen('\\\\.\\pipe\\lingxi-'+token,()=>ok())})
  server.unref()
- return {env:token+':'+key,close:()=>server.close()}
+ return {env:token+':'+key,close,releaseLauncher:()=>{if(!retained)close()}}
 }

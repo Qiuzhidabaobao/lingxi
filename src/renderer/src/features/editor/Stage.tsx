@@ -9,6 +9,7 @@ import { layerBounds,type Box,box, clamp, draw, hit, layer, type Layer, type Poi
 
 import {BoardLabels,type BoardDrag} from './BoardLabels'
 import {extent} from './boardLayout'
+import {CoverFrame} from './CoverOverlay'
 import {BoardFrame,type BoardEdit} from './BoardEdit'
 
 type Props = {
@@ -367,6 +368,13 @@ export default function Stage({fillRegion,failSelection, boards,boxes,activeBoar
     {boards.length>1&&!boardEdit&&!transforming&&<svg className="lx-board-overlay" style={{pointerEvents:'none'}}>
       <BoardLabels boxes={boxes} names={boards.map(b=>b.name)} x={ox} y={oy} z={z} active={activeBoard} activate={activate} move={moveBoard} place={placeBoards} drag={moving}/>
     </svg>}
+    {boards.some(b=>b.cover)||boardEdit?.cover?<svg className="lx-board-overlay" style={{pointerEvents:'none'}}>
+      {boards.map((b,i)=>{
+        const edit=i===activeBoard?boardEdit:undefined
+        const id=edit?edit.cover:b.cover
+        return id&&<CoverFrame key={i} id={id} box={edit?.box??positions[i]} x={ox} y={oy} z={z}/>
+      })}
+    </svg>:null}
     {boardEdit&&<svg className="lx-board-overlay"><BoardFrame edit={boardEdit} x={ox} y={oy} z={z}/></svg>}
     {((!space&&(tool==='quick'||tool==='bucket'))||region?.edge)&&<svg data-overlay="true" style={{position:'absolute',left:x,top:y,width:sheet.w*z,height:sheet.h*z,pointerEvents:'none',overflow:'visible',zIndex:4}} viewBox={'0 0 '+sheet.w+' '+sheet.h}>
       {region&&<AreaOutline r={region} z={z}/>}

@@ -1,11 +1,13 @@
 import {app,dialog,shell} from 'electron'
 import {spawn} from 'node:child_process'
-import {join,basename} from 'node:path'
+import {join} from 'node:path'
 import {lstat,readFile,unlink,readdir} from 'node:fs/promises'
 import {setTimeout as delay} from 'node:timers/promises'
-import {Library,json,atomic,packRun,unpackRun} from './localLibrary'
+import {Library,json,atomic,packRun,unpackRun,folderKind} from './localLibrary'
 import {Runner,catalog,endpoint,modelNames} from './localRunner'
 import {categories,importGraph,checkGraph} from '../shared/localGraph'
+import {ModelDownloads,modelPage} from './modelDownloads'
+const downloads=new ModelDownloads()
 const runner=new Runner()
 let library:Library|undefined,starting:Promise<any>|undefined
 async function folder(title:string){
@@ -31,7 +33,7 @@ async function start(home:string,port:number,roots:string[],choose=false){
  }
  const paths=join(home,'model-paths.yaml')
  const extra=Object.fromEntries(roots.map((root,i)=>{
-   const kind=categories.find(c=>basename(root)===c)
+   const kind=folderKind(root)
    return ['lingxi'+i,kind?{[kind]:root}:Object.fromEntries(categories.map(c=>[c,join(root,c)]))]
  }))
  await atomic(paths,JSON.stringify(extra))
@@ -66,11 +68,31 @@ function parseWork(buf:Buffer){
  if(!fallback)throw Error('图片中没有工作流，请导入 API JSON')
  return JSON.parse(fallback)
 }
+export async function projectLocation(){
+ const config=await json(join(app.getPath('appData'),'LingxiAI','project-folder.json'),{})
+ return config.path||app.getPath('documents')
+}
 export async function localAI(op:string,q:any={}){
  const home=join(app.getPath('appData'),'LingxiAI')
  const lib=library??=new Library(home)
  const cfg=await lib.setup(),config=join(home,'config.json')
  const {roots,port}=cfg
+ if(op==='projectLocation'){
+   if(q.change||q.reset){
+     const path=q.reset?'':await folder('选择默认项目位置')
+     await atomic(join(home,'project-folder.json'),JSON.stringify({path}))
+   }
+   return projectLocation()
+ }
+ if(op==='modelLookup')return downloads.lookup(q.repo)
+ if(op==='modelPage')return shell.openExternal(modelPage(downloads.get(q.id)))
+ if(op==='transfers')return downloads.list()
+ if(op==='download'){
+   if(!roots.includes(q.root))throw Error('模型目录已更改，请重新选择')
+   return downloads.start(q.id,q.root,q.kind)
+ }
+ if(op==='pauseDownload')return downloads.pause(q.id)
+ if(op==='clearDownload')return downloads.discard(q.id)
  if(op==='scan'){
    const data=await lib.scan()
    let info:any={}

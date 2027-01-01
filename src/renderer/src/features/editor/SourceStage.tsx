@@ -10,6 +10,7 @@ import type { PreviewFrame } from './useSourcePreview'
 import {extent} from './boardLayout'
 import type {Box} from './model'
 import {BoardLabels,type BoardDrag} from './BoardLabels'
+import {CoverFrame} from './CoverOverlay'
 import {BoardFrame,type BoardEdit} from './BoardEdit'
 import { SourceArtwork } from './SourceArtwork'
 import { bounds,compose,identity,mapBounds,dragMatrix,canCopy,constrain,corner,grips,movable,shape,toRgb,transformCurves,type Bounds } from './geometry'
@@ -378,6 +379,11 @@ export default function SourceStage({boardBoxes,assigned,activate,placeBoards,bo
     {multi&&!boardEdit&&studio&&<BoardLabels boxes={boardBoxes} names={doc.artboards.map(b=>b.name)}
       x={tx} y={ty} z={scale} active={board} activate={activate} place={placeBoards} drag={boardDrag} move={setBoardDrag}/>}
     {!preview&&!boardEdit&&<GuideLines left={tx+left*scale} top={ty-top*scale} width={size[0]} height={size[1]} z={scale} grid={grid}/>}
+    {!preview&&doc.format==='lingxi.vector'&&doc.artboards.map((b,i)=>{
+      const edit=i===board?boardEdit:undefined
+      const id=edit?edit.cover:b.cover
+      return id&&positions[i]&&<CoverFrame key={i} id={id} box={edit?.box??positions[i]} x={tx} y={ty} z={scale}/>
+    })}
     {boardEdit&&<BoardFrame edit={boardEdit} x={tx} y={ty} z={scale}/>}
   </svg>
 }
